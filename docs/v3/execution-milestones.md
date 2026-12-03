@@ -26,6 +26,7 @@ prerequisites for this first staging point release.
 | Follow-on 3 — Mini upgrade rehearsal | Run the separate Mini upgrade/rollback rehearsal if still needed for the selected release. | Explicitly not a staging launch gate. |
 | Follow-on 4 — Stateful/database lifecycle | Qualify application database use, backup/restore, engine changes, and data migration needed by supported workloads. | Separate point release. Current Fleet source requires PostgreSQL and MySQL clusters even for a database-free app; make them optional before staging apply or deliberately include both in the first release. |
 | Follow-on 5 — HA and disaster recovery | Qualify quorum/failure behavior, restore and recovery targets; add multi-region claims only after that topology is built and exercised. | Later point release; no multi-region HA claim is made by the staging launch. |
+| Follow-on 6 — Workload storage durability | For a representative stateful workload such as Pipeline, distinguish rebuildable local scratch from durable inputs, checkpoints, and outputs; prove restart and node-replacement recovery without losing acknowledged work or duplicating effects. | Separate point release. Local container/Docker volumes are host-bound unless backed by an external storage system; the Fleet staging root does not yet define an application volume attach/recovery contract. |
 
 The staging application path is build/admission → deployment → service readiness →
 public HTTPS request. A health page or controller success alone does not close

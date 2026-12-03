@@ -40,6 +40,12 @@ Tailscale management foundation reused and validated as needed. The earlier live
 online-upgrade result remains valid for its exact candidate and retired pilot;
 it is not evidence for fresh creation.
 
+Durable workload storage is a separate follow-on. The staging launch must not
+imply that node-local Docker volumes survive host loss or app-node replacement.
+For Pipeline-like workloads, define which files are rebuildable scratch versus
+durable inputs, checkpoints, and outputs, then qualify restart/replacement
+recovery under the [storage durability milestone](execution-milestones.md).
+
 ## Launch milestones
 
 | Milestone | State | Exit evidence |
