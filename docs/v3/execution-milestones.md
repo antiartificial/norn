@@ -7,11 +7,31 @@ contract and exit criteria.
 
 ## Release contract
 
-The current launch milestone is the online upgrade of the existing DO staging
-Fleet. Its working target is the week of 2026-11-16, subject to controller,
-restart, and measured continuity proof. The broader program below also covers
-fresh creation, workload admission, resizing, and database lifecycle work.
-Those follow-on features are not prerequisites for this platform launch.
+The online upgrade of the previous DO staging Fleet was completed on
+2026-11-16, and that disposable Fleet was retired. The current launch objective
+is a fresh controller-created staging Fleet and one application verified end
+to end. The revised point-release scope and current gates are in
+[release-program-milestones.md](release-program-milestones.md) and
+[launch state](LAUNCH-STATE.md). The broader M0–M9 program below remains the
+capability and qualification map; its full exit criteria are not all launch
+prerequisites for this first staging point release.
+
+## Revised point-release sequence (2026-12-02)
+
+| Release | Objective and exit evidence | Disposition |
+| --- | --- | --- |
+| Staging — Fresh environment and one application end to end | Reconcile current Norn/Fleet revisions and protected execution inputs; create the fresh DO staging Fleet through the controller; verify bootstrap and recovery evidence; keep management on Tailscale and out of public app routing; bind `staging.motorwiz.com` to the selected ingress with valid TLS; deploy one minimal application and verify a successful request through that hostname. Record exact source, infrastructure, DNS, and operation evidence. | Current launch objective. Provider apply is not ready until source and protected-runner prerequisites are reconciled. Production stays inactive. |
+| Follow-on 1 — Fleet scaling and replacement | In staging, expand the app pool from two to three nodes and return it to two; verify placement, health, traffic, and safe old-node removal. | Staging promotion gate before moving the accepted release to production. The third same-region app node does not establish multi-region HA. |
+| Follow-on 2 — Operator access and observability | Verify intended operator access through Tailscale and confirm the existing Grafana signals cover the staged app and Fleet operations. | Separate point release; the existing foundation is not itself acceptance evidence. |
+| Follow-on 3 — Mini upgrade rehearsal | Run the separate Mini upgrade/rollback rehearsal if still needed for the selected release. | Explicitly not a staging launch gate. |
+| Follow-on 4 — Stateful/database lifecycle | Qualify PostgreSQL backup/restore, engine changes, and data migration needed by supported workloads; add MySQL only for workloads that require it. | Staging starts with one managed PostgreSQL cluster. MySQL and cross-engine migration remain later work. |
+| Follow-on 5 — HA and disaster recovery | Define degraded-region behavior, writer fencing, failover/reconciliation, restore targets, and the RPO/RTO for each workload; add multi-region claims only after that topology is built and exercised. | Later application/platform architecture point. The initial single-region staging and production topology makes no region-loss or multi-region HA claim. |
+| Follow-on 6 — Workload storage durability | For a representative stateful workload such as Pipeline, distinguish rebuildable local scratch from durable inputs, checkpoints, and outputs; prove restart and node-replacement recovery without losing acknowledged work or duplicating effects. | Separate point release. Local container/Docker volumes are host-bound unless backed by an external storage system; the Fleet staging root does not yet define an application volume attach/recovery contract. |
+
+The staging application path is build/admission → deployment → service readiness →
+public HTTPS request. A health page or controller success alone does not close
+the end-to-end gate. Do not infer production readiness, database durability,
+scaling/replacement, Mini upgrade safety, or HA from that single path.
 
 The broader program tracks two independent deployment paths:
 
@@ -172,9 +192,10 @@ Release evidence includes exact Norn/Fleet/NornUI/runner and upstream versions, 
 
 Adoption has two independent paths: upgrade Mini on PG for development, and deploy a separate staging Fleet on etcd with applications deployed directly to it. A future production Fleet has its own reviewed rollout and qualification. Prioritize staging Fleet fitness while retaining M8 qualification and a reviewed protected plan before provider changes. A failed Fleet launch must not force a Mini rollback; a successful Mini upgrade must not be mistaken for HA qualification.
 
-The immediate Fleet objective is to qualify the DigitalOcean staging testbed:
-prove provider-backed bootstrap, control-plane recovery, ingress, directly
-deployed workloads, scaling and running upgrades against M0–M9 exit criteria.
+The immediate Fleet objective is the staging point release above. The
+broader DigitalOcean staging testbed program continues through its separate
+M0–M9 capability gates, including provider-backed recovery, scaling, database
+lifecycle, and running upgrades as later point releases.
 The earlier bounded [Fleet fitness pilot](fleet-fitness-pilot-matrix-2026-09-29.md)
 supplies historical test cases, not a spend cap or retirement requirement for
 work staging. Record each result only against the gate it actually proves.
@@ -185,8 +206,9 @@ General cross-backend conversion, local single-member etcd, Fleet-PG qualificati
 
 The current dated status, observations, findings and next actions are maintained
 in [Norn v3 launch state](LAUNCH-STATE.md). No full M0–M9 gate has a recorded
-owner sign-off as of 2026-11-07. The Mini direct v3 adoption subgate is complete;
-the broader M6 low-interruption, rollback and application-database criteria and
-the separate DO staging Fleet gates remain open. Keep this document as the
-milestone contract and update the launch-state page when new live or protected
-evidence changes a disposition.
+owner sign-off in the latest reviewed launch record. The Mini direct v3
+adoption subgate is complete; the broader M6 low-interruption, rollback and
+application-database criteria and the separate DO Fleet gates remain open. The
+staging point release is scoped and does not assert completion of M0–M9. Keep
+this document as the broader capability contract and update launch state when
+new live or protected evidence changes a disposition.

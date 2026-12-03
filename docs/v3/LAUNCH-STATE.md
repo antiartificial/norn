@@ -1,9 +1,44 @@
 # Norn v3 launch state
 
-Status reviewed 2026-11-16 UTC. The DO staging **live online upgrade and
-pilot retirement are complete**. The online upgrade passed on 2026-11-16;
-exact-scope provider readback at 15:27 UTC confirmed retirement. Management
-remains available for future Fleet work.
+Status reviewed 2026-12-02 UTC. The previous DO staging pilot's **live online
+upgrade and retirement are complete**. Exact-scope provider readback on
+2026-11-16 confirmed Fleet absence with management retained. The next launch
+objective is a fresh staging Fleet created through the controller and one
+Norn application verified end to end. The earlier upgrade result qualifies
+only its exact candidate and now-retired pilot; it does not qualify fresh
+creation or application delivery. See the [current point-release gates](release-program-milestones.md#current-point-release-fresh-staging-and-one-application-end-to-end).
+
+Production remains inactive. The proposed public staging hostname is
+`staging.motorwiz.com`; confirm domain control and DNS target before use.
+Keep management access on Tailscale. Reserve `app.motorwiz.com` for production
+when that separate environment is deliberately launched.
+
+## Current launch readiness
+
+The release is **scoped and ready for source-reconciliation work**, not ready
+for provider apply. As reviewed on 2026-12-02, the original local Fleet pilot
+checkout remains on `codex/pilot-80-renewal-bootstrap-hardening` at
+`cc2be083`; it has 11 modified or untracked paths and is 1,103 commits behind
+fetched `origin/main` (`c5ce66e5`), with 3 local commits ahead. Preserve that
+working tree. A clean review worktree now exists on
+`codex/staging-motorwiz-r0` at current `main` with documentation-only commit
+`b8fde6c5`; it does not yet contain reconciled bootstrap or management-plane
+code. Reconcile those changes against current Fleet source before apply. Prove
+the protected runner, state, credentials, management authority, exact plan and
+recovery path against that candidate. Fresh creation remains unqualified until
+its evidence is recorded. DNS ownership and the ingress target also remain to
+be confirmed. Current Fleet `main` documentation says
+the Norn API is reachable through the public ingress until a management-plane
+split is implemented. Resolve that mismatch with the intended Tailscale-only
+management boundary before provisioning. Fleet `main` also has a three-way
+topology mismatch: `cluster.yaml` requests nine nodes (3 control, 2 ingress,
+4 app), the current cold-start classifier accepts exactly seven creates
+(3 control, 2 ingress, 2 app), and README/timing-profile references still
+describe the historical five-node pilot (3 control and 2 dual-role
+ingress/workload nodes). Reconcile the desired plan, classifier, and timing
+profile before using cold-start evidence or applying. These are the launch
+gates, not reasons to pull the later point-release capabilities into this
+scope.
 
 ## Current evidence
 

@@ -2,13 +2,28 @@
 
 Status: proposed, 2026-09-22. Planning only; no migration authorized.
 
+**Launch-scope note (2026-12-02):** this ADR describes the broader migration
+and database-lifecycle capability program. It does not make Mini upgrade,
+application database cutover, or Mini-to-Fleet migration a gate for the current
+fresh-staging point release. That release is scoped in
+[release-program-milestones.md](../release-program-milestones.md); the staging
+application uses one managed PostgreSQL cluster, while MySQL remains deferred
+for workloads that require it. Database backup/restore, engine changes, and
+migration claims remain subject to this ADR's separate qualification.
+
 ## Context
 
 Control-store migration cannot rely exclusively on the source control API or database that it takes offline. Application database cutover must include workers, cron, integrations and connection pools as well as web processes. Old and new writable copies would diverge even if both report healthy. See the [v3 migration roadmap](../architecture-roadmap.md#p2--small-control-pg-and-named-application-database-services).
 
 ## Recommended decision
 
-Initial GA covers the Mini upgrade while retaining control PG, fresh etcd Fleet bootstrap, supported application database upgrade/cutover paths and one Mini-to-Fleet application migration rehearsal. General PG↔etcd control-store conversion is deferred. The rules below define its future safety contract as well as the fencing needed by in-scope application migrations; they do not make every conversion path a release gate.
+The migration-capability program covers the Mini upgrade while retaining
+control PG, fresh etcd Fleet bootstrap, supported application database
+upgrade/cutover paths, and one Mini-to-Fleet application migration rehearsal.
+These are separate qualification objectives, not gates for the current V3
+staging point release. General PG↔etcd control-store conversion is deferred.
+The rules below define the safety contract for whichever migration paths are
+later selected; they do not make every conversion path a release gate.
 
 Run migration through an externally supervised coordinator with a durable, signed manifest and checkpoints outside both candidate stores. Record identities, export version, evidence references, writer inventory, authority generation, integrity results and recovery instructions. Store credential references rather than secrets in the manifest. Its supervisor and recovery path must work without the Norn queue.
 
