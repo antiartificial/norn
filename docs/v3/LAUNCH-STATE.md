@@ -16,15 +16,18 @@ when that separate environment is deliberately launched.
 ## Current launch readiness
 
 The release is **scoped and ready for source-reconciliation work**, not ready
-for provider apply. As reviewed on 2026-12-02, the local Fleet checkout is on
-`codex/pilot-80-renewal-bootstrap-hardening` at `cc2be083`; it has 11 modified
-or untracked paths and is 1,103 commits behind fetched `origin/main`
-(`c5ce66e5`). Preserve that working tree and reconcile the required bootstrap
-changes against current Fleet source in a clean review branch. Before an apply,
-prove the protected runner, state, credentials, management authority, exact
-plan and recovery path against that candidate. Fresh creation remains
-unqualified until its evidence is recorded. DNS ownership and the ingress
-target also remain to be confirmed. Current Fleet `main` documentation says
+for provider apply. As reviewed on 2026-12-02, the original local Fleet pilot
+checkout remains on `codex/pilot-80-renewal-bootstrap-hardening` at
+`cc2be083`; it has 11 modified or untracked paths and is 1,103 commits behind
+fetched `origin/main` (`c5ce66e5`), with 3 local commits ahead. Preserve that
+working tree. A clean review worktree now exists on
+`codex/staging-motorwiz-r0` at current `main` with documentation-only commit
+`b8fde6c5`; it does not yet contain reconciled bootstrap or management-plane
+code. Reconcile those changes against current Fleet source before apply. Prove
+the protected runner, state, credentials, management authority, exact plan and
+recovery path against that candidate. Fresh creation remains unqualified until
+its evidence is recorded. DNS ownership and the ingress target also remain to
+be confirmed. Current Fleet `main` documentation says
 the Norn API is reachable through the public ingress until a management-plane
 split is implemented. Resolve that mismatch with the intended Tailscale-only
 management boundary before provisioning. Current Fleet `main` also defines a
