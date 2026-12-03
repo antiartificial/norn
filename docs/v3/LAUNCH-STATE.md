@@ -1,9 +1,37 @@
 # Norn v3 launch state
 
-Status reviewed 2026-11-16 UTC. The DO staging **live online upgrade and
-pilot retirement are complete**. The online upgrade passed on 2026-11-16;
-exact-scope provider readback at 15:27 UTC confirmed retirement. Management
-remains available for future Fleet work.
+Status reviewed 2026-12-02 UTC. The previous DO staging pilot's **live online
+upgrade and retirement are complete**. Exact-scope provider readback on
+2026-11-16 confirmed Fleet absence with management retained. The next launch
+objective is a fresh staging Fleet created through the controller and one
+Norn application verified end to end. The earlier upgrade result qualifies
+only its exact candidate and now-retired pilot; it does not qualify fresh
+creation or application delivery. See the [current point-release gates](release-program-milestones.md#current-point-release-fresh-staging-and-one-application-end-to-end).
+
+Production remains inactive. The proposed public staging hostname is
+`staging.motorwiz.com`; confirm domain control and DNS target before use.
+Keep management access on Tailscale. Reserve `app.motorwiz.com` for production
+when that separate environment is deliberately launched.
+
+## Current launch readiness
+
+The release is **scoped and ready for source-reconciliation work**, not ready
+for provider apply. As reviewed on 2026-12-02, the local Fleet checkout is on
+`codex/pilot-80-renewal-bootstrap-hardening` at `cc2be083`; it has 11 modified
+or untracked paths and is 1,103 commits behind fetched `origin/main`
+(`c5ce66e5`). Preserve that working tree and reconcile the required bootstrap
+changes against current Fleet source in a clean review branch. Before an apply,
+prove the protected runner, state, credentials, management authority, exact
+plan and recovery path against that candidate. Fresh creation remains
+unqualified until its evidence is recorded. DNS ownership and the ingress
+target also remain to be confirmed. Current Fleet `main` documentation says
+the Norn API is reachable through the public ingress until a management-plane
+split is implemented. Resolve that mismatch with the intended Tailscale-only
+management boundary before provisioning. Current Fleet `main` also defines a
+nine-node staging cluster while its documented reconciliation hook is enabled
+only for the exact five-node pilot topology. Reconcile the desired topology
+with the bootstrap/recovery path before apply. These are the launch gates, not
+reasons to pull the later point-release capabilities into this scope.
 
 ## Current evidence
 

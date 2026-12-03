@@ -2,6 +2,13 @@
 
 Status: Proposed. Date: 2026-09-22. Owners: Norn contracts/clients; norn-fleet provisioning.
 
+**Launch-scope note (2026-12-02):** the Mini upgrade and fresh HA Fleet
+acceptance described here belong to the broader profile and reliability
+qualification program. They do not block the current fresh-staging point
+release, which needs one controller-created Fleet and one end-to-end
+application path. That path does not establish HA, database lifecycle, or
+Mini-to-Fleet portability; see the [current release gates](../release-program-milestones.md).
+
 ## Context
 
 Local operation benefits from consolidation, while Fleet needs independent maintenance and failure boundaries. Current InfraSpec PG declarations identify a database name but lack a cluster/engine binding shared by runtime and backup tooling.

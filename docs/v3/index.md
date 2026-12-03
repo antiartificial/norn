@@ -62,9 +62,12 @@ implemented behavior and live-qualified operations.
 ## What V3 establishes
 
 The first Fleet milestone proved a controller-managed online Norn upgrade while
-an existing workload continued responding. The [architecture](/v3/architecture/overview)
-explains the design; [release evidence](/v3/release-program-milestones) records
-that qualification and its limits. Version tags and signed deployment artifacts
+an existing workload continued responding. The current launch objective is a
+separate fresh staging Fleet point release with one application verified end to
+end; fresh creation was not part of the earlier qualification. The
+[architecture](/v3/architecture/overview) explains the design;
+[release evidence and current gates](/v3/release-program-milestones) record the
+qualification and its limits. Version tags and signed deployment artifacts
 have separate [identities](/v3/reference/versioning).
 
 [V2 documentation](/v2/) and [V1 documentation](/v1/guide/getting-started)
