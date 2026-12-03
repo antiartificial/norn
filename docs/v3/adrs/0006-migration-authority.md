@@ -6,10 +6,9 @@ Status: proposed, 2026-09-22. Planning only; no migration authorized.
 and database-lifecycle capability program. It does not make Mini upgrade,
 application database cutover, or Mini-to-Fleet migration a gate for the current
 fresh-staging point release. That release is scoped in
-[release-program-milestones.md](../release-program-milestones.md); the target is
-a minimal application without a database. Current Fleet Terraform and plan
-policy still require PostgreSQL and MySQL clusters for staging, so that source
-must change before the target can be used. Database-backed workload and
+[release-program-milestones.md](../release-program-milestones.md); the staging
+application uses one managed PostgreSQL cluster, while MySQL remains deferred
+for workloads that require it. Database backup/restore, engine changes, and
 migration claims remain subject to this ADR's separate qualification.
 
 ## Context
