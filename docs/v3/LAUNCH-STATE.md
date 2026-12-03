@@ -30,11 +30,15 @@ its evidence is recorded. DNS ownership and the ingress target also remain to
 be confirmed. Current Fleet `main` documentation says
 the Norn API is reachable through the public ingress until a management-plane
 split is implemented. Resolve that mismatch with the intended Tailscale-only
-management boundary before provisioning. Current Fleet `main` also defines a
-nine-node staging cluster while its documented reconciliation hook is enabled
-only for the exact five-node pilot topology. Reconcile the desired topology
-with the bootstrap/recovery path before apply. These are the launch gates, not
-reasons to pull the later point-release capabilities into this scope.
+management boundary before provisioning. Fleet `main` also has a three-way
+topology mismatch: `cluster.yaml` requests nine nodes (3 control, 2 ingress,
+4 app), the current cold-start classifier accepts exactly seven creates
+(3 control, 2 ingress, 2 app), and README/timing-profile references still
+describe the historical five-node pilot (3 control and 2 dual-role
+ingress/workload nodes). Reconcile the desired plan, classifier, and timing
+profile before using cold-start evidence or applying. These are the launch
+gates, not reasons to pull the later point-release capabilities into this
+scope.
 
 ## Current evidence
 

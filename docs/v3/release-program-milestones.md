@@ -15,17 +15,20 @@ Production remains inactive. Use `staging.motorwiz.com` for the public staging
 endpoint, subject to confirming domain/DNS control and the actual ingress target.
 Keep management access private over Tailscale; do not expose the management API
 as the public application endpoint. `app.motorwiz.com` is the reserved
-production naming proposal, not a deployed endpoint. Database provisioning and
-application data are outside this point release unless the selected application
-cannot pass its end-to-end flow without them; in that case, name and isolate the
-minimum staging database explicitly.
+production naming proposal, not a deployed endpoint. The scope target is a
+minimal application with no database dependency. The current Fleet candidate
+does not support that yet: staging Terraform declares both managed application
+database clusters and the staging plan policy requires both on every plan. Before
+provider apply, either make those resources optional and prove a database-free
+staging plan is admitted, or deliberately expand this point release to include
+both databases. Do not assume the current candidate is database-free.
 
 | Gate | Required exit evidence | State |
 | --- | --- | --- |
 | 1. Refresh launch inputs | Current Norn and Fleet source SHAs; clean reviewed Fleet change; protected workflow, runner, state, credentials and management authority checked; exact environment and one-use apply scope recorded. | Open. The local Fleet bootstrap checkout is stale and dirty; its candidate must be reconciled with current Fleet `main` before use. |
 | 2. Recreate staging through the controller | Reviewed plan and exact provider inventory; controller-owned provisioning and bootstrap; partial/ambiguous effects reconciled; protected state and recovery evidence retained. | Open. Fresh provider creation is not qualified by the prior online upgrade. |
 | 3. Bind the public staging route | Confirm MotorWiz DNS access; create the `staging.motorwiz.com` record to the selected ingress; validate TLS and app routing. Confirm private management remains Tailscale-only. | Open. Domain control and DNS currently require confirmation; no A record was observed in the latest read. |
-| 4. Deploy and verify one application end to end | From the selected source revision, build/admit/deploy one minimal application, verify service readiness and a successful request through the public staging hostname, and retain same-intent controller/app evidence. | Open. No fresh staging app deployment has been performed. |
+| 4. Deploy and verify one application end to end | From the selected source revision, build/admit/deploy one minimal application, verify service readiness and a successful request through the public staging hostname, and retain same-intent controller/app evidence. | Open. No fresh staging app deployment has been performed; first resolve the current mandatory database topology. |
 | 5. Close the point release | Record exact source, infra, DNS, endpoint, test transaction and operator access evidence; leave production inactive and state what remains unqualified. | Open. |
 
 The point release demonstrates **fresh controller-led staging creation plus one
@@ -66,7 +69,7 @@ billing settlement were not established by the final infrastructure readback.
 | Existing DO platform | Live online upgrade 43852466595 accepted on 2026-11-16; all three controls verified on signed cdf2081e with workload continuity. | Pilot retired with management retained. Future recreation needs deliberate refresh and reviewed plan before ordinary apply is re-enabled. |
 | Self-hosted direct | Recorded deployment acceptance bar met on 2026-11-10. Self-hosted operation is independent of the Fleet. | Separate repair and Git-driven workload admission follow-ups. No Fleet resizing. |
 | V3 workload admission | Negative admission, durable replay, and offline input/provenance checks exist. Current source and tests do not establish a live controller-admitted canary receipt. | Verify protected inputs and credential provenance, then bind a responding workload to durable same-intent admission receipts. This follows the platform launch. |
-| Fresh-Fleet creation | General and Stateful roles, topology checks, authority models, and default-off API work exist. The previous disposable staging Fleet has been retired. | **Current point release.** Reconcile the candidate against current Fleet main; connect one-use grants to the provider executor and protected workflow; qualify partial inventory, ambiguous effects, recovery, bootstrap, then deploy one application end to end on staging. |
+| Fresh-Fleet creation | General and Stateful roles, topology checks, authority models, and default-off API work exist. The previous disposable staging Fleet has been retired. | **Current point release.** Reconcile the candidate against current Fleet main; connect one-use grants to the provider executor and protected workflow; resolve the five/seven/nine-node and mandatory-database plan mismatches; qualify partial inventory, ambiguous effects, recovery, bootstrap, then deploy one application end to end on staging. |
 | Workload resizing | Disposable real-Nomad and etcd-backed recovery checks and mixed-version capacity models exist. No live DO resize is qualified. | Complete real executor, health, ingress, and old-cohort-stop proof, then qualify a stateless DO resize. Keep stateful compatibility separate. |
 | Controller recovery | The earlier preparation hold was recovered before any member invocation. The succeeding live upgrade has retained signed intent, authenticated artifact, journal and observation evidence. | Terminal handoff and worker/observer cleanup are complete. Keep offline crash models distinct from live fault-injection proof. |
 | V2-only retirement | Cleanup follows successful V3 adoption. | Remove unused V2 code and tests while preserving versioned contracts still used by V3. |
