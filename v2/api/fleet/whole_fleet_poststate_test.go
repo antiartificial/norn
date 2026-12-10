@@ -44,6 +44,12 @@ func TestProtectedFleetApplyTerminalBindsWholeTopologyAndAttempt(t *testing.T) {
 	if err != nil || !first.Valid() {
 		t.Fatalf("whole-fleet terminal intent rejected: %v", err)
 	}
+	// Python's protected_fleet_apply_poststate._canonical computes this digest
+	// for the same fixture, including nested struct order and resource ID maps.
+	const pythonGolden = "sha256:57b9dbd2a62134b820d2e5c4387d8a2b7f5b376e490c4dc2a79722a22056ada3"
+	if first.CanonicalDigest != pythonGolden {
+		t.Fatalf("whole-fleet digest = %s, Python golden = %s", first.CanonicalDigest, pythonGolden)
+	}
 	second, err := BuildProtectedFleetApplyTerminalIntent(
 		pre, rule, post, first.PlanID,
 		"44444444-4444-4444-8444-444444444444",
