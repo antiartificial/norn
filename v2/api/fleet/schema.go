@@ -147,6 +147,39 @@ type ObservedProtectedApplyPoststate struct {
 	Spaces              ProtectedApplyStateSpaces `json:"spaces"`
 }
 
+// ProtectedFleetApplyPrestate binds an entire provider census and the owner's
+// approved topology before a multi-resource create or scale.
+type ProtectedFleetApplyPrestate struct {
+	ProviderAccountUUID     string                    `json:"providerAccountUUID"`
+	Spaces                  ProtectedApplyStateSpaces `json:"spaces"`
+	ProviderInventorySHA256 string                    `json:"providerInventorySHA256"`
+	TopologyApprovalSHA256  string                    `json:"topologyApprovalSHA256"`
+}
+
+type ProtectedFleetApplyRule struct {
+	StateChange    string         `json:"stateChange"`
+	ExpectedCounts map[string]int `json:"expectedCounts"`
+}
+
+type ObservedProtectedFleetApplyPoststate struct {
+	ProviderAccountUUID     string                    `json:"providerAccountUUID"`
+	Spaces                  ProtectedApplyStateSpaces `json:"spaces"`
+	ProviderInventorySHA256 string                    `json:"providerInventorySHA256"`
+	ResourceIDs             map[string][]string       `json:"resourceIDs"`
+}
+
+type ProtectedFleetApplyTerminalIntent struct {
+	SchemaVersion          string                               `json:"schemaVersion"`
+	PlanID                 string                               `json:"planId"`
+	AttemptID              string                               `json:"attemptId"`
+	SourceCommit           string                               `json:"sourceCommit"`
+	PlanSHA256             string                               `json:"planSha256"`
+	ApprovedPrestate       ProtectedFleetApplyPrestate          `json:"approvedPrestate"`
+	ApprovedTransitionRule ProtectedFleetApplyRule              `json:"approvedTransitionRule"`
+	ObservedPoststate      ObservedProtectedFleetApplyPoststate `json:"observedPoststate"`
+	CanonicalDigest        string                               `json:"canonicalDigest"`
+}
+
 // ProtectedApplyTerminalIntent is the server-derived terminal form consumed
 // by the independent verifier. CanonicalDigest hashes every field except
 // itself using canonical JSON.
