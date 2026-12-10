@@ -106,6 +106,7 @@ type schemaCatalog struct {
 	APIEndpoints          []map[string]string `json:"apiEndpoints"`
 	DynamicMapProjections map[string]any      `json:"dynamicMapProjections"`
 	Types                 []catalogType       `json:"types"`
+	TargetTypes           []catalogType       `json:"targetTypes,omitempty"`
 	Enums                 []struct {
 		ID     string   `json:"id"`
 		Values []string `json:"values"`
@@ -134,6 +135,13 @@ var catalogSources = []catalogSourceType{
 	{"model.PlatformOperationReceipt", "model", "PlatformOperationReceipt", "v2/api/model/operation.go"},
 }
 
+var targetCatalogSources = []catalogSourceType{
+	{"fleet.CapacityPlan", "fleet", "CapacityPlan", "v2/api/fleet/schema.go"},
+	{"fleet.PlanRequest", "fleet", "PlanRequest", "v2/api/fleet/schema.go"},
+	{"fleet.ProtectedFleetApplyPrestate", "fleet", "ProtectedFleetApplyPrestate", "v2/api/fleet/schema.go"},
+	{"fleet.ProtectedFleetApplyRule", "fleet", "ProtectedFleetApplyRule", "v2/api/fleet/schema.go"},
+}
+
 func expression(ref *token.FileSet, node ast.Node) string {
 	var b bytes.Buffer
 	if err := printer.Fprint(&b, ref, node); err != nil {
@@ -145,6 +153,11 @@ func expression(ref *token.FileSet, node ast.Node) string {
 func packageLocalTypes(pkg string) map[string]bool {
 	names := map[string]bool{}
 	for _, source := range catalogSources {
+		if source.Package == pkg {
+			names[source.Name] = true
+		}
+	}
+	for _, source := range targetCatalogSources {
 		if source.Package == pkg {
 			names[source.Name] = true
 		}
@@ -281,7 +294,7 @@ func verifyCatalog(oldRef, targetRef, filename string) map[string]any {
 		panic("invalid schema catalog: " + err.Error())
 	}
 	oldSHA := strings.TrimSpace(string(git("rev-parse", "--verify", oldRef+"^{commit}")))
-	if catalog.SchemaVersion != "norn.online-fleet-plan-schema-catalog/v1" || catalog.CatalogRevision != 1 || catalog.BaselineSourceSHA != oldSHA || catalog.APIMajor != 1 {
+	if (catalog.SchemaVersion != "norn.online-fleet-plan-schema-catalog/v1" || catalog.CatalogRevision != 1) && (catalog.SchemaVersion != "norn.online-fleet-plan-schema-catalog/v2" || catalog.CatalogRevision != 2) || catalog.BaselineSourceSHA != oldSHA || catalog.APIMajor != 1 {
 		panic("catalog identity, revision, baseline or API major differs")
 	}
 	if catalog.PlanKind != "fleet.capacity-plan" || !reflect.DeepEqual(catalog.APIEndpoints, []map[string]string{
@@ -309,9 +322,25 @@ func verifyCatalog(oldRef, targetRef, filename string) map[string]any {
 			panic(fmt.Sprintf("catalog fields or types differ from baseline source: %s: catalog=%#v source=%#v", source.ID, catalog.Types[index], want))
 		}
 		target := astCatalogType(targetRef, source)
-		if !sameCatalogType(want, target) {
+		if catalog.CatalogRevision == 1 && !sameCatalogType(want, target) {
 			panic("catalog source type changed across old/target: " + source.ID)
 		}
+		if catalog.CatalogRevision == 2 && !targetCatalogTypeMatches(catalog, source.ID, want, target) {
+			panic("target catalog source type differs or has incompatible fields: " + source.ID)
+		}
+	}
+	if catalog.CatalogRevision == 2 {
+		if len(catalog.TargetTypes) != len(targetCatalogSources) {
+			panic("target catalog type inventory differs from reviewed additions")
+		}
+		for index, source := range targetCatalogSources {
+			if catalog.TargetTypes[index].ID != source.ID || !sameCatalogType(catalog.TargetTypes[index], astCatalogType(targetRef, source)) {
+				panic("target catalog differs from Go source: " + source.ID)
+			}
+		}
+		validateCatalogClosure(schemaCatalog{Types: append(append([]catalogType(nil), catalog.Types...), catalog.TargetTypes...)})
+	} else if len(catalog.TargetTypes) != 0 {
+		panic("v1 catalog cannot declare target types")
 	}
 	if len(catalog.Enums) != 1 || catalog.Enums[0].ID != "model.OperationStatus" || !sameStrings(catalog.Enums[0].Values, operationStatusValues(oldRef)) || !sameStrings(catalog.Enums[0].Values, operationStatusValues(targetRef)) {
 		panic("catalog OperationStatus enum differs from Go source")
@@ -327,13 +356,64 @@ func verifyCatalog(oldRef, targetRef, filename string) map[string]any {
 	}
 	digest := sha256.Sum256(canonical)
 	got := hex.EncodeToString(digest[:])
-	for _, field := range []string{"schemaCatalogSHA256", "oldSchemaSHA256", "newSchemaSHA256"} {
+	for _, field := range []string{"schemaCatalogSHA256", "newSchemaSHA256"} {
 		var value string
 		if err := json.Unmarshal(declaration[field], &value); err != nil || value != got {
 			panic("declaration catalog digest differs: " + field)
 		}
 	}
-	return map[string]any{"baselineSourceSHA": oldSHA, "targetSourceSHA": strings.TrimSpace(string(git("rev-parse", "--verify", targetRef+"^{commit}"))), "catalogRevision": catalog.CatalogRevision, "catalogSHA256": got, "checkedStructs": len(catalog.Types), "checkedEnums": len(catalog.Enums), "scope": "exact JSON tags, Go field types, and OperationStatus values from both Git source revisions; no global schema epoch"}
+	oldDigest := got
+	if catalog.CatalogRevision == 2 {
+		var oldCatalog map[string]any
+		if err := json.Unmarshal(declaration["schemaCatalog"], &oldCatalog); err != nil {
+			panic(err)
+		}
+		oldCatalog["schemaVersion"] = "norn.online-fleet-plan-schema-catalog/v1"
+		oldCatalog["catalogRevision"] = float64(1)
+		delete(oldCatalog, "targetTypes")
+		oldRaw, err := json.Marshal(oldCatalog)
+		if err != nil {
+			panic(err)
+		}
+		sum := sha256.Sum256(oldRaw)
+		oldDigest = hex.EncodeToString(sum[:])
+	}
+	var declaredOldDigest string
+	if err := json.Unmarshal(declaration["oldSchemaSHA256"], &declaredOldDigest); err != nil || declaredOldDigest != oldDigest {
+		panic("declaration old schema digest differs")
+	}
+	return map[string]any{"baselineSourceSHA": oldSHA, "targetSourceSHA": strings.TrimSpace(string(git("rev-parse", "--verify", targetRef+"^{commit}"))), "catalogRevision": catalog.CatalogRevision, "catalogSHA256": got, "checkedStructs": len(catalog.Types), "checkedTargetStructs": len(catalog.TargetTypes), "checkedEnums": len(catalog.Enums), "scope": "baseline JSON tags, Go field types, and OperationStatus values; exact reviewed target types and optional pointer additions in revision 2; no global schema epoch"}
+}
+
+func targetCatalogTypeMatches(catalog schemaCatalog, id string, old, target catalogType) bool {
+	var reviewed *catalogType
+	for index := range catalog.TargetTypes {
+		if catalog.TargetTypes[index].ID == id {
+			reviewed = &catalog.TargetTypes[index]
+			break
+		}
+	}
+	if reviewed == nil {
+		return sameCatalogType(old, target)
+	}
+	if !sameCatalogType(*reviewed, target) || old.ID != target.ID || old.SchemaVersion != target.SchemaVersion {
+		return false
+	}
+	oldFields := map[string]catalogField{}
+	for _, field := range old.Fields {
+		oldFields[field.Name] = field
+	}
+	for _, field := range target.Fields {
+		if prior, exists := oldFields[field.Name]; exists {
+			if prior != field {
+				return false
+			}
+			delete(oldFields, field.Name)
+		} else if !strings.HasPrefix(field.Type, "*") || !strings.Contains(field.JSONTag, ",omitempty") {
+			return false
+		}
+	}
+	return len(oldFields) == 0
 }
 
 func validateCatalogClosure(catalog schemaCatalog) {
