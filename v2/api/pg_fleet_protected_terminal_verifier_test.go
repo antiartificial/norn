@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -64,6 +65,66 @@ func TestPGProtectedTerminalReceiptMatchesSignedCheckpointAndReviewedPlan(t *tes
 	db.plan.Payload["protectedApplyTransitionRule"] = nil
 	if _, err := state.GetFleetRunnerTerminalReceipt(context.Background(), attempt.PlanID, attempt.ID); err == nil {
 		t.Fatal("unreviewed plan admitted")
+	}
+}
+
+func TestPGProtectedTerminalReceiptBuildsWholeFleetProof(t *testing.T) {
+	fixture := protectedTerminalFixture().receipt
+	a := fixture.Attempt
+	counts := map[string]int{
+		"digitalocean_database_cluster": 1, "digitalocean_droplet": 7,
+		"digitalocean_firewall": 0, "digitalocean_loadbalancer": 0,
+		"digitalocean_project": 0, "digitalocean_vpc": 0, "digitalocean_vpc_peering": 0,
+	}
+	ids := map[string][]string{}
+	for kind := range counts {
+		ids[kind] = []string{}
+	}
+	ids["digitalocean_database_cluster"] = []string{"db-1"}
+	ids["digitalocean_droplet"] = []string{"100", "101", "102", "103", "104", "105", "106"}
+	pre := &fleet.ProtectedFleetApplyPrestate{
+		ProviderAccountUUID: "work-account",
+		Spaces: fleet.ProtectedApplyStateSpaces{Bucket: "norn-work-fleet-state", Key: "staging/nyc3/terraform.tfstate",
+			Lineage: "11111111-1111-4111-8111-111111111111", Serial: 24,
+			VersionID: "before", RawSHA256: strings.Repeat("c", 64)},
+		ProviderInventorySHA256: strings.Repeat("d", 64), TopologyApprovalSHA256: strings.Repeat("e", 64),
+	}
+	spaces := pre.Spaces
+	spaces.Serial, spaces.VersionID, spaces.RawSHA256 = 27, "after", strings.Repeat("f", 64)
+	post := &fleet.ObservedProtectedFleetApplyPoststate{ProviderAccountUUID: pre.ProviderAccountUUID,
+		Spaces: spaces, ProviderInventorySHA256: strings.Repeat("0", 64), ResourceIDs: ids}
+	rule := &fleet.ProtectedFleetApplyRule{StateChange: "write", ExpectedCounts: counts}
+	intent, err := fleet.BuildProtectedFleetApplyTerminalIntent(pre, rule, post, a.PlanID, a.ID, a.CommitSHA, a.PlanSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planBytes, err := json.Marshal(fleet.CapacityPlan{ProtectedFleetApplyPrestate: pre, ProtectedFleetApplyRule: rule})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var planPayload map[string]interface{}
+	if err := json.Unmarshal(planBytes, &planPayload); err != nil {
+		t.Fatal(err)
+	}
+	delete(fixture.Reconciliation.Operation.Payload, "observedProtectedApplyPoststate")
+	delete(fixture.Reconciliation.Operation.Payload, "protectedApplyTerminalDigest")
+	fixture.Reconciliation.Operation.Payload["observedProtectedFleetApplyPoststate"] = post
+	fixture.Reconciliation.Operation.Payload["protectedFleetApplyTerminalDigest"] = intent.CanonicalDigest
+	fixture.Reconciliation.Operation.Status = model.OperationSucceeded
+	attempt := &model.FleetRunnerAttempt{ID: a.ID, PlanID: a.PlanID, RunnerAttemptID: a.RunnerAttemptID,
+		Status: model.FleetRunnerAttemptSucceeded, CurrentPhase: "complete", CommitSHA: a.CommitSHA,
+		PlanSHA256: a.PlanSHA256, WorkflowURL: a.WorkflowURL, FinishedAt: a.FinishedAt}
+	db := &pgTerminalDBFake{attempt: attempt, plan: &model.Operation{ID: a.PlanID, Kind: "fleet.capacity-plan", Payload: planPayload}, id: fixture.Reconciliation.Operation.ID}
+	state := pgProtectedTerminalReceiptStore{db: db, acceptance: pgTerminalAcceptanceFake{fixture.Reconciliation}}
+	receipt, err := state.GetFleetRunnerTerminalReceipt(context.Background(), a.PlanID, a.ID)
+	if err != nil || receipt.ProtectedFleetApplyTerminalIntent == nil || receipt.ProtectedFleetApplyTerminalIntent.CanonicalDigest != intent.CanonicalDigest ||
+		receipt.ProtectedApplyTerminalIntent != nil || !protectedTerminalFormMatches(receipt, mustReconciliation(t, fixture.Reconciliation.Operation)) {
+		t.Fatalf("whole-fleet signed checkpoint rejected: %v", err)
+	}
+	fixture.Reconciliation.Operation.Payload["protectedFleetApplyTerminalDigest"] = "sha256:" + strings.Repeat("9", 64)
+	state.acceptance = pgTerminalAcceptanceFake{fixture.Reconciliation}
+	if _, err := state.GetFleetRunnerTerminalReceipt(context.Background(), a.PlanID, a.ID); err == nil {
+		t.Fatal("wrong whole-fleet digest accepted")
 	}
 }
 
