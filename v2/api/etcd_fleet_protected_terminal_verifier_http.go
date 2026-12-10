@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"norn/v2/api/config"
 	"norn/v2/api/etcdstore"
@@ -124,7 +125,7 @@ func etcdProtectedTerminalVerifierRead(state protectedTerminalReceiptStore, repo
 			return
 		}
 		receipt, err := state.GetFleetRunnerTerminalReceipt(r.Context(), planID, attemptID)
-		if errors.Is(err, etcdstore.ErrNotFound) {
+		if errors.Is(err, etcdstore.ErrNotFound) || errors.Is(err, pgx.ErrNoRows) {
 			handler.WriteControlProblem(w, r, http.StatusConflict, "protected_terminal_unproven", "the exact protected attempt has no terminal reconciliation receipt")
 			return
 		}
