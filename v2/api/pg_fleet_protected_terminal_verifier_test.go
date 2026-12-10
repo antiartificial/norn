@@ -175,6 +175,38 @@ func TestPGProtectedTerminalVerifierRouteIsExplicitlyEnabled(t *testing.T) {
 	}
 }
 
+func TestPGProtectedTerminalCapabilityTracksRouteEnablement(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  config.Config
+		want bool
+	}{
+		{"disabled", config.Config{FleetAuthorityOnly: true}, false},
+		{"wrong repository", config.Config{FleetAuthorityOnly: true, FleetProtectedTerminalVerifierReadEnabled: true, FleetGitHubRepository: "other/fleet"}, false},
+		{"enabled", config.Config{FleetAuthorityOnly: true, FleetProtectedTerminalVerifierReadEnabled: true, FleetGitHubRepository: protectedTerminalVerifierRepository}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeControlCapabilitiesForConfig(&tc.cfg, rec, httptest.NewRequest(http.MethodGet, "/api/v1/capabilities", nil))
+			var result struct {
+				Features  []string          `json:"features"`
+				Endpoints map[string]string `json:"endpoints"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			feature := false
+			for _, name := range result.Features {
+				feature = feature || name == "fleet-protected-terminal-verifier-read-v1"
+			}
+			endpoint := result.Endpoints["fleetProtectedTerminalVerifierRead"] != ""
+			if feature != tc.want || endpoint != tc.want {
+				t.Fatalf("feature=%t endpoint=%t, want=%t", feature, endpoint, tc.want)
+			}
+		})
+	}
+}
+
 func TestPGProtectedTerminalDatabaseReadsDoNotAdvanceLease(t *testing.T) {
 	server := pgtest.Start(t)
 	server.CreateDatabase(t, "norn_terminal_verifier")

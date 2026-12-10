@@ -2860,6 +2860,10 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 		}
 		features, endpoints = withExternalFleetAdmissionCapabilities(cfg, features, endpoints)
 		features, endpoints = withFleetExecutorCapabilities(features, endpoints)
+		if cfg.FleetProtectedTerminalVerifierReadEnabled && cfg.FleetGitHubRepository == protectedTerminalVerifierRepository {
+			features = append(features, "fleet-protected-terminal-verifier-read-v1")
+			endpoints["fleetProtectedTerminalVerifierRead"] = "/api/v1/fleet/verifier/plans/{planID}/attempts/{attemptID}/terminal-receipt"
+		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"protocolVersion": 1, "serverVersion": Version,
 			"environment": map[string]string{"id": cfg.EnvironmentID(), "profile": profile},
