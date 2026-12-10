@@ -54,6 +54,7 @@ var etcdFleetRunnerRoutes = [][3]string{
 	{"Post", "/api/v1/fleet/plans/{planID}/attempts", "Create"},
 	{"Get", "/api/v1/fleet/plans/{planID}/attempts/{attemptID}", "Get"},
 	{"Get", "/api/v1/fleet/plans/{planID}/attempts/{attemptID}/terminal-receipt", "TerminalReceipt"},
+	{"Get", "/api/v1/fleet/plans/{planID}/attempts/{attemptID}/approved-terminal", "ApprovedFleetTerminal"},
 	{"Post", "/api/v1/fleet/plans/{planID}/attempts/{attemptID}/validate-fence", "ValidateFenceBinding"},
 	{"Post", "/api/v1/fleet/plans/{planID}/attempts/{attemptID}/heartbeat", "Heartbeat"},
 	{"Post", "/api/v1/fleet/plans/{planID}/attempts/{attemptID}/advance", "Advance"},
