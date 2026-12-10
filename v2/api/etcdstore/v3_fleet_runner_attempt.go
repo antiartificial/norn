@@ -600,9 +600,10 @@ func (s *V3OperationStore) signedFleetReconciliationEvidence(ctx context.Context
 // protected apply. Reconciliation is the signed receipt that authorized the
 // final advance into complete; callers receive that stored receipt verbatim.
 type FleetRunnerTerminalReceipt struct {
-	Attempt                      fleet.RunnerAttempt                 `json:"attempt"`
-	Reconciliation               store.AcceptedOperation             `json:"reconciliation"`
-	ProtectedApplyTerminalIntent *fleet.ProtectedApplyTerminalIntent `json:"protectedApplyTerminalIntent,omitempty"`
+	Attempt                           fleet.RunnerAttempt                      `json:"attempt"`
+	Reconciliation                    store.AcceptedOperation                  `json:"reconciliation"`
+	ProtectedApplyTerminalIntent      *fleet.ProtectedApplyTerminalIntent      `json:"protectedApplyTerminalIntent,omitempty"`
+	ProtectedFleetApplyTerminalIntent *fleet.ProtectedFleetApplyTerminalIntent `json:"protectedFleetApplyTerminalIntent,omitempty"`
 }
 
 // GetFleetRunnerTerminalReceipt fails closed unless the exact V3 attempt is
@@ -629,11 +630,11 @@ func (s *V3OperationStore) GetFleetRunnerTerminalReceipt(ctx context.Context, pl
 	if json.Unmarshal(encoded, &typedPlan) != nil {
 		return zero, ErrNotFound
 	}
-	hasProtectedPrestate, err := fleetTerminalPlanHasProtectedPrestate(typedPlan)
+	form, err := typedPlan.ProtectedTerminalForm()
 	if err != nil {
 		return zero, ErrNotFound
 	}
-	phases := lifecycle.PhasesWithProtectedPoststate(lifecycle.V3, fleetPlanRequiresDrain(plan.Payload), hasProtectedPrestate)
+	phases := lifecycle.PhasesWithProtectedPoststate(lifecycle.V3, fleetPlanRequiresDrain(plan.Payload), form != "")
 	if len(phases) < 2 {
 		return zero, ErrNotFound
 	}
@@ -652,22 +653,31 @@ func (s *V3OperationStore) GetFleetRunnerTerminalReceipt(ctx context.Context, pl
 		return zero, ErrNotFound
 	}
 	receipt := FleetRunnerTerminalReceipt{Attempt: *attempt, Reconciliation: *accepted}
-	if !hasProtectedPrestate {
+	if form == "" {
 		return receipt, nil
 	}
-	intent, err := fleet.BuildProtectedApplyTerminalIntent(typedPlan.ProtectedApplyPrestate, typedPlan.ProtectedApplyTransitionRule, request.ObservedProtectedApplyPoststate, planID, attemptID, attempt.CommitSHA, attempt.PlanSHA256)
-	if err != nil || request.ProtectedApplyTerminalDigest != intent.CanonicalDigest {
-		return zero, ErrNotFound
+	switch form {
+	case "single-target":
+		intent, err := fleet.BuildProtectedApplyTerminalIntent(typedPlan.ProtectedApplyPrestate, typedPlan.ProtectedApplyTransitionRule, request.ObservedProtectedApplyPoststate, planID, attemptID, attempt.CommitSHA, attempt.PlanSHA256)
+		if err != nil || request.ProtectedApplyTerminalDigest != intent.CanonicalDigest ||
+			request.ObservedProtectedFleetApplyPoststate != nil || request.ProtectedFleetApplyTerminalDigest != "" {
+			return zero, ErrNotFound
+		}
+		receipt.ProtectedApplyTerminalIntent = &intent
+	case "whole-fleet":
+		intent, err := fleet.BuildProtectedFleetApplyTerminalIntent(typedPlan.ProtectedFleetApplyPrestate, typedPlan.ProtectedFleetApplyRule, request.ObservedProtectedFleetApplyPoststate, planID, attemptID, attempt.CommitSHA, attempt.PlanSHA256)
+		if err != nil || request.ProtectedFleetApplyTerminalDigest != intent.CanonicalDigest ||
+			request.ObservedProtectedApplyPoststate != nil || request.ProtectedApplyTerminalDigest != "" {
+			return zero, ErrNotFound
+		}
+		receipt.ProtectedFleetApplyTerminalIntent = &intent
 	}
-	receipt.ProtectedApplyTerminalIntent = &intent
 	return receipt, nil
 }
 
 func fleetTerminalPlanHasProtectedPrestate(plan fleet.CapacityPlan) (bool, error) {
-	if (plan.ProtectedApplyPrestate == nil) != (plan.ProtectedApplyTransitionRule == nil) {
-		return false, fmt.Errorf("protected apply prestate and transition rule must be paired")
-	}
-	return plan.ProtectedApplyPrestate != nil, nil
+	form, err := plan.ProtectedTerminalForm()
+	return form != "", err
 }
 
 func (s *V3OperationStore) verifyFleetRunnerAttemptReplay(ctx context.Context, accepted store.AcceptedOperation) (*fleet.RunnerAttempt, error) {
