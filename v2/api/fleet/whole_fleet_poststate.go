@@ -24,19 +24,33 @@ var fleetResourceTypes = []string{
 }
 
 func (r PlanRequest) ProtectedTerminalForm() (string, error) {
-	single := r.ProtectedApplyPrestate != nil || r.ProtectedApplyTransitionRule != nil
-	whole := r.ProtectedFleetApplyPrestate != nil || r.ProtectedFleetApplyRule != nil
+	return protectedTerminalForm(r.ProtectedApplyPrestate,
+		r.ProtectedApplyTransitionRule, r.ProtectedFleetApplyPrestate,
+		r.ProtectedFleetApplyRule)
+}
+
+func (p CapacityPlan) ProtectedTerminalForm() (string, error) {
+	return protectedTerminalForm(p.ProtectedApplyPrestate,
+		p.ProtectedApplyTransitionRule, p.ProtectedFleetApplyPrestate,
+		p.ProtectedFleetApplyRule)
+}
+
+func protectedTerminalForm(singlePre *ProtectedApplyPrestate,
+	singleRule *ProtectedApplyTransitionRule, wholePre *ProtectedFleetApplyPrestate,
+	wholeRule *ProtectedFleetApplyRule) (string, error) {
+	single := singlePre != nil || singleRule != nil
+	whole := wholePre != nil || wholeRule != nil
 	if single && whole {
 		return "", fmt.Errorf("protected apply plan has conflicting terminal forms")
 	}
 	if single {
-		if !r.ProtectedApplyPrestate.Valid() || !r.ProtectedApplyTransitionRule.Valid() {
+		if !singlePre.Valid() || !singleRule.Valid() {
 			return "", fmt.Errorf("protected apply plan has an incomplete single-target form")
 		}
 		return "single-target", nil
 	}
 	if whole {
-		if !r.ProtectedFleetApplyPrestate.Valid() || !r.ProtectedFleetApplyRule.Valid() {
+		if !wholePre.Valid() || !wholeRule.Valid() {
 			return "", fmt.Errorf("protected apply plan has an incomplete whole-fleet form")
 		}
 		return "whole-fleet", nil

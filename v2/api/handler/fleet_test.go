@@ -302,6 +302,46 @@ func TestFleetIngressInventoryDigestOnlyBindsSuccessfulConfiguration(t *testing.
 	}
 }
 
+func TestWholeFleetCheckpointRequiresOneTerminalForm(t *testing.T) {
+	ids := map[string][]string{}
+	for _, kind := range []string{"digitalocean_database_cluster", "digitalocean_droplet",
+		"digitalocean_firewall", "digitalocean_loadbalancer", "digitalocean_project",
+		"digitalocean_vpc", "digitalocean_vpc_peering"} {
+		ids[kind] = []string{}
+	}
+	ids["digitalocean_droplet"] = []string{"100"}
+	post := &fleet.ObservedProtectedFleetApplyPoststate{
+		ProviderAccountUUID: "work-account",
+		Spaces: fleet.ProtectedApplyStateSpaces{
+			Bucket: "norn-work-fleet-state", Key: "staging/nyc3/terraform.tfstate",
+			Lineage: "11111111-1111-4111-8111-111111111111",
+			Serial:  25, VersionID: "after", RawSHA256: strings.Repeat("a", 64),
+		},
+		ProviderInventorySHA256: strings.Repeat("b", 64),
+		ResourceIDs:             ids,
+	}
+	request := fleet.ReconciliationRequest{
+		SchemaVersion: fleet.ReconciliationSchemaVersion, AttemptID: uuid.NewString(),
+		Phase: "postchange_verified", Status: "succeeded",
+		CommitSHA: strings.Repeat("c", 40), PlanSHA256: strings.Repeat("d", 64),
+		EvidenceDigest:                       "sha256:" + strings.Repeat("e", 64),
+		ObservedProtectedFleetApplyPoststate: post,
+		ProtectedFleetApplyTerminalDigest:    "sha256:" + strings.Repeat("f", 64),
+	}
+	if err := validateFleetReconciliationRequest(request); err != nil {
+		t.Fatalf("whole-fleet checkpoint rejected: %v", err)
+	}
+	request.ObservedProtectedApplyPoststate = &fleet.ObservedProtectedApplyPoststate{}
+	if err := validateFleetReconciliationRequest(request); err == nil {
+		t.Fatal("mixed terminal forms accepted")
+	}
+	request.ObservedProtectedApplyPoststate = nil
+	request.Status = "failed"
+	if err := validateFleetReconciliationRequest(request); err == nil {
+		t.Fatal("failed checkpoint carried terminal poststate")
+	}
+}
+
 func TestFleetReconciliationRequestAndTransitionAreBoundAndOrdered(t *testing.T) {
 	request := fleet.ReconciliationRequest{
 		SchemaVersion: fleet.ReconciliationSchemaVersion,

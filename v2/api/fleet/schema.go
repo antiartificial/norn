@@ -227,16 +227,18 @@ const ReconciliationSchemaVersion = "norn.fleet-reconciliation/v1"
 // protected infrastructure runner. Checkpoints are append-only so a restarted
 // runner can discover the last proven phase without trusting its local disk.
 type ReconciliationRequest struct {
-	SchemaVersion                   string                           `json:"schemaVersion"`
-	AttemptID                       string                           `json:"attemptId,omitempty"`
-	Phase                           string                           `json:"phase"`
-	Status                          string                           `json:"status"`
-	CommitSHA                       string                           `json:"commitSha"`
-	PlanSHA256                      string                           `json:"planSha256"`
-	StateSerial                     int64                            `json:"stateSerial,omitempty"`
-	EvidenceDigest                  string                           `json:"evidenceDigest"`
-	ObservedProtectedApplyPoststate *ObservedProtectedApplyPoststate `json:"observedProtectedApplyPoststate,omitempty"`
-	ProtectedApplyTerminalDigest    string                           `json:"protectedApplyTerminalDigest,omitempty"`
+	SchemaVersion                        string                                `json:"schemaVersion"`
+	AttemptID                            string                                `json:"attemptId,omitempty"`
+	Phase                                string                                `json:"phase"`
+	Status                               string                                `json:"status"`
+	CommitSHA                            string                                `json:"commitSha"`
+	PlanSHA256                           string                                `json:"planSha256"`
+	StateSerial                          int64                                 `json:"stateSerial,omitempty"`
+	EvidenceDigest                       string                                `json:"evidenceDigest"`
+	ObservedProtectedApplyPoststate      *ObservedProtectedApplyPoststate      `json:"observedProtectedApplyPoststate,omitempty"`
+	ProtectedApplyTerminalDigest         string                                `json:"protectedApplyTerminalDigest,omitempty"`
+	ObservedProtectedFleetApplyPoststate *ObservedProtectedFleetApplyPoststate `json:"observedProtectedFleetApplyPoststate,omitempty"`
+	ProtectedFleetApplyTerminalDigest    string                                `json:"protectedFleetApplyTerminalDigest,omitempty"`
 	// IngressInventoryDigest binds a private Fleet hook snapshot to the
 	// successful nodes_configured checkpoint. Its host list is stored in the
 	// protected reconciliation payload for later route observation.

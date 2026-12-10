@@ -221,19 +221,37 @@ func ValidateFleetReconciliationAdmissionTransition(plan *model.Operation, exist
 	if err != nil || json.Unmarshal(encoded, &typedPlan) != nil {
 		return fmt.Errorf("fleet capacity plan payload is invalid")
 	}
-	poststate := typedPlan.ProtectedApplyPrestate != nil && typedPlan.ProtectedApplyTransitionRule != nil
-	if request.Phase == "postchange_verified" && !poststate {
+	form, err := typedPlan.ProtectedTerminalForm()
+	if err != nil {
+		return err
+	}
+	if request.Phase == "postchange_verified" && form == "" {
 		return fmt.Errorf("postchange_verified requires a reviewed protected apply prestate and transition rule")
 	}
 	if request.Phase != "postchange_verified" || request.Status != "succeeded" {
-		if request.ObservedProtectedApplyPoststate != nil || request.ProtectedApplyTerminalDigest != "" {
+		if request.ObservedProtectedApplyPoststate != nil || request.ProtectedApplyTerminalDigest != "" ||
+			request.ObservedProtectedFleetApplyPoststate != nil || request.ProtectedFleetApplyTerminalDigest != "" {
 			return fmt.Errorf("observed protected apply poststate is valid only for successful postchange_verified")
 		}
 	}
 	if request.Phase == "postchange_verified" && request.Status == "succeeded" {
-		intent, intentErr := fleet.BuildProtectedApplyTerminalIntent(typedPlan.ProtectedApplyPrestate, typedPlan.ProtectedApplyTransitionRule, request.ObservedProtectedApplyPoststate, plan.ID, request.AttemptID, request.CommitSHA, request.PlanSHA256)
-		if intentErr != nil || request.ProtectedApplyTerminalDigest != intent.CanonicalDigest {
-			return fmt.Errorf("postchange_verified protected apply terminal intent differs from the reviewed plan")
+		switch form {
+		case "single-target":
+			if request.ObservedProtectedFleetApplyPoststate != nil || request.ProtectedFleetApplyTerminalDigest != "" {
+				return fmt.Errorf("whole-fleet checkpoint differs from single-target plan")
+			}
+			intent, intentErr := fleet.BuildProtectedApplyTerminalIntent(typedPlan.ProtectedApplyPrestate, typedPlan.ProtectedApplyTransitionRule, request.ObservedProtectedApplyPoststate, plan.ID, request.AttemptID, request.CommitSHA, request.PlanSHA256)
+			if intentErr != nil || request.ProtectedApplyTerminalDigest != intent.CanonicalDigest {
+				return fmt.Errorf("postchange_verified protected apply terminal intent differs from the reviewed plan")
+			}
+		case "whole-fleet":
+			if request.ObservedProtectedApplyPoststate != nil || request.ProtectedApplyTerminalDigest != "" {
+				return fmt.Errorf("single-target checkpoint differs from whole-fleet plan")
+			}
+			intent, intentErr := fleet.BuildProtectedFleetApplyTerminalIntent(typedPlan.ProtectedFleetApplyPrestate, typedPlan.ProtectedFleetApplyRule, request.ObservedProtectedFleetApplyPoststate, plan.ID, request.AttemptID, request.CommitSHA, request.PlanSHA256)
+			if intentErr != nil || request.ProtectedFleetApplyTerminalDigest != intent.CanonicalDigest {
+				return fmt.Errorf("postchange_verified protected fleet terminal intent differs from the reviewed plan")
+			}
 		}
 	}
 	succeeded := map[string]bool{}
@@ -262,7 +280,7 @@ func ValidateFleetReconciliationAdmissionTransition(plan *model.Operation, exist
 			predecessor[request.Phase] = "old_nodes_drained"
 		}
 	}
-	if poststate {
+	if form != "" {
 		predecessor["postchange_verified"] = "old_nodes_drained"
 		if !fleetAcceptancePlanRequiresDrain(plan) {
 			predecessor["postchange_verified"] = "readiness_verified"
