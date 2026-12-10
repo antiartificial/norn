@@ -830,10 +830,10 @@ func buildEtcdCapacityPlan(inventory *fleet.Inventory, pool string, current flee
 	if action == "replace" {
 		findings = append(findings, fleet.Finding{Severity: "info", Code: "fleet.plan.blue-green.required", Field: "strategy", Message: "new nodes must enroll and pass readiness before old nodes drain"})
 	}
-	if (request.ProtectedApplyPrestate != nil || request.ProtectedApplyTransitionRule != nil) && (!request.ProtectedApplyPrestate.Valid() || !request.ProtectedApplyTransitionRule.Valid()) {
-		return nil, fmt.Errorf("protected apply prestate must name an exact provider target and transition rule")
+	if _, err := request.ProtectedTerminalForm(); err != nil {
+		return nil, err
 	}
-	plan := &fleet.CapacityPlan{SchemaVersion: "norn.fleet-capacity-plan/v1", ID: uuid.NewString(), Cluster: inventory.Document.Cluster.Name, Pool: pool, Current: current, Proposed: proposed, Action: action, Strategy: strategy, Reason: strings.TrimSpace(request.Reason), SourceDigest: inventory.Digest, WorkflowURL: inventory.Document.Metadata.WorkflowURL, TemporaryRunnerSSH: request.TemporaryRunnerSSH, ProtectedApplyPrestate: request.ProtectedApplyPrestate, ProtectedApplyTransitionRule: request.ProtectedApplyTransitionRule, Findings: findings}
+	plan := &fleet.CapacityPlan{SchemaVersion: "norn.fleet-capacity-plan/v1", ID: uuid.NewString(), Cluster: inventory.Document.Cluster.Name, Pool: pool, Current: current, Proposed: proposed, Action: action, Strategy: strategy, Reason: strings.TrimSpace(request.Reason), SourceDigest: inventory.Digest, WorkflowURL: inventory.Document.Metadata.WorkflowURL, TemporaryRunnerSSH: request.TemporaryRunnerSSH, ProtectedApplyPrestate: request.ProtectedApplyPrestate, ProtectedApplyTransitionRule: request.ProtectedApplyTransitionRule, ProtectedFleetApplyPrestate: request.ProtectedFleetApplyPrestate, ProtectedFleetApplyRule: request.ProtectedFleetApplyRule, Findings: findings}
 	sort.SliceStable(plan.Findings, func(i, j int) bool { return plan.Findings[i].Code < plan.Findings[j].Code })
 	canonical := *plan
 	canonical.Findings = append([]fleet.Finding(nil), plan.Findings...)
@@ -909,6 +909,7 @@ func registerEtcdFleetControllerRoutes(router chi.Router, cfg *config.Config, id
 	router.With(runnerAuth).Post("/api/v1/fleet/plans/{planID}/attempts", fleetRunner.Create)
 	router.With(runnerAuth).Get("/api/v1/fleet/plans/{planID}/attempts/{attemptID}", fleetRunner.Get)
 	router.With(runnerAuth).Get("/api/v1/fleet/plans/{planID}/attempts/{attemptID}/terminal-receipt", fleetRunner.TerminalReceipt)
+	router.With(runnerAuth).Get("/api/v1/fleet/plans/{planID}/attempts/{attemptID}/approved-terminal", fleetRunner.ApprovedFleetTerminal)
 	router.With(runnerAuth).Post("/api/v1/fleet/plans/{planID}/attempts/{attemptID}/validate-fence", fleetRunner.ValidateFenceBinding)
 	router.With(runnerAuth).Post("/api/v1/fleet/plans/{planID}/attempts/{attemptID}/heartbeat", fleetRunner.Heartbeat)
 	router.With(runnerAuth).Post("/api/v1/fleet/plans/{planID}/attempts/{attemptID}/advance", fleetRunner.Advance)

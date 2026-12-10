@@ -606,11 +606,20 @@ func validateFleetReconciliationRequest(request fleet.ReconciliationRequest) err
 		return fmt.Errorf("message must not exceed 1000 characters")
 	}
 	if request.Phase == "postchange_verified" && request.Status == "succeeded" {
-		if !request.ObservedProtectedApplyPoststate.Valid() || !fleetEvidenceDigestRe.MatchString(request.ProtectedApplyTerminalDigest) {
-			return fmt.Errorf("successful postchange_verified evidence requires observed protected apply poststate and terminal digest")
+		single := request.ObservedProtectedApplyPoststate != nil || request.ProtectedApplyTerminalDigest != ""
+		whole := request.ObservedProtectedFleetApplyPoststate != nil || request.ProtectedFleetApplyTerminalDigest != ""
+		if single == whole {
+			return fmt.Errorf("successful postchange_verified evidence requires exactly one protected terminal form")
 		}
-	} else if request.ObservedProtectedApplyPoststate != nil || request.ProtectedApplyTerminalDigest != "" {
-		return fmt.Errorf("observed protected apply poststate and terminal digest are valid only for successful postchange_verified evidence")
+		if single && (!request.ObservedProtectedApplyPoststate.Valid() || !fleetEvidenceDigestRe.MatchString(request.ProtectedApplyTerminalDigest)) {
+			return fmt.Errorf("single-target postchange_verified evidence differs")
+		}
+		if whole && (!request.ObservedProtectedFleetApplyPoststate.Valid() || !fleetEvidenceDigestRe.MatchString(request.ProtectedFleetApplyTerminalDigest)) {
+			return fmt.Errorf("whole-fleet postchange_verified evidence differs")
+		}
+	} else if request.ObservedProtectedApplyPoststate != nil || request.ProtectedApplyTerminalDigest != "" ||
+		request.ObservedProtectedFleetApplyPoststate != nil || request.ProtectedFleetApplyTerminalDigest != "" {
+		return fmt.Errorf("protected apply poststate and terminal digest are valid only for successful postchange_verified evidence")
 	}
 	if request.AttemptID != "" {
 		if _, err := uuid.Parse(request.AttemptID); err != nil {
@@ -704,7 +713,8 @@ func matchesFleetReconciliationRequest(op *model.Operation, requestDigest string
 }
 
 func buildCapacityPlan(inventory *fleet.Inventory, poolName string, current fleet.NodePool, request fleet.PlanRequest, signingKey string) (*fleet.CapacityPlan, error) {
-	if request.ProtectedApplyPrestate != nil || request.ProtectedApplyTransitionRule != nil {
+	if request.ProtectedApplyPrestate != nil || request.ProtectedApplyTransitionRule != nil ||
+		request.ProtectedFleetApplyPrestate != nil || request.ProtectedFleetApplyRule != nil {
 		return nil, fmt.Errorf("protected apply prestate requires the etcd Fleet controller")
 	}
 	proposed := current

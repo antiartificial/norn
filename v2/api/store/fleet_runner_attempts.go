@@ -177,6 +177,13 @@ func (db *DB) GetFleetRunnerAttempt(ctx context.Context, id string) (*model.Flee
 	if err := db.abandonStaleFleetRunnerAttempt(ctx, id, time.Now().UTC()); err != nil {
 		return nil, err
 	}
+	return db.ReadFleetRunnerAttempt(ctx, id)
+}
+
+// ReadFleetRunnerAttempt is the side-effect-free read used by independent
+// terminal verification. A verifier must never change a runner lease while
+// checking whether a completed attempt has durable evidence.
+func (db *DB) ReadFleetRunnerAttempt(ctx context.Context, id string) (*model.FleetRunnerAttempt, error) {
 	return scanFleetRunnerAttempt(db.Pool.QueryRow(ctx, `
 		SELECT id, plan_id, attempt, root_attempt_id, source_dispatch_run_id, pilot_run_id, recovery, runner_attempt_id, status, current_phase,
 		       commit_sha, plan_sha256, workflow_url, principal_subject, retry_of,
@@ -184,6 +191,38 @@ func (db *DB) GetFleetRunnerAttempt(ctx context.Context, id string) (*model.Flee
 		       heartbeat_at, updated_at, finished_at, last_error, metadata
 		FROM fleet_runner_attempts WHERE id = $1
 	`, id))
+}
+
+// ReadFleetTerminalPredecessorID selects the single successful checkpoint for
+// the exact attempt. The caller must verify its signed acceptance and payload
+// before treating it as terminal proof. Duplicate checkpoints fail closed.
+func (db *DB) ReadFleetTerminalPredecessorID(ctx context.Context, planID, attemptID string) (string, error) {
+	rows, err := db.Pool.Query(ctx, `
+		SELECT id FROM operations
+		WHERE kind='fleet.reconciliation' AND ref=$1 AND status='succeeded'
+		  AND payload->>'attemptId'=$2 AND payload->>'phase'='postchange_verified'
+		LIMIT 2
+	`, planID, attemptID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var id string
+	for rows.Next() {
+		if id != "" {
+			return "", fmt.Errorf("duplicate successful protected terminal checkpoints")
+		}
+		if err := rows.Scan(&id); err != nil {
+			return "", err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if id == "" {
+		return "", pgx.ErrNoRows
+	}
+	return id, nil
 }
 
 func (db *DB) abandonStaleFleetRunnerAttempt(ctx context.Context, id string, now time.Time) error {

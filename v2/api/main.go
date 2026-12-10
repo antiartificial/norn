@@ -2728,6 +2728,9 @@ func controlScopeForRequest(r *http.Request) string {
 		// Workflow tokens may poll only their own app/lane operation. The handler
 		// loads the operation and applies that binding; this is not generic read.
 		return ""
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/v1/fleet/verifier/plans/") && strings.HasSuffix(path, "/terminal-receipt"):
+		// The route checks the exact dedicated managed-token principal itself.
+		return ""
 	case (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(path, "/api/v1/fleet/plans/") && (strings.Contains(path, "/attempts/") || strings.HasSuffix(path, "/reconciliations")):
 		// A fleet:operate OIDC token is allowed only through the handler's exact
 		// runner-attempt ownership checks; generic API reads still use api:read.
@@ -2857,6 +2860,10 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 		}
 		features, endpoints = withExternalFleetAdmissionCapabilities(cfg, features, endpoints)
 		features, endpoints = withFleetExecutorCapabilities(features, endpoints)
+		if cfg.FleetProtectedTerminalVerifierReadEnabled && cfg.FleetGitHubRepository == protectedTerminalVerifierRepository {
+			features = append(features, "fleet-protected-terminal-verifier-read-v1")
+			endpoints["fleetProtectedTerminalVerifierRead"] = "/api/v1/fleet/verifier/plans/{planID}/attempts/{attemptID}/terminal-receipt"
+		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"protocolVersion": 1, "serverVersion": Version,
 			"environment": map[string]string{"id": cfg.EnvironmentID(), "profile": profile},
@@ -3089,6 +3096,7 @@ func fleetAuthorityOnlyRouterWithWatcher(cfg *config.Config, h *handler.Handler,
 	}))
 	r.Use(fleetAuthorityBearerAuth(cfg.APIToken, h))
 	r.Use(h.MutationAuditMiddleware)
+	registerPGFleetProtectedTerminalVerifierRoute(r, cfg, h, h.FleetTerminalVerifierDB())
 
 	r.Get("/api/health", h.FleetAuthorityHealth)
 	r.Get("/api/version", func(w http.ResponseWriter, _ *http.Request) {

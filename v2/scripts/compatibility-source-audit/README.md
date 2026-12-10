@@ -27,10 +27,13 @@ promotion. This report cannot authorize promotion or populate a schema
 fingerprint by itself.
 
 The optional `--catalog FILE` mode audits a source-owned online-compatibility
-declaration. It compares every cataloged struct field's JSON name, Go type and
-exact JSON tag, plus `model.OperationStatus`, against both Git source refs. It
-also verifies the catalog SHA-256 fields. This is limited to the named plan
-catalog and does not imply compatibility for other database or API schemas.
+declaration. Catalog revision 1 requires identical source types at both refs.
+Revision 2 keeps the baseline types intact and names the exact target types for
+the whole-fleet extension. It permits additions to existing plan types only
+when they are optional pointer fields with `omitempty`, and checks the new
+types and their closure against target source. Both revision hashes are
+verified independently. This is limited to the named plan catalog and does
+not imply compatibility for other database or API schemas.
 
 The source declaration describes only the named plan catalog and endpoints.
 It does not qualify workload continuity, general database schemas or stateful

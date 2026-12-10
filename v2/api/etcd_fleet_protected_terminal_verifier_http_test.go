@@ -119,6 +119,76 @@ func TestProtectedTerminalVerifierReadIsExactNoStoreAndReceiptOnly(t *testing.T)
 	}
 }
 
+func TestProtectedTerminalVerifierReadProjectsWholeFleetOnly(t *testing.T) {
+	s := protectedTerminalFixture()
+	a := s.receipt.Attempt
+	counts := map[string]int{
+		"digitalocean_database_cluster": 1, "digitalocean_droplet": 7,
+		"digitalocean_firewall": 0, "digitalocean_loadbalancer": 0,
+		"digitalocean_project": 0, "digitalocean_vpc": 0, "digitalocean_vpc_peering": 0,
+	}
+	ids := map[string][]string{}
+	for kind := range counts {
+		ids[kind] = []string{}
+	}
+	ids["digitalocean_database_cluster"] = []string{"db-1"}
+	ids["digitalocean_droplet"] = []string{"100", "101", "102", "103", "104", "105", "106"}
+	pre := &fleet.ProtectedFleetApplyPrestate{
+		ProviderAccountUUID: "work-account",
+		Spaces: fleet.ProtectedApplyStateSpaces{
+			Bucket: "norn-work-fleet-state", Key: "staging/nyc3/terraform.tfstate",
+			Lineage: "11111111-1111-4111-8111-111111111111",
+			Serial:  24, VersionID: "before", RawSHA256: strings.Repeat("c", 64),
+		},
+		ProviderInventorySHA256: strings.Repeat("d", 64),
+		TopologyApprovalSHA256:  strings.Repeat("e", 64),
+	}
+	spaces := pre.Spaces
+	spaces.Serial, spaces.VersionID, spaces.RawSHA256 = 27, "after", strings.Repeat("f", 64)
+	post := &fleet.ObservedProtectedFleetApplyPoststate{
+		ProviderAccountUUID: "work-account", Spaces: spaces,
+		ProviderInventorySHA256: strings.Repeat("0", 64), ResourceIDs: ids,
+	}
+	rule := &fleet.ProtectedFleetApplyRule{StateChange: "write", ExpectedCounts: counts}
+	intent, err := fleet.BuildProtectedFleetApplyTerminalIntent(
+		pre, rule, post, a.PlanID, a.ID, a.CommitSHA, a.PlanSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(s.receipt.Reconciliation.Operation.Payload, "observedProtectedApplyPoststate")
+	delete(s.receipt.Reconciliation.Operation.Payload, "protectedApplyTerminalDigest")
+	s.receipt.Reconciliation.Operation.Payload["observedProtectedFleetApplyPoststate"] = post
+	s.receipt.Reconciliation.Operation.Payload["protectedFleetApplyTerminalDigest"] = intent.CanonicalDigest
+	s.receipt.ProtectedApplyTerminalIntent = nil
+	s.receipt.ProtectedFleetApplyTerminalIntent = &intent
+	response := protectedTerminalRequest(s, protectedTerminalPrincipal(), protectedTerminalPath(s), "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("whole-fleet readback=%d body=%s", response.Code, response.Body)
+	}
+	var snapshot struct {
+		SchemaVersion          string `json:"schemaVersion"`
+		TerminalReconciliation struct {
+			TerminalForm                      string                                     `json:"terminalForm"`
+			ObservedFleetPoststate            fleet.ObservedProtectedFleetApplyPoststate `json:"observedFleetPoststate"`
+			ProtectedFleetApplyTerminalDigest string                                     `json:"protectedFleetApplyTerminalDigest"`
+		} `json:"terminalReconciliation"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.SchemaVersion != "norn.fleet-protected-terminal-verifier-snapshot/v2" ||
+		snapshot.TerminalReconciliation.TerminalForm != "whole-fleet" ||
+		len(snapshot.TerminalReconciliation.ObservedFleetPoststate.ResourceIDs["digitalocean_droplet"]) != 7 ||
+		snapshot.TerminalReconciliation.ProtectedFleetApplyTerminalDigest != intent.CanonicalDigest ||
+		strings.Contains(response.Body.String(), "approvedTransitionRule") {
+		t.Fatalf("whole-fleet projection differs: %s", response.Body)
+	}
+	s.receipt.Reconciliation.Operation.Payload["protectedFleetApplyTerminalDigest"] = "sha256:" + strings.Repeat("9", 64)
+	if rejected := protectedTerminalRequest(s, protectedTerminalPrincipal(), protectedTerminalPath(s), ""); rejected.Code != http.StatusConflict {
+		t.Fatalf("wrong whole-fleet digest accepted: %d", rejected.Code)
+	}
+}
+
 func TestProtectedTerminalVerifierReadRejectsWrongPrincipalBeforeStoreRead(t *testing.T) {
 	s := protectedTerminalFixture()
 	for name, principal := range map[string]handler.AccessPrincipal{

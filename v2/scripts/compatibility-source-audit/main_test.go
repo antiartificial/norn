@@ -71,3 +71,25 @@ func TestCatalogClosureRejectsMissingReferencedType(t *testing.T) {
 		{ID: "model.Operation"}, {ID: "model.OperationReceipt"},
 	}})
 }
+
+func TestTargetCatalogAcceptsOnlyOptionalPointerAdditions(t *testing.T) {
+	old := catalogType{ID: "fleet.PlanRequest", Fields: []catalogField{{Name: "desired", Type: "*int", JSONTag: `json:"desired,omitempty"`}}}
+	added := catalogField{Name: "protectedFleetApplyRule", Type: "*fleet.ProtectedFleetApplyRule", JSONTag: `json:"protectedFleetApplyRule,omitempty"`}
+	target := catalogType{ID: old.ID, Fields: append(append([]catalogField(nil), old.Fields...), added)}
+	catalog := schemaCatalog{TargetTypes: []catalogType{target}}
+	if !targetCatalogTypeMatches(catalog, old.ID, old, target) {
+		t.Fatal("rejected reviewed optional pointer addition")
+	}
+	for _, mutation := range []func(*catalogType){
+		func(item *catalogType) { item.Fields[0].JSONTag = `json:"other,omitempty"` },
+		func(item *catalogType) { item.Fields[1].Type = "fleet.ProtectedFleetApplyRule" },
+		func(item *catalogType) { item.Fields[1].JSONTag = `json:"protectedFleetApplyRule"` },
+		func(item *catalogType) { item.Fields = item.Fields[1:] },
+	} {
+		changed := catalogType{ID: target.ID, Fields: append([]catalogField(nil), target.Fields...)}
+		mutation(&changed)
+		if targetCatalogTypeMatches(schemaCatalog{TargetTypes: []catalogType{changed}}, old.ID, old, changed) {
+			t.Fatal("accepted incompatible target field change")
+		}
+	}
+}

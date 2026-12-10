@@ -1585,7 +1585,8 @@ func (c *Client) putContentAt(ctx context.Context, token, repoPath, branch, sha,
 }
 
 func protectedPlanReviewReceipt(plan *fleet.CapacityPlan) bool {
-	return plan != nil && (plan.ProtectedApplyPrestate != nil || plan.ProtectedApplyTransitionRule != nil)
+	return plan != nil && (plan.ProtectedApplyPrestate != nil || plan.ProtectedApplyTransitionRule != nil ||
+		plan.ProtectedFleetApplyPrestate != nil || plan.ProtectedFleetApplyRule != nil)
 }
 
 // planReviewReceipt creates the deterministic, plan-ID-addressed review
@@ -1598,6 +1599,33 @@ func planReviewReceipt(planID, planDigest, sourceDigest, poolName, action string
 	}
 	if capacityPlan != nil && (capacityPlan.ID != planID || capacityPlan.Digest != planDigest || capacityPlan.SourceDigest != sourceDigest || capacityPlan.Pool != poolName || capacityPlan.Action != action || !reflect.DeepEqual(capacityPlan.Proposed, proposed) || !reflect.DeepEqual(capacityPlan.TemporaryRunnerSSH, temporaryRunnerSSH)) {
 		return "", nil, fmt.Errorf("plan review receipt does not match capacity plan")
+	}
+	if capacityPlan != nil && (capacityPlan.ProtectedFleetApplyPrestate != nil || capacityPlan.ProtectedFleetApplyRule != nil) {
+		form, err := capacityPlan.ProtectedTerminalForm()
+		if err != nil || form != "whole-fleet" || !strings.HasPrefix(capacityPlan.Signature, "hmac-sha256:") || !sha256Re.MatchString(strings.TrimPrefix(capacityPlan.Signature, "hmac-sha256:")) {
+			return "", nil, fmt.Errorf("whole-fleet plan review receipt is invalid")
+		}
+		receipt := struct {
+			SchemaVersion      string                            `json:"schemaVersion"`
+			PlanID             string                            `json:"planID"`
+			PlanDigest         string                            `json:"planDigest"`
+			PlanSignature      string                            `json:"planSignature"`
+			SourceDigest       string                            `json:"sourceDigest"`
+			NodePool           string                            `json:"nodePool"`
+			Action             string                            `json:"action"`
+			Proposed           fleet.NodePool                    `json:"proposed"`
+			TemporaryRunnerSSH bool                              `json:"temporaryRunnerSSH"`
+			ProtectedPrestate  fleet.ProtectedFleetApplyPrestate `json:"protectedFleetApplyPrestate"`
+			ProtectedRule      fleet.ProtectedFleetApplyRule     `json:"protectedFleetApplyRule"`
+		}{"norn.fleet-plan-review-receipt/v3", planID, planDigest,
+			capacityPlan.Signature, sourceDigest, poolName, action, proposed,
+			temporaryRunnerSSH != nil && *temporaryRunnerSSH,
+			*capacityPlan.ProtectedFleetApplyPrestate, *capacityPlan.ProtectedFleetApplyRule}
+		encoded, err := json.MarshalIndent(receipt, "", "  ")
+		if err != nil {
+			return "", nil, fmt.Errorf("encode whole-fleet plan review receipt: %w", err)
+		}
+		return ".norn/fleet-plan-receipts/" + strings.ToLower(planID) + ".json", append(encoded, '\n'), nil
 	}
 	if capacityPlan != nil && (capacityPlan.ProtectedApplyPrestate != nil || capacityPlan.ProtectedApplyTransitionRule != nil) {
 		if capacityPlan.ProtectedApplyPrestate == nil || capacityPlan.ProtectedApplyTransitionRule == nil || !capacityPlan.ProtectedApplyPrestate.Valid() || !capacityPlan.ProtectedApplyTransitionRule.Valid() || !strings.HasPrefix(capacityPlan.Signature, "hmac-sha256:") || !sha256Re.MatchString(strings.TrimPrefix(capacityPlan.Signature, "hmac-sha256:")) {

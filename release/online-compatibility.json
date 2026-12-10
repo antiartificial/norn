@@ -19,16 +19,16 @@
   },
   "migrationIDs": [],
   "migrationStrategy": "none",
-  "newSchemaSHA256": "8f1e86942c146cf207274e4a2ac4ba17967323127962bf2f3229eff729cece4d",
+  "newSchemaSHA256": "4e154cb49d2a4d67b6fce8900f38f69e672b79421ca20d7bd86d01ed224e01b7",
   "oldSchemaSHA256": "8f1e86942c146cf207274e4a2ac4ba17967323127962bf2f3229eff729cece4d",
   "oldSourceSHA": "fa301fa5f881b847a26f61a501092f9a9dd090fd",
   "schema": {
     "newRead": {
-      "max": 1,
+      "max": 2,
       "min": 1
     },
     "newWrite": {
-      "max": 1,
+      "max": 2,
       "min": 1
     },
     "oldRead": {
@@ -56,7 +56,7 @@
     ],
     "apiMajor": 1,
     "baselineSourceSHA": "fa301fa5f881b847a26f61a501092f9a9dd090fd",
-    "catalogRevision": 1,
+    "catalogRevision": 2,
     "dynamicMapProjections": {
       "model.Operation.metadata": {
         "keys": [
@@ -100,7 +100,200 @@
       "time.Time uses the Go encoding/json RFC3339 representation; time values are not a global schema epoch."
     ],
     "planKind": "fleet.capacity-plan",
-    "schemaVersion": "norn.online-fleet-plan-schema-catalog/v1",
+    "schemaVersion": "norn.online-fleet-plan-schema-catalog/v2",
+    "targetTypes": [
+      {
+        "fields": [
+          {
+            "jsonTag": "json:\"action\"",
+            "name": "action",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"cluster\"",
+            "name": "cluster",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"current\"",
+            "name": "current",
+            "type": "fleet.NodePool"
+          },
+          {
+            "jsonTag": "json:\"digest\"",
+            "name": "digest",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"findings\"",
+            "name": "findings",
+            "type": "[]fleet.Finding"
+          },
+          {
+            "jsonTag": "json:\"id\"",
+            "name": "id",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"pool\"",
+            "name": "pool",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"proposed\"",
+            "name": "proposed",
+            "type": "fleet.NodePool"
+          },
+          {
+            "jsonTag": "json:\"protectedApplyPrestate,omitempty\"",
+            "name": "protectedApplyPrestate",
+            "type": "*fleet.ProtectedApplyPrestate"
+          },
+          {
+            "jsonTag": "json:\"protectedApplyTransitionRule,omitempty\"",
+            "name": "protectedApplyTransitionRule",
+            "type": "*fleet.ProtectedApplyTransitionRule"
+          },
+          {
+            "jsonTag": "json:\"protectedFleetApplyPrestate,omitempty\"",
+            "name": "protectedFleetApplyPrestate",
+            "type": "*fleet.ProtectedFleetApplyPrestate"
+          },
+          {
+            "jsonTag": "json:\"protectedFleetApplyRule,omitempty\"",
+            "name": "protectedFleetApplyRule",
+            "type": "*fleet.ProtectedFleetApplyRule"
+          },
+          {
+            "jsonTag": "json:\"reason,omitempty\"",
+            "name": "reason",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"schemaVersion\"",
+            "name": "schemaVersion",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"signature,omitempty\"",
+            "name": "signature",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"sourceDigest\"",
+            "name": "sourceDigest",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"strategy\"",
+            "name": "strategy",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"temporaryRunnerSSH,omitempty\"",
+            "name": "temporaryRunnerSSH",
+            "type": "*bool"
+          },
+          {
+            "jsonTag": "json:\"workflowUrl,omitempty\"",
+            "name": "workflowUrl",
+            "type": "string"
+          }
+        ],
+        "id": "fleet.CapacityPlan",
+        "schemaVersion": "norn.fleet-capacity-plan/v1"
+      },
+      {
+        "fields": [
+          {
+            "jsonTag": "json:\"desired,omitempty\"",
+            "name": "desired",
+            "type": "*int"
+          },
+          {
+            "jsonTag": "json:\"protectedApplyPrestate,omitempty\"",
+            "name": "protectedApplyPrestate",
+            "type": "*fleet.ProtectedApplyPrestate"
+          },
+          {
+            "jsonTag": "json:\"protectedApplyTransitionRule,omitempty\"",
+            "name": "protectedApplyTransitionRule",
+            "type": "*fleet.ProtectedApplyTransitionRule"
+          },
+          {
+            "jsonTag": "json:\"protectedFleetApplyPrestate,omitempty\"",
+            "name": "protectedFleetApplyPrestate",
+            "type": "*fleet.ProtectedFleetApplyPrestate"
+          },
+          {
+            "jsonTag": "json:\"protectedFleetApplyRule,omitempty\"",
+            "name": "protectedFleetApplyRule",
+            "type": "*fleet.ProtectedFleetApplyRule"
+          },
+          {
+            "jsonTag": "json:\"reason,omitempty\"",
+            "name": "reason",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"size,omitempty\"",
+            "name": "size",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"strategy,omitempty\"",
+            "name": "strategy",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"temporaryRunnerSSH,omitempty\"",
+            "name": "temporaryRunnerSSH",
+            "type": "*bool"
+          }
+        ],
+        "id": "fleet.PlanRequest"
+      },
+      {
+        "fields": [
+          {
+            "jsonTag": "json:\"providerAccountUUID\"",
+            "name": "providerAccountUUID",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"providerInventorySHA256\"",
+            "name": "providerInventorySHA256",
+            "type": "string"
+          },
+          {
+            "jsonTag": "json:\"spaces\"",
+            "name": "spaces",
+            "type": "fleet.ProtectedApplyStateSpaces"
+          },
+          {
+            "jsonTag": "json:\"topologyApprovalSHA256\"",
+            "name": "topologyApprovalSHA256",
+            "type": "string"
+          }
+        ],
+        "id": "fleet.ProtectedFleetApplyPrestate"
+      },
+      {
+        "fields": [
+          {
+            "jsonTag": "json:\"expectedCounts\"",
+            "name": "expectedCounts",
+            "type": "map[string]int"
+          },
+          {
+            "jsonTag": "json:\"stateChange\"",
+            "name": "stateChange",
+            "type": "string"
+          }
+        ],
+        "id": "fleet.ProtectedFleetApplyRule"
+      }
+    ],
     "types": [
       {
         "fields": [
@@ -776,7 +969,7 @@
       }
     ]
   },
-  "schemaCatalogSHA256": "8f1e86942c146cf207274e4a2ac4ba17967323127962bf2f3229eff729cece4d",
+  "schemaCatalogSHA256": "4e154cb49d2a4d67b6fce8900f38f69e672b79421ca20d7bd86d01ed224e01b7",
   "schemaVersion": "norn.norn-online-compatibility-declaration/v2",
   "scope": {
     "api": "shared capacity-plan endpoints only",
@@ -790,9 +983,9 @@
     },
     "rangeSemantics": {
       "api": "HTTP route major for the apiEndpoints enumerated in schemaCatalog",
-      "schema": "revision of the named schemaCatalog only; not a global database epoch"
+      "schema": "revision of the named schemaCatalog; new code reads and writes v1 single-target and v2 whole-fleet forms; old code is v1 only"
     },
-    "schemaCatalogRevision": 1,
+    "schemaCatalogRevision": 2,
     "statefulWorkloadCompatibility": "not-tested",
     "workloadRouteContinuity": "not-tested"
   }

@@ -113,6 +113,8 @@ type PlanRequest struct {
 	TemporaryRunnerSSH           *bool                         `json:"temporaryRunnerSSH,omitempty"`
 	ProtectedApplyPrestate       *ProtectedApplyPrestate       `json:"protectedApplyPrestate,omitempty"`
 	ProtectedApplyTransitionRule *ProtectedApplyTransitionRule `json:"protectedApplyTransitionRule,omitempty"`
+	ProtectedFleetApplyPrestate  *ProtectedFleetApplyPrestate  `json:"protectedFleetApplyPrestate,omitempty"`
+	ProtectedFleetApplyRule      *ProtectedFleetApplyRule      `json:"protectedFleetApplyRule,omitempty"`
 }
 
 // ProtectedApplyPrestate is the reviewed provider and state snapshot before
@@ -147,6 +149,39 @@ type ObservedProtectedApplyPoststate struct {
 	Spaces              ProtectedApplyStateSpaces `json:"spaces"`
 }
 
+// ProtectedFleetApplyPrestate binds an entire provider census and the owner's
+// approved topology before a multi-resource create or scale.
+type ProtectedFleetApplyPrestate struct {
+	ProviderAccountUUID     string                    `json:"providerAccountUUID"`
+	Spaces                  ProtectedApplyStateSpaces `json:"spaces"`
+	ProviderInventorySHA256 string                    `json:"providerInventorySHA256"`
+	TopologyApprovalSHA256  string                    `json:"topologyApprovalSHA256"`
+}
+
+type ProtectedFleetApplyRule struct {
+	StateChange    string         `json:"stateChange"`
+	ExpectedCounts map[string]int `json:"expectedCounts"`
+}
+
+type ObservedProtectedFleetApplyPoststate struct {
+	ProviderAccountUUID     string                    `json:"providerAccountUUID"`
+	Spaces                  ProtectedApplyStateSpaces `json:"spaces"`
+	ProviderInventorySHA256 string                    `json:"providerInventorySHA256"`
+	ResourceIDs             map[string][]string       `json:"resourceIDs"`
+}
+
+type ProtectedFleetApplyTerminalIntent struct {
+	SchemaVersion          string                               `json:"schemaVersion"`
+	PlanID                 string                               `json:"planId"`
+	AttemptID              string                               `json:"attemptId"`
+	SourceCommit           string                               `json:"sourceCommit"`
+	PlanSHA256             string                               `json:"planSha256"`
+	ApprovedPrestate       ProtectedFleetApplyPrestate          `json:"approvedPrestate"`
+	ApprovedTransitionRule ProtectedFleetApplyRule              `json:"approvedTransitionRule"`
+	ObservedPoststate      ObservedProtectedFleetApplyPoststate `json:"observedPoststate"`
+	CanonicalDigest        string                               `json:"canonicalDigest"`
+}
+
 // ProtectedApplyTerminalIntent is the server-derived terminal form consumed
 // by the independent verifier. CanonicalDigest hashes every field except
 // itself using canonical JSON.
@@ -179,6 +214,8 @@ type CapacityPlan struct {
 	TemporaryRunnerSSH           *bool                         `json:"temporaryRunnerSSH,omitempty"`
 	ProtectedApplyPrestate       *ProtectedApplyPrestate       `json:"protectedApplyPrestate,omitempty"`
 	ProtectedApplyTransitionRule *ProtectedApplyTransitionRule `json:"protectedApplyTransitionRule,omitempty"`
+	ProtectedFleetApplyPrestate  *ProtectedFleetApplyPrestate  `json:"protectedFleetApplyPrestate,omitempty"`
+	ProtectedFleetApplyRule      *ProtectedFleetApplyRule      `json:"protectedFleetApplyRule,omitempty"`
 	Findings                     []Finding                     `json:"findings"`
 	Digest                       string                        `json:"digest"`
 	Signature                    string                        `json:"signature,omitempty"`
@@ -190,16 +227,18 @@ const ReconciliationSchemaVersion = "norn.fleet-reconciliation/v1"
 // protected infrastructure runner. Checkpoints are append-only so a restarted
 // runner can discover the last proven phase without trusting its local disk.
 type ReconciliationRequest struct {
-	SchemaVersion                   string                           `json:"schemaVersion"`
-	AttemptID                       string                           `json:"attemptId,omitempty"`
-	Phase                           string                           `json:"phase"`
-	Status                          string                           `json:"status"`
-	CommitSHA                       string                           `json:"commitSha"`
-	PlanSHA256                      string                           `json:"planSha256"`
-	StateSerial                     int64                            `json:"stateSerial,omitempty"`
-	EvidenceDigest                  string                           `json:"evidenceDigest"`
-	ObservedProtectedApplyPoststate *ObservedProtectedApplyPoststate `json:"observedProtectedApplyPoststate,omitempty"`
-	ProtectedApplyTerminalDigest    string                           `json:"protectedApplyTerminalDigest,omitempty"`
+	SchemaVersion                        string                                `json:"schemaVersion"`
+	AttemptID                            string                                `json:"attemptId,omitempty"`
+	Phase                                string                                `json:"phase"`
+	Status                               string                                `json:"status"`
+	CommitSHA                            string                                `json:"commitSha"`
+	PlanSHA256                           string                                `json:"planSha256"`
+	StateSerial                          int64                                 `json:"stateSerial,omitempty"`
+	EvidenceDigest                       string                                `json:"evidenceDigest"`
+	ObservedProtectedApplyPoststate      *ObservedProtectedApplyPoststate      `json:"observedProtectedApplyPoststate,omitempty"`
+	ProtectedApplyTerminalDigest         string                                `json:"protectedApplyTerminalDigest,omitempty"`
+	ObservedProtectedFleetApplyPoststate *ObservedProtectedFleetApplyPoststate `json:"observedProtectedFleetApplyPoststate,omitempty"`
+	ProtectedFleetApplyTerminalDigest    string                                `json:"protectedFleetApplyTerminalDigest,omitempty"`
 	// IngressInventoryDigest binds a private Fleet hook snapshot to the
 	// successful nodes_configured checkpoint. Its host list is stored in the
 	// protected reconciliation payload for later route observation.

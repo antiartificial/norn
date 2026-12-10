@@ -10,12 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"norn/v2/api/config"
 	"norn/v2/api/etcdstore"
@@ -32,6 +34,52 @@ var protectedTerminalPlanRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type protectedTerminalReceiptStore interface {
 	GetFleetRunnerTerminalReceipt(context.Context, string, string) (etcdstore.FleetRunnerTerminalReceipt, error)
+}
+
+type protectedTerminalReconciliationSnapshot struct {
+	OperationID                       string                                      `json:"operationId"`
+	OperationKind                     string                                      `json:"operationKind"`
+	OperationRef                      string                                      `json:"operationRef"`
+	AcceptanceIntentID                string                                      `json:"acceptanceIntentId"`
+	AcceptedAt                        time.Time                                   `json:"acceptedAt"`
+	CanonicalDigest                   string                                      `json:"canonicalDigest"`
+	Phase                             string                                      `json:"phase"`
+	Status                            string                                      `json:"status"`
+	AttemptID                         string                                      `json:"attemptId"`
+	CommitSHA                         string                                      `json:"commitSha"`
+	PlanSHA256                        string                                      `json:"planSha256"`
+	TerminalForm                      string                                      `json:"terminalForm,omitempty"`
+	ApprovedPrestate                  *fleet.ProtectedApplyPrestate               `json:"approvedPrestate,omitempty"`
+	ApprovedTransitionRule            *fleet.ProtectedApplyTransitionRule         `json:"approvedTransitionRule,omitempty"`
+	ObservedPoststate                 *fleet.ObservedProtectedApplyPoststate      `json:"observedPoststate,omitempty"`
+	ProtectedApplyTerminalDigest      string                                      `json:"protectedApplyTerminalDigest,omitempty"`
+	ApprovedFleetPrestate             *fleet.ProtectedFleetApplyPrestate          `json:"approvedFleetPrestate,omitempty"`
+	ApprovedFleetRule                 *fleet.ProtectedFleetApplyRule              `json:"approvedFleetRule,omitempty"`
+	ObservedFleetPoststate            *fleet.ObservedProtectedFleetApplyPoststate `json:"observedFleetPoststate,omitempty"`
+	ProtectedFleetApplyTerminalDigest string                                      `json:"protectedFleetApplyTerminalDigest,omitempty"`
+}
+
+func protectedTerminalFormMatches(receipt etcdstore.FleetRunnerTerminalReceipt,
+	reconciliation fleet.ReconciliationRequest) bool {
+	a := receipt.Attempt
+	single, whole := receipt.ProtectedApplyTerminalIntent, receipt.ProtectedFleetApplyTerminalIntent
+	if (single == nil) == (whole == nil) {
+		return false
+	}
+	if single != nil {
+		return single.Valid() && single.PlanID == a.PlanID && single.AttemptID == a.ID &&
+			single.SourceCommit == a.CommitSHA && single.PlanSHA256 == a.PlanSHA256 &&
+			reconciliation.ProtectedApplyTerminalDigest == single.CanonicalDigest &&
+			reflect.DeepEqual(reconciliation.ObservedProtectedApplyPoststate, &single.ObservedPoststate) &&
+			reconciliation.ObservedProtectedFleetApplyPoststate == nil &&
+			reconciliation.ProtectedFleetApplyTerminalDigest == ""
+	}
+	return whole.Valid() && whole.PlanID == a.PlanID && whole.AttemptID == a.ID &&
+		whole.SourceCommit == a.CommitSHA && whole.PlanSHA256 == a.PlanSHA256 &&
+		reconciliation.ProtectedFleetApplyTerminalDigest == whole.CanonicalDigest &&
+		reflect.DeepEqual(reconciliation.ObservedProtectedFleetApplyPoststate, &whole.ObservedPoststate) &&
+		reconciliation.ObservedProtectedApplyPoststate == nil &&
+		reconciliation.ProtectedApplyTerminalDigest == ""
 }
 
 func registerEtcdFleetProtectedTerminalVerifierRoute(router chi.Router, cfg *config.Config, identities *etcdstore.AuthStore, state protectedTerminalReceiptStore) {
@@ -77,7 +125,7 @@ func etcdProtectedTerminalVerifierRead(state protectedTerminalReceiptStore, repo
 			return
 		}
 		receipt, err := state.GetFleetRunnerTerminalReceipt(r.Context(), planID, attemptID)
-		if errors.Is(err, etcdstore.ErrNotFound) {
+		if errors.Is(err, etcdstore.ErrNotFound) || errors.Is(err, pgx.ErrNoRows) {
 			handler.WriteControlProblem(w, r, http.StatusConflict, "protected_terminal_unproven", "the exact protected attempt has no terminal reconciliation receipt")
 			return
 		}
@@ -86,7 +134,6 @@ func etcdProtectedTerminalVerifierRead(state protectedTerminalReceiptStore, repo
 			return
 		}
 		attempt, accepted := receipt.Attempt, receipt.Reconciliation
-		terminal := receipt.ProtectedApplyTerminalIntent
 		reconciliation, reconciliationErr := store.FleetReconciliationRequestFromOperation(accepted.Operation)
 		predecessor := "postchange_verified"
 		if attempt.PlanID != planID || attempt.ID != attemptID || attempt.Status != "succeeded" || attempt.CurrentPhase != "complete" || attempt.FinishedAt == nil ||
@@ -94,66 +141,56 @@ func etcdProtectedTerminalVerifierRead(state protectedTerminalReceiptStore, repo
 			!protectedTerminalRunMatches(attempt.RunnerAttemptID, attempt.WorkflowURL, repository, runID, runAttempt) || accepted.Operation.ID == "" ||
 			accepted.Operation.Kind != "fleet.reconciliation" || accepted.Operation.Ref != planID || accepted.AcceptanceIntentID == "" ||
 			accepted.Intent.ID != accepted.AcceptanceIntentID || accepted.Intent.OperationID != accepted.Operation.ID || accepted.Intent.AcceptedAt.IsZero() ||
-			accepted.Intent.CanonicalDigest == "" || terminal == nil || !terminal.Valid() ||
-			terminal.PlanID != attempt.PlanID || terminal.AttemptID != attempt.ID || terminal.SourceCommit != attempt.CommitSHA || terminal.PlanSHA256 != attempt.PlanSHA256 ||
-			reconciliationErr != nil || reconciliation.ProtectedApplyTerminalDigest != terminal.CanonicalDigest ||
+			accepted.Intent.CanonicalDigest == "" || reconciliationErr != nil ||
+			!protectedTerminalFormMatches(receipt, reconciliation) ||
 			reconciliation.Status != "succeeded" || reconciliation.Phase != predecessor || reconciliation.AttemptID != attempt.ID ||
 			reconciliation.CommitSHA != attempt.CommitSHA || reconciliation.PlanSHA256 != attempt.PlanSHA256 {
 			handler.WriteControlProblem(w, r, http.StatusConflict, "protected_terminal_selector_mismatch", "stored terminal receipt does not match the exact protected runner selectors")
 			return
 		}
+		terminal := protectedTerminalReconciliationSnapshot{
+			OperationID: accepted.Operation.ID, OperationKind: accepted.Operation.Kind,
+			OperationRef: accepted.Operation.Ref, AcceptanceIntentID: accepted.AcceptanceIntentID,
+			AcceptedAt: accepted.Intent.AcceptedAt, CanonicalDigest: accepted.Intent.CanonicalDigest,
+			Phase: reconciliation.Phase, Status: reconciliation.Status,
+			AttemptID: reconciliation.AttemptID, CommitSHA: reconciliation.CommitSHA,
+			PlanSHA256: reconciliation.PlanSHA256,
+		}
+		schema := "norn.fleet-protected-terminal-verifier-snapshot/v1"
+		if single := receipt.ProtectedApplyTerminalIntent; single != nil {
+			terminal.ApprovedPrestate = &single.ApprovedPrestate
+			terminal.ApprovedTransitionRule = &single.ApprovedTransitionRule
+			terminal.ObservedPoststate = &single.ObservedPoststate
+			terminal.ProtectedApplyTerminalDigest = single.CanonicalDigest
+		} else {
+			whole := receipt.ProtectedFleetApplyTerminalIntent
+			schema = "norn.fleet-protected-terminal-verifier-snapshot/v2"
+			terminal.TerminalForm = "whole-fleet"
+			terminal.ApprovedFleetPrestate = &whole.ApprovedPrestate
+			terminal.ApprovedFleetRule = &whole.ApprovedTransitionRule
+			terminal.ObservedFleetPoststate = &whole.ObservedPoststate
+			terminal.ProtectedFleetApplyTerminalDigest = whole.CanonicalDigest
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(struct {
-			SchemaVersion          string     `json:"schemaVersion"`
-			Verification           string     `json:"verification"`
-			ObservedAt             time.Time  `json:"observedAt"`
-			PlanID                 string     `json:"planId"`
-			AttemptID              string     `json:"attemptId"`
-			GitHubRunID            string     `json:"githubRunId"`
-			GitHubRunAttempt       string     `json:"githubRunAttempt"`
-			SourceCommit           string     `json:"sourceCommit"`
-			PlanSHA256             string     `json:"planSha256"`
-			Status                 string     `json:"status"`
-			CurrentPhase           string     `json:"currentPhase"`
-			FinishedAt             *time.Time `json:"finishedAt"`
-			TerminalReconciliation struct {
-				OperationID                  string                                `json:"operationId"`
-				OperationKind                string                                `json:"operationKind"`
-				OperationRef                 string                                `json:"operationRef"`
-				AcceptanceIntentID           string                                `json:"acceptanceIntentId"`
-				AcceptedAt                   time.Time                             `json:"acceptedAt"`
-				CanonicalDigest              string                                `json:"canonicalDigest"`
-				Phase                        string                                `json:"phase"`
-				Status                       string                                `json:"status"`
-				AttemptID                    string                                `json:"attemptId"`
-				CommitSHA                    string                                `json:"commitSha"`
-				PlanSHA256                   string                                `json:"planSha256"`
-				ApprovedPrestate             fleet.ProtectedApplyPrestate          `json:"approvedPrestate"`
-				ApprovedTransitionRule       fleet.ProtectedApplyTransitionRule    `json:"approvedTransitionRule"`
-				ObservedPoststate            fleet.ObservedProtectedApplyPoststate `json:"observedPoststate"`
-				ProtectedApplyTerminalDigest string                                `json:"protectedApplyTerminalDigest"`
-			} `json:"terminalReconciliation"`
+			SchemaVersion          string                                  `json:"schemaVersion"`
+			Verification           string                                  `json:"verification"`
+			ObservedAt             time.Time                               `json:"observedAt"`
+			PlanID                 string                                  `json:"planId"`
+			AttemptID              string                                  `json:"attemptId"`
+			GitHubRunID            string                                  `json:"githubRunId"`
+			GitHubRunAttempt       string                                  `json:"githubRunAttempt"`
+			SourceCommit           string                                  `json:"sourceCommit"`
+			PlanSHA256             string                                  `json:"planSha256"`
+			Status                 string                                  `json:"status"`
+			CurrentPhase           string                                  `json:"currentPhase"`
+			FinishedAt             *time.Time                              `json:"finishedAt"`
+			TerminalReconciliation protectedTerminalReconciliationSnapshot `json:"terminalReconciliation"`
 		}{
-			SchemaVersion: "norn.fleet-protected-terminal-verifier-snapshot/v1", Verification: "norn-server-verified", ObservedAt: time.Now().UTC(), PlanID: attempt.PlanID, AttemptID: attempt.ID,
+			SchemaVersion: schema, Verification: "norn-server-verified", ObservedAt: time.Now().UTC(), PlanID: attempt.PlanID, AttemptID: attempt.ID,
 			GitHubRunID: runID, GitHubRunAttempt: runAttempt, SourceCommit: attempt.CommitSHA, PlanSHA256: attempt.PlanSHA256,
 			Status: attempt.Status, CurrentPhase: attempt.CurrentPhase, FinishedAt: attempt.FinishedAt,
-			TerminalReconciliation: struct {
-				OperationID                  string                                `json:"operationId"`
-				OperationKind                string                                `json:"operationKind"`
-				OperationRef                 string                                `json:"operationRef"`
-				AcceptanceIntentID           string                                `json:"acceptanceIntentId"`
-				AcceptedAt                   time.Time                             `json:"acceptedAt"`
-				CanonicalDigest              string                                `json:"canonicalDigest"`
-				Phase                        string                                `json:"phase"`
-				Status                       string                                `json:"status"`
-				AttemptID                    string                                `json:"attemptId"`
-				CommitSHA                    string                                `json:"commitSha"`
-				PlanSHA256                   string                                `json:"planSha256"`
-				ApprovedPrestate             fleet.ProtectedApplyPrestate          `json:"approvedPrestate"`
-				ApprovedTransitionRule       fleet.ProtectedApplyTransitionRule    `json:"approvedTransitionRule"`
-				ObservedPoststate            fleet.ObservedProtectedApplyPoststate `json:"observedPoststate"`
-				ProtectedApplyTerminalDigest string                                `json:"protectedApplyTerminalDigest"`
-			}{accepted.Operation.ID, accepted.Operation.Kind, accepted.Operation.Ref, accepted.AcceptanceIntentID, accepted.Intent.AcceptedAt, accepted.Intent.CanonicalDigest, reconciliation.Phase, reconciliation.Status, reconciliation.AttemptID, reconciliation.CommitSHA, reconciliation.PlanSHA256, terminal.ApprovedPrestate, terminal.ApprovedTransitionRule, terminal.ObservedPoststate, terminal.CanonicalDigest},
+			TerminalReconciliation: terminal,
 		})
 	}
 }

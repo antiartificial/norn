@@ -417,6 +417,48 @@ func TestPlanReviewReceiptV2BindsSignedProtectedCapacityPlan(t *testing.T) {
 	}
 }
 
+func TestWholeFleetPlanReviewReceiptBindsSignedTopology(t *testing.T) {
+	planID := "88888888-8888-4888-8888-888888888888"
+	digest := "sha256:" + strings.Repeat("a", 64)
+	source := "sha256:" + strings.Repeat("b", 64)
+	pre := &fleet.ProtectedFleetApplyPrestate{
+		ProviderAccountUUID:     "work-account",
+		Spaces:                  fleet.ProtectedApplyStateSpaces{Bucket: "bucket", Key: "state", Lineage: "lineage", Serial: 24, VersionID: "old", RawSHA256: strings.Repeat("c", 64)},
+		ProviderInventorySHA256: strings.Repeat("d", 64),
+		TopologyApprovalSHA256:  strings.Repeat("e", 64),
+	}
+	rule := &fleet.ProtectedFleetApplyRule{StateChange: "write", ExpectedCounts: map[string]int{
+		"digitalocean_database_cluster": 1, "digitalocean_droplet": 7,
+		"digitalocean_firewall": 0, "digitalocean_loadbalancer": 0,
+		"digitalocean_project": 0, "digitalocean_vpc": 0,
+		"digitalocean_vpc_peering": 0,
+	}}
+	plan := &fleet.CapacityPlan{ID: planID, Digest: digest, Signature: "hmac-sha256:" + strings.Repeat("f", 64),
+		SourceDigest: source, Pool: "control", Action: "reconcile",
+		ProtectedFleetApplyPrestate: pre, ProtectedFleetApplyRule: rule}
+	if !protectedPlanReviewReceipt(plan) {
+		t.Fatal("whole-fleet plan was not classified as protected")
+	}
+	path, encoded, err := planReviewReceipt(planID, digest, source, "control", "reconcile", plan.Proposed, nil, plan)
+	if err != nil || path != ".norn/fleet-plan-receipts/"+planID+".json" {
+		t.Fatalf("whole-fleet receipt failed: %q %v", path, err)
+	}
+	var receipt struct {
+		SchemaVersion     string                            `json:"schemaVersion"`
+		PlanDigest        string                            `json:"planDigest"`
+		ProtectedPrestate fleet.ProtectedFleetApplyPrestate `json:"protectedFleetApplyPrestate"`
+		ProtectedRule     fleet.ProtectedFleetApplyRule     `json:"protectedFleetApplyRule"`
+	}
+	if err := json.Unmarshal(encoded, &receipt); err != nil || receipt.SchemaVersion != "norn.fleet-plan-review-receipt/v3" || receipt.PlanDigest != digest || !reflect.DeepEqual(receipt.ProtectedPrestate, *pre) || !reflect.DeepEqual(receipt.ProtectedRule, *rule) {
+		t.Fatalf("whole-fleet receipt does not bind reviewed plan: %v", err)
+	}
+	tampered := *plan
+	tampered.ProtectedApplyPrestate = &fleet.ProtectedApplyPrestate{}
+	if _, _, err := planReviewReceipt(planID, digest, source, "control", "reconcile", plan.Proposed, nil, &tampered); err == nil {
+		t.Fatal("mixed terminal forms were accepted")
+	}
+}
+
 func TestCreatePullRequestWritesV2ReceiptWithTopologyChange(t *testing.T) {
 	document := []byte("apiVersion: norn.dev/fleet/v1\nkind: Cluster\nmetadata:\n  repository: acme/norn-fleet\n  environment: production\ncluster:\n  name: production-nyc3\n  provider: digitalocean\n  region: nyc3\nnodePools:\n  control:\n    size: s-4vcpu-8gb\n    min: 2\n    desired: 2\n    max: 3\n    replacement:\n      strategy: blueGreen\n      requireCapacityHeadroom: true\n      requireReadiness: true\n")
 	parsed, report := fleet.ParseAndValidate(document)

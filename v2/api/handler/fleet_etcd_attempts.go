@@ -383,6 +383,40 @@ func (h *EtcdFleetRunnerHandler) TerminalReceipt(w http.ResponseWriter, r *http.
 	writeJSON(w, receipt)
 }
 
+// ApprovedFleetTerminal gives the bound GitHub runner only the immutable
+// whole-fleet observation contract it needs after provider apply. It does not
+// expose the rest of the capacity plan or grant a general operation read.
+func (h *EtcdFleetRunnerHandler) ApprovedFleetTerminal(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.workload(w, r); !ok {
+		return
+	}
+	item, ok := h.ownAttemptAs(w, r, false, false)
+	if !ok {
+		return
+	}
+	plan, ok := h.plan(w, r)
+	if !ok {
+		return
+	}
+	typed, err := typedCapacityPlan(plan)
+	if err != nil || typed.ProtectedFleetApplyPrestate == nil || typed.ProtectedFleetApplyRule == nil {
+		WriteControlProblem(w, r, http.StatusConflict, "fleet_terminal_plan_unavailable", "approved whole-fleet terminal contract is absent")
+		return
+	}
+	if form, err := typed.ProtectedTerminalForm(); err != nil || form != "whole-fleet" {
+		WriteControlProblem(w, r, http.StatusConflict, "fleet_terminal_plan_invalid", "approved whole-fleet terminal contract is invalid")
+		return
+	}
+	preventSensitiveResponseCaching(w)
+	writeJSON(w, map[string]interface{}{
+		"schemaVersion": "norn.fleet-approved-terminal-observation/v1",
+		"planId":        item.PlanID, "attemptId": item.ID,
+		"planDigest":             typed.Digest,
+		"approvedPrestate":       typed.ProtectedFleetApplyPrestate,
+		"approvedTransitionRule": typed.ProtectedFleetApplyRule,
+	})
+}
+
 func (h *EtcdFleetRunnerHandler) ValidateFenceBinding(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.workload(w, r); !ok {
 		return
@@ -448,7 +482,9 @@ func etcdFleetReconciliationPhasesForPlan(plan *model.Operation) []string {
 	if plan != nil {
 		if encoded, err := json.Marshal(plan.Payload); err == nil {
 			var typed fleet.CapacityPlan
-			poststate = json.Unmarshal(encoded, &typed) == nil && typed.ProtectedApplyPrestate != nil && typed.ProtectedApplyTransitionRule != nil
+			poststate = json.Unmarshal(encoded, &typed) == nil &&
+				((typed.ProtectedApplyPrestate != nil && typed.ProtectedApplyTransitionRule != nil) ||
+					(typed.ProtectedFleetApplyPrestate != nil && typed.ProtectedFleetApplyRule != nil))
 		}
 	}
 	return lifecycle.PhasesWithProtectedPoststate(lifecycle.V3, true, poststate)

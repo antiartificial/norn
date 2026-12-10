@@ -199,6 +199,15 @@ func (h *Handler) OperationStore() store.OperationStore {
 	return h.operationStore
 }
 
+// FleetTerminalVerifierDB exposes the handler's durable Fleet authority to
+// the separate, read-only protected terminal verifier route assembler.
+func (h *Handler) FleetTerminalVerifierDB() *store.DB {
+	if h == nil {
+		return nil
+	}
+	return h.db
+}
+
 // OperationStoreError reports invalid operation-acceptance policy discovered
 // while assembling the handler. Startup must check it before serving traffic.
 func (h *Handler) OperationStoreError() error {
