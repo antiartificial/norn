@@ -7,12 +7,15 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"norn/v2/api/config"
 	"norn/v2/api/fleet"
 	"norn/v2/api/handler"
+	"norn/v2/api/internal/pgtest"
 	"norn/v2/api/model"
 	"norn/v2/api/store"
 )
@@ -169,5 +172,52 @@ func TestPGProtectedTerminalVerifierRouteIsExplicitlyEnabled(t *testing.T) {
 				t.Fatalf("route status=%d, want %d: %s", rec.Code, tc.want, rec.Body)
 			}
 		})
+	}
+}
+
+func TestPGProtectedTerminalDatabaseReadsDoNotAdvanceLease(t *testing.T) {
+	server := pgtest.Start(t)
+	server.CreateDatabase(t, "norn_terminal_verifier")
+	db, err := store.Connect(server.URL("norn_terminal_verifier"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	planID, attemptID, checkpointID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	plan := &model.Operation{ID: planID, Kind: "fleet.capacity-plan", Ref: "staging", Status: model.OperationSucceeded,
+		Payload: map[string]interface{}{"action": "scale"}, StartedAt: now, UpdatedAt: now, FinishedAt: &now}
+	if err := db.InsertCompletedOperation(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	stale := now.Add(-time.Hour)
+	attempt := &model.FleetRunnerAttempt{ID: attemptID, PlanID: planID, RunnerAttemptID: "github-actions:antiartificial/norn-fleet:7:1",
+		Status: model.FleetRunnerAttemptRunning, CurrentPhase: "postchange_verified", CommitSHA: strings.Repeat("a", 40),
+		PlanSHA256: strings.Repeat("b", 64), HeartbeatTimeoutSeconds: 30, Revision: 1,
+		StartedAt: stale, PhaseStartedAt: stale, HeartbeatAt: stale, UpdatedAt: stale}
+	if err := db.CreateFleetRunnerAttempt(ctx, attempt); err != nil {
+		t.Fatal(err)
+	}
+	read, err := db.ReadFleetRunnerAttempt(ctx, attemptID)
+	if err != nil || read.Status != model.FleetRunnerAttemptRunning || read.Revision != 1 {
+		t.Fatalf("verifier read changed lease: %+v, %v", read, err)
+	}
+	checkpoint := &model.Operation{ID: checkpointID, Kind: "fleet.reconciliation", Ref: planID,
+		Status: model.OperationSucceeded, Payload: map[string]interface{}{
+			"attemptId": attemptID, "phase": "postchange_verified"},
+		StartedAt: now, UpdatedAt: now, FinishedAt: &now}
+	if err := db.InsertCompletedOperation(ctx, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.ReadFleetTerminalPredecessorID(ctx, planID, attemptID)
+	if err != nil || id != checkpointID {
+		t.Fatalf("exact terminal checkpoint id=%q, error=%v", id, err)
+	}
+	if _, err := db.ReadFleetTerminalPredecessorID(ctx, planID, uuid.NewString()); err == nil {
+		t.Fatal("unrelated attempt selected terminal checkpoint")
 	}
 }
