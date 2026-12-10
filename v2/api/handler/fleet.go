@@ -704,7 +704,8 @@ func matchesFleetReconciliationRequest(op *model.Operation, requestDigest string
 }
 
 func buildCapacityPlan(inventory *fleet.Inventory, poolName string, current fleet.NodePool, request fleet.PlanRequest, signingKey string) (*fleet.CapacityPlan, error) {
-	if request.ProtectedApplyPrestate != nil || request.ProtectedApplyTransitionRule != nil {
+	if request.ProtectedApplyPrestate != nil || request.ProtectedApplyTransitionRule != nil ||
+		request.ProtectedFleetApplyPrestate != nil || request.ProtectedFleetApplyRule != nil {
 		return nil, fmt.Errorf("protected apply prestate requires the etcd Fleet controller")
 	}
 	proposed := current

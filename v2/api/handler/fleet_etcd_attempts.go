@@ -448,7 +448,9 @@ func etcdFleetReconciliationPhasesForPlan(plan *model.Operation) []string {
 	if plan != nil {
 		if encoded, err := json.Marshal(plan.Payload); err == nil {
 			var typed fleet.CapacityPlan
-			poststate = json.Unmarshal(encoded, &typed) == nil && typed.ProtectedApplyPrestate != nil && typed.ProtectedApplyTransitionRule != nil
+			poststate = json.Unmarshal(encoded, &typed) == nil &&
+				((typed.ProtectedApplyPrestate != nil && typed.ProtectedApplyTransitionRule != nil) ||
+					(typed.ProtectedFleetApplyPrestate != nil && typed.ProtectedFleetApplyRule != nil))
 		}
 	}
 	return lifecycle.PhasesWithProtectedPoststate(lifecycle.V3, true, poststate)

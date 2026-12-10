@@ -79,3 +79,21 @@ func TestProtectedFleetApplyTransitionRejectsPartialOrAmbiguousFleet(t *testing.
 		t.Fatal("unchanged backend serial was accepted")
 	}
 }
+
+func TestPlanRequestCannotMixTerminalForms(t *testing.T) {
+	pre, rule, _ := wholeFleetFixture()
+	request := PlanRequest{ProtectedFleetApplyPrestate: pre, ProtectedFleetApplyRule: rule}
+	if form, err := request.ProtectedTerminalForm(); err != nil || form != "whole-fleet" {
+		t.Fatalf("whole-fleet plan form=%q err=%v", form, err)
+	}
+	request.ProtectedApplyPrestate = &ProtectedApplyPrestate{}
+	request.ProtectedApplyTransitionRule = &ProtectedApplyTransitionRule{}
+	if _, err := request.ProtectedTerminalForm(); err == nil {
+		t.Fatal("mixed single-target and whole-fleet plan was accepted")
+	}
+	request.ProtectedApplyPrestate, request.ProtectedApplyTransitionRule = nil, nil
+	request.ProtectedFleetApplyRule = nil
+	if _, err := request.ProtectedTerminalForm(); err == nil {
+		t.Fatal("partial whole-fleet plan was accepted")
+	}
+}

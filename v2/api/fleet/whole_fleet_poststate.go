@@ -23,6 +23,27 @@ var fleetResourceTypes = []string{
 	"digitalocean_vpc_peering",
 }
 
+func (r PlanRequest) ProtectedTerminalForm() (string, error) {
+	single := r.ProtectedApplyPrestate != nil || r.ProtectedApplyTransitionRule != nil
+	whole := r.ProtectedFleetApplyPrestate != nil || r.ProtectedFleetApplyRule != nil
+	if single && whole {
+		return "", fmt.Errorf("protected apply plan has conflicting terminal forms")
+	}
+	if single {
+		if !r.ProtectedApplyPrestate.Valid() || !r.ProtectedApplyTransitionRule.Valid() {
+			return "", fmt.Errorf("protected apply plan has an incomplete single-target form")
+		}
+		return "single-target", nil
+	}
+	if whole {
+		if !r.ProtectedFleetApplyPrestate.Valid() || !r.ProtectedFleetApplyRule.Valid() {
+			return "", fmt.Errorf("protected apply plan has an incomplete whole-fleet form")
+		}
+		return "whole-fleet", nil
+	}
+	return "", nil
+}
+
 func printableToken(value string) bool {
 	if value == "" {
 		return false

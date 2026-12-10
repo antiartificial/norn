@@ -113,6 +113,8 @@ type PlanRequest struct {
 	TemporaryRunnerSSH           *bool                         `json:"temporaryRunnerSSH,omitempty"`
 	ProtectedApplyPrestate       *ProtectedApplyPrestate       `json:"protectedApplyPrestate,omitempty"`
 	ProtectedApplyTransitionRule *ProtectedApplyTransitionRule `json:"protectedApplyTransitionRule,omitempty"`
+	ProtectedFleetApplyPrestate  *ProtectedFleetApplyPrestate  `json:"protectedFleetApplyPrestate,omitempty"`
+	ProtectedFleetApplyRule      *ProtectedFleetApplyRule      `json:"protectedFleetApplyRule,omitempty"`
 }
 
 // ProtectedApplyPrestate is the reviewed provider and state snapshot before
@@ -212,6 +214,8 @@ type CapacityPlan struct {
 	TemporaryRunnerSSH           *bool                         `json:"temporaryRunnerSSH,omitempty"`
 	ProtectedApplyPrestate       *ProtectedApplyPrestate       `json:"protectedApplyPrestate,omitempty"`
 	ProtectedApplyTransitionRule *ProtectedApplyTransitionRule `json:"protectedApplyTransitionRule,omitempty"`
+	ProtectedFleetApplyPrestate  *ProtectedFleetApplyPrestate  `json:"protectedFleetApplyPrestate,omitempty"`
+	ProtectedFleetApplyRule      *ProtectedFleetApplyRule      `json:"protectedFleetApplyRule,omitempty"`
 	Findings                     []Finding                     `json:"findings"`
 	Digest                       string                        `json:"digest"`
 	Signature                    string                        `json:"signature,omitempty"`
