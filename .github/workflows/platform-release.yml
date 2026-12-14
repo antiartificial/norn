@@ -112,7 +112,8 @@ jobs:
           name: platform-ui
           path: v2/ui/dist/
           if-no-files-found: error
-          retention-days: 1
+          # The protected publish environment may wait days for a reviewer.
+          retention-days: 30
 
   bundle:
     needs: [authorize, ui]
@@ -249,7 +250,8 @@ jobs:
           name: platform-${{ matrix.os }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/bundle/
           if-no-files-found: error
-          retention-days: 1
+          # Keep bundles available throughout the protected review window.
+          retention-days: 30
 
   publish:
     needs: bundle
@@ -269,6 +271,23 @@ jobs:
         with:
           pattern: platform-*-*
           path: release-bundles
+      - name: Require all four release bundles after approval
+        run: |
+          set -euo pipefail
+          bundles=release-bundles
+          [[ -d "$bundles" ]] || { echo "Release bundles are missing or expired; start a new release run." >&2; exit 1; }
+          [[ "$(find "$bundles" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" == 4 ]] || {
+            echo "Expected exactly four release bundles; start a new release run." >&2
+            exit 1
+          }
+          for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64
+          do
+            bundle="$bundles/platform-$target"
+            [[ -d "$bundle" && -n "$(find "$bundle" -maxdepth 1 -type f -print -quit)" ]] || {
+              echo "Release bundle is missing or empty: platform-$target" >&2
+              exit 1
+            }
+          done
       - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         id: immutability-token
         with:
