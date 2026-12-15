@@ -367,6 +367,20 @@ func TestVerifyProtectedCommitComparePagination(t *testing.T) {
 	})
 }
 
+func TestVerifyProtectedCommitLargeCompareResponse(t *testing.T) {
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/compare/") {
+			fmt.Fprintf(w, `{"status":"ahead","ahead_by":1,"files":[{"filename":"scripts/release.sh","patch":%q}]}`, strings.Repeat("x", (1<<20)+100))
+			return
+		}
+		goodFake().handler(t).ServeHTTP(w, r)
+	}))
+	got, err := client.VerifyProtectedCommit(context.Background(), tipSHA, baseSHA)
+	if err != nil || got.Verdict != CommitVerified || got.PathClass != executor.PathClassExecutable {
+		t.Fatalf("large compare got %+v err=%v", got, err)
+	}
+}
+
 func TestReadBranchTipETag304NoWork(t *testing.T) {
 	f := goodFake()
 	f.etag = `W/"abc"`

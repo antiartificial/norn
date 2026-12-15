@@ -35,9 +35,12 @@ const (
 
 	// compareMaxFiles and compareMaxCommits are GitHub's compare ceilings. A
 	// diff that reaches either may be truncated, so it fails closed.
-	compareMaxFiles   = 300
-	compareMaxCommits = 250
-	comparePerPage    = 100
+	compareMaxFiles         = 300
+	compareMaxCommits       = 250
+	comparePerPage          = 100
+	// GitHub includes file patches in compare JSON; the work staging range is
+	// larger than the ordinary 1 MiB API response cap. Keep a separate bound.
+	compareResponseMaxBytes = 16 << 20
 )
 
 // CommitVerdict is the outcome of VerifyProtectedCommit.
@@ -292,7 +295,7 @@ func (c *Client) compareClass(ctx context.Context, token, base, head string) (st
 			} `json:"files"`
 		}
 		endpoint := c.repoPath(fmt.Sprintf("/compare/%s...%s?per_page=%d&page=%d", base, head, comparePerPage, page))
-		err := c.request(ctx, token, http.MethodGet, endpoint, nil, &resp)
+		err := c.requestWithVersionAndLimit(ctx, token, http.MethodGet, endpoint, nil, &resp, apiVersion, compareResponseMaxBytes)
 		if apiErr := new(apiError); errors.As(err, &apiErr) && (apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusUnprocessableEntity) {
 			// A force-pushed-away base no longer resolves.
 			return "", "", 0, errCompareUnrelated

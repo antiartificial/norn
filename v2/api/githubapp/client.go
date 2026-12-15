@@ -1806,6 +1806,10 @@ func (c *Client) requestWithAuth(ctx context.Context, token, method, endpoint st
 }
 
 func (c *Client) requestWithVersion(ctx context.Context, token, method, endpoint string, body, response any, version string) error {
+	return c.requestWithVersionAndLimit(ctx, token, method, endpoint, body, response, version, 1<<20)
+}
+
+func (c *Client) requestWithVersionAndLimit(ctx context.Context, token, method, endpoint string, body, response any, version string, responseLimit int64) error {
 	var reader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -1842,7 +1846,7 @@ func (c *Client) requestWithVersion(ctx context.Context, token, method, endpoint
 	if response == nil || resp.StatusCode == http.StatusNoContent {
 		return nil
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(response); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, responseLimit)).Decode(response); err != nil {
 		return fmt.Errorf("decode GitHub response: %w", err)
 	}
 	return nil
