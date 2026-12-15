@@ -143,6 +143,29 @@ func TestBuildCapacityPlanRefusesProtectedPrestateOutsideEtcdController(t *testi
 	}
 }
 
+func TestBuildCapacityPlanSignsWholeFleetPrestate(t *testing.T) {
+	pool := fleet.NodePool{Size: "small", Min: 1, Desired: 1, Max: 2}
+	inventory := &fleet.Inventory{Digest: "sha256:source", Document: &fleet.Document{Cluster: fleet.Cluster{Name: "tk-staging-nyc3"}}}
+	counts := map[string]int{"digitalocean_database_cluster": 1, "digitalocean_droplet": 7, "digitalocean_firewall": 2, "digitalocean_loadbalancer": 1, "digitalocean_project": 1, "digitalocean_vpc": 1, "digitalocean_vpc_peering": 1}
+	pre := &fleet.ProtectedFleetApplyPrestate{ProviderAccountUUID: "account", Spaces: fleet.ProtectedApplyStateSpaces{Bucket: "bucket", Key: "key", Lineage: "lineage", Serial: 24, VersionID: "version", RawSHA256: strings.Repeat("a", 64)}, ProviderInventorySHA256: strings.Repeat("b", 64), TopologyApprovalSHA256: strings.Repeat("c", 64)}
+	rule := &fleet.ProtectedFleetApplyRule{StateChange: "write", ExpectedCounts: counts}
+	request := fleet.PlanRequest{ProtectedFleetApplyPrestate: pre, ProtectedFleetApplyRule: rule}
+	if _, err := buildCapacityPlan(inventory, "control", pool, request, ""); err == nil {
+		t.Fatal("unsigned whole-fleet plan was accepted")
+	}
+	plan, err := buildCapacityPlan(inventory, "control", pool, request, "audit-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.ProtectedFleetApplyPrestate == nil || plan.ProtectedFleetApplyRule == nil || !New(nil, nil, nil, nil, &config.Config{Profile: "production", AuditSigningKey: "audit-key"}, nil, nil, nil, nil, nil, nil).verifyCapacityPlan(plan) {
+		t.Fatal("signed whole-fleet plan lost its protected contract")
+	}
+	plan.ProtectedFleetApplyPrestate.TopologyApprovalSHA256 = strings.Repeat("d", 64)
+	if New(nil, nil, nil, nil, &config.Config{Profile: "production", AuditSigningKey: "audit-key"}, nil, nil, nil, nil, nil, nil).verifyCapacityPlan(plan) {
+		t.Fatal("plan signature did not detect a changed topology approval")
+	}
+}
+
 func TestFleetGitHubRequiresAnAuthenticCapacityPlan(t *testing.T) {
 	pool := fleet.NodePool{Size: "small", Min: 2, Desired: 2, Max: 8}
 	inventory := &fleet.Inventory{Digest: "sha256:source", Document: &fleet.Document{Cluster: fleet.Cluster{Name: "production-nyc3"}}}

@@ -713,9 +713,15 @@ func matchesFleetReconciliationRequest(op *model.Operation, requestDigest string
 }
 
 func buildCapacityPlan(inventory *fleet.Inventory, poolName string, current fleet.NodePool, request fleet.PlanRequest, signingKey string) (*fleet.CapacityPlan, error) {
-	if request.ProtectedApplyPrestate != nil || request.ProtectedApplyTransitionRule != nil ||
-		request.ProtectedFleetApplyPrestate != nil || request.ProtectedFleetApplyRule != nil {
-		return nil, fmt.Errorf("protected apply prestate requires the etcd Fleet controller")
+	if request.ProtectedApplyPrestate != nil || request.ProtectedApplyTransitionRule != nil {
+		return nil, fmt.Errorf("single-target protected apply prestate requires the etcd Fleet controller")
+	}
+	form, err := request.ProtectedTerminalForm()
+	if err != nil {
+		return nil, err
+	}
+	if form == "whole-fleet" && signingKey == "" {
+		return nil, fmt.Errorf("whole-fleet protected apply plan requires an audit signing key")
 	}
 	proposed := current
 	if request.Desired != nil {
@@ -763,7 +769,7 @@ func buildCapacityPlan(inventory *fleet.Inventory, poolName string, current flee
 		findings = append(findings, fleet.Finding{Severity: "warning", Code: "fleet.plan.unsigned-development", Field: "signature", Message: "plan is durable but unsigned because NORN_AUDIT_SIGNING_KEY is not configured", Remediation: "Production mode requires an audit signing key."})
 	}
 	id := uuid.NewString()
-	plan := &fleet.CapacityPlan{SchemaVersion: "norn.fleet-capacity-plan/v1", ID: id, Cluster: inventory.Document.Cluster.Name, Pool: poolName, Current: current, Proposed: proposed, Action: action, Strategy: strategy, Reason: strings.TrimSpace(request.Reason), SourceDigest: inventory.Digest, WorkflowURL: inventory.Document.Metadata.WorkflowURL, TemporaryRunnerSSH: request.TemporaryRunnerSSH, Findings: findings}
+	plan := &fleet.CapacityPlan{SchemaVersion: "norn.fleet-capacity-plan/v1", ID: id, Cluster: inventory.Document.Cluster.Name, Pool: poolName, Current: current, Proposed: proposed, Action: action, Strategy: strategy, Reason: strings.TrimSpace(request.Reason), SourceDigest: inventory.Digest, WorkflowURL: inventory.Document.Metadata.WorkflowURL, TemporaryRunnerSSH: request.TemporaryRunnerSSH, ProtectedFleetApplyPrestate: request.ProtectedFleetApplyPrestate, ProtectedFleetApplyRule: request.ProtectedFleetApplyRule, Findings: findings}
 	sort.SliceStable(plan.Findings, func(i, j int) bool { return plan.Findings[i].Code < plan.Findings[j].Code })
 	unsigned, _ := canonicalCapacityPlan(plan)
 	sum := sha256.Sum256(unsigned)
