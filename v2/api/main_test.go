@@ -583,6 +583,23 @@ func TestFleetAuthorityOnlyExternalAdmissionUsesInitializedVerifier(t *testing.T
 	}
 }
 
+func TestFleetAuthorityManagedTokenIssuanceRequiresAdmin(t *testing.T) {
+	cfg := fleetAuthorityOnlyTestConfig(t)
+	router := fleetAuthorityOnlyRouter(cfg, nil)
+	request := httptest.NewRequest(http.MethodPost, "/api/access/tokens", strings.NewReader(`{"ttl":"1h","note":"fleet-protected-terminal-verifier:work-staging","scopes":["fleet:protected-terminal-verify"]}`))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("uncredentialed token issuance status = %d, want 401", response.Code)
+	}
+	request.Header.Set("Authorization", "Bearer "+cfg.APIToken)
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("admin token issuance without registry status = %d, want 503", response.Code)
+	}
+}
+
 func TestFleetAuthorityOnlyExternalAdmissionRejectsEveryPartialSetting(t *testing.T) {
 	valid := fleetAuthorityOnlyTestConfig(t)
 	configureExternalFleetVerifierForTest(t, valid)

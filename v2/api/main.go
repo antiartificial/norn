@@ -3106,6 +3106,7 @@ func fleetAuthorityOnlyRouterWithWatcher(cfg *config.Config, h *handler.Handler,
 	r.Get("/api/operations", h.ListOperations)
 	r.Get("/api/operations/active", h.ActiveOperations)
 	r.Get("/api/operations/{id}", h.GetOperation)
+	r.Post("/api/access/tokens", h.CreateAccessToken)
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Get("/capabilities", func(w http.ResponseWriter, r *http.Request) { writeControlCapabilitiesForConfig(cfg, w, r) })
 		r.Post("/enrollments", h.StartDeviceEnrollment)
