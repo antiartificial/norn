@@ -134,12 +134,28 @@ func TestBuildCapacityPlanBindsExplicitTemporaryRunnerSSH(t *testing.T) {
 	}
 }
 
-func TestBuildCapacityPlanRefusesProtectedPrestateOutsideEtcdController(t *testing.T) {
+func TestBuildCapacityPlanSignsSingleTargetPrestate(t *testing.T) {
 	pool := fleet.NodePool{Size: "small", Min: 1, Desired: 1, Max: 2}
 	inventory := &fleet.Inventory{Digest: "sha256:source", Document: &fleet.Document{Cluster: fleet.Cluster{Name: "staging"}}}
 	prestate := &fleet.ProtectedApplyPrestate{ProviderAccountUUID: "account", ProviderTargetID: "target", ProviderTargetState: "present", Spaces: fleet.ProtectedApplyStateSpaces{Bucket: "bucket", Key: "key", Lineage: "lineage", Serial: 1, VersionID: "version", RawSHA256: strings.Repeat("a", 64)}}
-	if _, err := buildCapacityPlan(inventory, "app", pool, fleet.PlanRequest{ProtectedApplyPrestate: prestate, ProtectedApplyTransitionRule: &fleet.ProtectedApplyTransitionRule{ProviderTargetState: "present", StateChange: "write"}}, "audit-key"); err == nil {
-		t.Fatal("legacy PostgreSQL plan accepted an etcd-only protected prestate contract")
+	request := fleet.PlanRequest{ProtectedApplyPrestate: prestate, ProtectedApplyTransitionRule: &fleet.ProtectedApplyTransitionRule{ProviderTargetState: "present", StateChange: "write"}}
+	if _, err := buildCapacityPlan(inventory, "app", pool, request, ""); err == nil {
+		t.Fatal("unsigned single-target protected plan was accepted")
+	}
+	if _, err := buildCapacityPlan(inventory, "app", pool, fleet.PlanRequest{ProtectedApplyPrestate: prestate}, "audit-key"); err == nil {
+		t.Fatal("incomplete single-target protected plan was accepted")
+	}
+	plan, err := buildCapacityPlan(inventory, "app", pool, request, "audit-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(nil, nil, nil, nil, &config.Config{Profile: "production", AuditSigningKey: "audit-key"}, nil, nil, nil, nil, nil, nil)
+	if plan.ProtectedApplyPrestate == nil || plan.ProtectedApplyTransitionRule == nil || !h.verifyCapacityPlan(plan) {
+		t.Fatal("signed single-target plan lost its protected contract")
+	}
+	plan.ProtectedApplyPrestate.Spaces.Serial++
+	if h.verifyCapacityPlan(plan) {
+		t.Fatal("plan signature did not detect a single-target prestate change")
 	}
 }
 
