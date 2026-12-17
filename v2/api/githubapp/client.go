@@ -855,14 +855,25 @@ func (c *Client) resolveApprovedPlan(ctx context.Context, token, planID, fleetEn
 		return nil, ErrNotReady
 	}
 	// Disposable apply requires an explicitly dispatched plan. Other Fleet
-	// environments consume the protected push plan from the PR merge. In both
-	// cases, require the exact merged source SHA and the matching plan artifact.
-	// GitHub's full 100-run response can exceed the client's bounded JSON read,
-	// so scan at most the same 100 runs in smaller pages.
+	// environments ordinarily consume the protected push plan from the PR merge.
 	planEvent := "push"
 	if fleetEnvironment == "disposable/fleet/nyc3" || fleetEnvironment == "disposable/external-mac/nyc3" {
 		planEvent = "workflow_dispatch"
 	}
+	// The interrupted staging database already exists outside the Fleet state.
+	// Its import plan is a protected manual run, bound to the exact merged
+	// single-target review receipt and the import-only plan summary.
+	if fleetEnvironment == "staging/nyc3" {
+		target, targetErr := c.databaseAdoptionReceiptTarget(ctx, token, planID, pulls.MergeCommitSHA)
+		if targetErr == nil {
+			return c.findApprovedPlanRun(ctx, token, pulls.MergeCommitSHA, fleetEnvironment, "workflow_dispatch", target)
+		}
+	}
+	return c.findApprovedPlanRun(ctx, token, pulls.MergeCommitSHA, fleetEnvironment, planEvent, "")
+}
+
+func (c *Client) findApprovedPlanRun(ctx context.Context, token, mergeSHA, fleetEnvironment, planEvent, adoptionTarget string) (*Dispatch, error) {
+	// GitHub's full 100-run response can exceed the bounded JSON read.
 	const pageSize, maxPages = 25, 4
 	for page := 1; page <= maxPages; page++ {
 		var runs struct {
@@ -878,12 +889,18 @@ func (c *Client) resolveApprovedPlan(ctx context.Context, token, planID, fleetEn
 			return nil, err
 		}
 		for _, run := range runs.WorkflowRuns {
-			if run.HeadSHA != pulls.MergeCommitSHA || run.Status != "completed" || run.Conclusion != "success" {
+			if run.HeadSHA != mergeSHA || run.Status != "completed" || run.Conclusion != "success" {
 				continue
 			}
+			if adoptionTarget != "" {
+				full, fullErr := c.getApplyRun(ctx, token, run.ID)
+				if fullErr != nil || full.RunAttempt != 1 || full.Event != "workflow_dispatch" || full.HeadBranch != c.cfg.DefaultBranch || full.HeadSHA != mergeSHA || !workflowPathMatches(full.Path, c.cfg.PlanWorkflow, c.cfg.DefaultBranch) {
+					continue
+				}
+			}
 			planSHA, artifactErr := c.planArtifactSHA(ctx, token, run.ID, fleetEnvironment)
-			if artifactErr == nil {
-				return &Dispatch{PlanRunID: run.ID, PlanSHA: planSHA, ApprovedHeadSHA: pulls.MergeCommitSHA, PilotRunID: c.cfg.PilotRunID}, nil
+			if artifactErr == nil && (adoptionTarget == "" || c.databaseAdoptionPlanSummary(ctx, token, run.ID, fleetEnvironment, adoptionTarget) == nil) {
+				return &Dispatch{PlanRunID: run.ID, PlanSHA: planSHA, ApprovedHeadSHA: mergeSHA, PilotRunID: c.cfg.PilotRunID}, nil
 			}
 		}
 		if len(runs.WorkflowRuns) < pageSize {
@@ -891,6 +908,108 @@ func (c *Client) resolveApprovedPlan(ctx context.Context, token, planID, fleetEn
 		}
 	}
 	return nil, ErrNotReady
+}
+
+func (c *Client) databaseAdoptionReceiptTarget(ctx context.Context, token, planID, mergeSHA string) (string, error) {
+	if !planIDRe.MatchString(planID) || !commitSHARe.MatchString(mergeSHA) {
+		return "", ErrNotReady
+	}
+	raw, _, err := c.getContentAt(ctx, token, ".norn/fleet-plan-receipts/"+planID+".json", mergeSHA)
+	if err != nil || len(raw) > 8192 {
+		return "", ErrNotReady
+	}
+	var receipt struct {
+		SchemaVersion          string `json:"schemaVersion"`
+		PlanID                 string `json:"planID"`
+		Action                 string `json:"action"`
+		NodePool               string `json:"nodePool"`
+		ProtectedApplyPrestate struct {
+			ProviderTargetID    string `json:"providerTargetId"`
+			ProviderTargetState string `json:"providerTargetState"`
+		} `json:"protectedApplyPrestate"`
+		ProtectedApplyTransitionRule struct {
+			ProviderTargetState string `json:"providerTargetState"`
+			StateChange         string `json:"stateChange"`
+		} `json:"protectedApplyTransitionRule"`
+	}
+	if json.Unmarshal(raw, &receipt) != nil || receipt.SchemaVersion != "norn.fleet-plan-review-receipt/v2" || receipt.PlanID != planID || receipt.Action != "reconcile" || receipt.NodePool != "control" || !planIDRe.MatchString(receipt.ProtectedApplyPrestate.ProviderTargetID) || receipt.ProtectedApplyPrestate.ProviderTargetState != "present" || receipt.ProtectedApplyTransitionRule.ProviderTargetState != "present" || receipt.ProtectedApplyTransitionRule.StateChange != "write" {
+		return "", ErrNotReady
+	}
+	return receipt.ProtectedApplyPrestate.ProviderTargetID, nil
+}
+
+func (c *Client) databaseAdoptionPlanSummary(ctx context.Context, token string, runID int64, environment, target string) error {
+	var artifacts struct {
+		Artifacts []struct {
+			ID      int64  `json:"id"`
+			Name    string `json:"name"`
+			Expired bool   `json:"expired"`
+		} `json:"artifacts"`
+	}
+	if err := c.request(ctx, token, http.MethodGet, c.repoPath(fmt.Sprintf("/actions/runs/%d/artifacts", runID)), nil, &artifacts); err != nil {
+		return err
+	}
+	name := fmt.Sprintf("fleet-plan-%s-%d", strings.ReplaceAll(environment, "/", "-"), runID)
+	var id int64
+	for _, artifact := range artifacts.Artifacts {
+		if artifact.Name == name {
+			if id != 0 || artifact.Expired {
+				return ErrNotReady
+			}
+			id = artifact.ID
+		}
+	}
+	if id <= 0 {
+		return ErrNotReady
+	}
+	archive, err := c.requestBytes(ctx, token, c.repoPath(fmt.Sprintf("/actions/artifacts/%d/zip", id)), 16<<20)
+	if err != nil {
+		return err
+	}
+	reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		return ErrNotReady
+	}
+	var summary *zip.File
+	for _, file := range reader.File {
+		if !safeArtifactEntry(file.Name) {
+			return ErrNotReady
+		}
+		if file.Name == "fleet-plan-summary.json" {
+			if summary != nil || file.FileInfo().IsDir() || file.UncompressedSize64 > 64<<10 {
+				return ErrNotReady
+			}
+			summary = file
+		}
+	}
+	if summary == nil {
+		return ErrNotReady
+	}
+	opened, err := summary.Open()
+	if err != nil {
+		return ErrNotReady
+	}
+	raw, err := io.ReadAll(io.LimitReader(opened, 64<<10+1))
+	_ = opened.Close()
+	if err != nil || len(raw) > 64<<10 {
+		return ErrNotReady
+	}
+	var value struct {
+		Destructive      bool                `json:"destructive"`
+		CreatedNodeCount int                 `json:"createdNodeCount"`
+		Imports          map[string]string   `json:"imports"`
+		Changes          map[string][]string `json:"changes"`
+	}
+	if json.Unmarshal(raw, &value) != nil || value.Destructive || value.CreatedNodeCount != 0 || len(value.Imports) != 1 || len(value.Changes) != 3 {
+		return ErrNotReady
+	}
+	cluster := `module.application_databases.digitalocean_database_cluster.database["application-postgres"]`
+	db := `module.application_databases.digitalocean_database_db.database["application-postgres"]`
+	firewall := `module.application_databases.digitalocean_database_firewall.database["application-postgres"]`
+	if value.Imports[cluster] != target || !reflect.DeepEqual(value.Changes, map[string][]string{cluster: {"import"}, db: {"create"}, firewall: {"create"}}) {
+		return ErrNotReady
+	}
+	return nil
 }
 
 func (c *Client) planArtifactSHA(ctx context.Context, token string, runID int64, fleetEnvironment string) (string, error) {
