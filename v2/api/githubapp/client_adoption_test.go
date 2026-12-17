@@ -64,7 +64,7 @@ func TestStagingDatabaseAdoptionResolvesOnlyExactManualImport(t *testing.T) {
 				case r.URL.Path == "/repos/acme/norn-fleet/pulls/8":
 					fmt.Fprintf(w, `{"merge_commit_sha":%q,"merged_at":"2026-12-17T17:53:40Z"}`, head)
 				case strings.Contains(r.URL.Path, "/actions/workflows/plan.yml/runs"):
-					if r.URL.Query().Get("event") == "push" {
+					if r.URL.Query().Get("event") == "push" || r.URL.Query().Has("status") {
 						fmt.Fprint(w, `{"workflow_runs":[]}`)
 					} else {
 						fmt.Fprintf(w, `{"workflow_runs":[{"id":91,"head_sha":%q,"status":"completed","conclusion":"success"}]}`, head)

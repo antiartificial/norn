@@ -884,7 +884,7 @@ func (c *Client) findApprovedPlanRun(ctx context.Context, token, mergeSHA, fleet
 				Conclusion string `json:"conclusion"`
 			} `json:"workflow_runs"`
 		}
-		query := fmt.Sprintf("?event=%s&branch=%s&status=success&per_page=%d&page=%d", planEvent, url.QueryEscape(c.cfg.DefaultBranch), pageSize, page)
+		query := fmt.Sprintf("?event=%s&branch=%s&per_page=%d&page=%d", planEvent, url.QueryEscape(c.cfg.DefaultBranch), pageSize, page)
 		if err := c.request(ctx, token, http.MethodGet, c.repoPath("/actions/workflows/"+url.PathEscape(c.cfg.PlanWorkflow)+"/runs"+query), nil, &runs); err != nil {
 			return nil, err
 		}
