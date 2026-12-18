@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -945,18 +946,28 @@ func TestFindApplyRunFetchesOnlyLocallyMatchedRuns(t *testing.T) {
 	getCount := 0
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/actions/workflows/apply.yml/runs") {
+			if r.URL.Query().Get("per_page") != "25" {
+				t.Fatal("apply run listing must use bounded pages")
+			}
+			page, err := strconv.Atoi(r.URL.Query().Get("page"))
+			if err != nil || page < 1 || page > 4 {
+				t.Fatal("apply run page differs")
+			}
+			start := 100 + (page-1)*25
+			end := start + 25
 			var body strings.Builder
 			body.WriteString(`{"workflow_runs":[`)
-			for id := 100; id < matchedRunID; id++ {
-				if id > 100 {
+			for id := start; id < end; id++ {
+				if id > start {
 					body.WriteByte(',')
 				}
-				fmt.Fprintf(&body, `{"id":%d,"html_url":"https://github.com/acme/norn-fleet/actions/runs/%d","event":"workflow_dispatch","head_sha":%q,"head_branch":"main","path":".github/workflows/apply.yml@main","name":"apply","display_title":%q,"actor":{"login":"norn[bot]","type":"Bot"}}`, id, id, headSHA, "Apply production/nyc3 pilot  Norn plan "+planID+" nonce "+strings.Repeat("a", 64))
+				listedNonce := strings.Repeat("a", 64)
+				if id == matchedRunID {
+					listedNonce = nonce
+				}
+				fmt.Fprintf(&body, `{"id":%d,"html_url":"https://github.com/acme/norn-fleet/actions/runs/%d","event":"workflow_dispatch","head_sha":%q,"head_branch":"main","path":".github/workflows/apply.yml@main","name":"apply","display_title":%q,"actor":{"login":"norn[bot]","type":"Bot"}}`, id, id, headSHA, "Apply production/nyc3 pilot  Norn plan "+planID+" nonce "+listedNonce)
 			}
-			if matchedRunID > 100 {
-				body.WriteByte(',')
-			}
-			fmt.Fprintf(&body, `{"id":%d,"html_url":"https://github.com/acme/norn-fleet/actions/runs/%d","event":"workflow_dispatch","head_sha":%q,"head_branch":"main","path":".github/workflows/apply.yml@main","name":"apply","display_title":%q,"actor":{"login":"norn[bot]","type":"Bot"}}]}`, matchedRunID, matchedRunID, headSHA, "Apply production/nyc3 pilot  Norn plan "+planID+" nonce "+nonce)
+			body.WriteString(`]}`)
 			fmt.Fprint(w, body.String())
 			return
 		}

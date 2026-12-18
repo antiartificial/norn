@@ -666,18 +666,13 @@ func (c *Client) ReconcileFailedPlanVerification(ctx context.Context, planID, fl
 	if err != nil {
 		return nil, ErrDispatchAmbiguous
 	}
-	var runs struct {
-		WorkflowRuns []struct {
-			ID int64 `json:"id"`
-		} `json:"workflow_runs"`
-	}
-	query := "?event=workflow_dispatch&branch=" + url.QueryEscape(c.cfg.DefaultBranch) + "&per_page=100"
-	if err := c.request(ctx, token, http.MethodGet, c.repoPath("/actions/workflows/"+url.PathEscape(c.cfg.ApplyWorkflow)+"/runs"+query), nil, &runs); err != nil {
+	runs, err := c.listApplyRuns(ctx, token)
+	if err != nil {
 		return nil, ErrDispatchAmbiguous
 	}
 	var matched *applyRun
 	var nonce string
-	for _, listed := range runs.WorkflowRuns {
+	for _, listed := range runs {
 		candidate, err := c.getApplyRun(ctx, token, listed.ID)
 		if err != nil {
 			return nil, ErrDispatchAmbiguous
@@ -1094,16 +1089,32 @@ func (c *Client) planArtifactSHA(ctx context.Context, token string, runID int64,
 	return "", ErrNotReady
 }
 
-func (c *Client) findApplyRun(ctx context.Context, token, planID, fleetEnvironment string, approved *Dispatch, nonce, appActor string) (*Dispatch, error) {
-	var runs struct {
-		WorkflowRuns []applyRun `json:"workflow_runs"`
+func (c *Client) listApplyRuns(ctx context.Context, token string) ([]applyRun, error) {
+	const pageSize, maxPages = 25, 4
+	runs := make([]applyRun, 0, pageSize*maxPages)
+	for page := 1; page <= maxPages; page++ {
+		var response struct {
+			WorkflowRuns []applyRun `json:"workflow_runs"`
+		}
+		query := fmt.Sprintf("?event=workflow_dispatch&branch=%s&per_page=%d&page=%d", url.QueryEscape(c.cfg.DefaultBranch), pageSize, page)
+		if err := c.request(ctx, token, http.MethodGet, c.repoPath("/actions/workflows/"+url.PathEscape(c.cfg.ApplyWorkflow)+"/runs"+query), nil, &response); err != nil {
+			return nil, err
+		}
+		runs = append(runs, response.WorkflowRuns...)
+		if len(response.WorkflowRuns) < pageSize {
+			break
+		}
 	}
-	query := "?event=workflow_dispatch&branch=" + url.QueryEscape(c.cfg.DefaultBranch) + "&per_page=100"
-	if err := c.request(ctx, token, http.MethodGet, c.repoPath("/actions/workflows/"+url.PathEscape(c.cfg.ApplyWorkflow)+"/runs"+query), nil, &runs); err != nil {
+	return runs, nil
+}
+
+func (c *Client) findApplyRun(ctx context.Context, token, planID, fleetEnvironment string, approved *Dispatch, nonce, appActor string) (*Dispatch, error) {
+	runs, err := c.listApplyRuns(ctx, token)
+	if err != nil {
 		return nil, err
 	}
 	var match *Dispatch
-	for _, listed := range runs.WorkflowRuns {
+	for _, listed := range runs {
 		if c.verifyApplyRunIdentity(&listed, approved, appActor) != nil || listed.DisplayTitle != applyRunDisplayTitle(fleetEnvironment, c.cfg.PilotRunID, planID, nonce) {
 			continue
 		}
@@ -1125,15 +1136,12 @@ func (c *Client) findApplyRun(ctx context.Context, token, planID, fleetEnvironme
 }
 
 func (c *Client) findApplyRunByNonceHash(ctx context.Context, token, planID, fleetEnvironment string, approved *Dispatch, nonceHash, appActor string) (*Dispatch, error) {
-	var runs struct {
-		WorkflowRuns []applyRun `json:"workflow_runs"`
-	}
-	query := "?event=workflow_dispatch&branch=" + url.QueryEscape(c.cfg.DefaultBranch) + "&per_page=100"
-	if err := c.request(ctx, token, http.MethodGet, c.repoPath("/actions/workflows/"+url.PathEscape(c.cfg.ApplyWorkflow)+"/runs"+query), nil, &runs); err != nil {
+	runs, err := c.listApplyRuns(ctx, token)
+	if err != nil {
 		return nil, recoveryFailure("run-list")
 	}
 	var match *Dispatch
-	for _, listed := range runs.WorkflowRuns {
+	for _, listed := range runs {
 		if c.verifyApplyRunIdentity(&listed, approved, appActor) != nil {
 			continue
 		}

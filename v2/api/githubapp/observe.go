@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -452,23 +451,13 @@ func (c *Client) ListPlanRuns(ctx context.Context, planID string) ([]RunSummary,
 	if err != nil {
 		return nil, err
 	}
-	var runs struct {
-		WorkflowRuns []struct {
-			ID           int64  `json:"id"`
-			HTMLURL      string `json:"html_url"`
-			DisplayTitle string `json:"display_title"`
-			Status       string `json:"status"`
-			Conclusion   string `json:"conclusion"`
-			RunAttempt   int    `json:"run_attempt"`
-		} `json:"workflow_runs"`
-	}
-	query := "?event=workflow_dispatch&branch=" + url.QueryEscape(c.cfg.DefaultBranch) + "&per_page=100"
-	if err := c.request(ctx, token, http.MethodGet, c.repoPath("/actions/workflows/"+url.PathEscape(c.cfg.ApplyWorkflow)+"/runs"+query), nil, &runs); err != nil {
+	runs, err := c.listApplyRuns(ctx, token)
+	if err != nil {
 		return nil, err
 	}
 	observedAt := c.now().UTC()
 	summaries := make([]RunSummary, 0, planRunsSnapshotLimit)
-	for _, run := range runs.WorkflowRuns {
+	for _, run := range runs {
 		if !titleHasPlanIDToken(run.DisplayTitle, planID) {
 			continue
 		}
