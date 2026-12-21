@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strings"
 	"syscall"
 	"time"
 
@@ -157,6 +158,33 @@ func newHandler(db store, who identity) http.Handler {
 	return mux
 }
 
+func databaseURL() (string, error) {
+	value, path := os.Getenv("DATABASE_URL"), os.Getenv("DATABASE_URL_FILE")
+	if (value == "") == (path == "") {
+		return "", errors.New("set exactly one of DATABASE_URL or DATABASE_URL_FILE")
+	}
+	if path == "" {
+		return value, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", errors.New("database URL file is unavailable")
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, 4097))
+	if err != nil || len(raw) == 0 || len(raw) > 4096 {
+		return "", errors.New("database URL file is invalid")
+	}
+	url := string(raw)
+	if url[len(url)-1] == '\n' {
+		url = url[:len(url)-1]
+	}
+	if url == "" || strings.ContainsAny(url, "\r\n\x00") {
+		return "", errors.New("database URL file is invalid")
+	}
+	return url, nil
+}
+
 func serve(args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := flags.String("listen", ":18080", "HTTP listen address")
@@ -164,10 +192,11 @@ func serve(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if os.Getenv("DATABASE_URL") == "" {
-		return errors.New("DATABASE_URL is required (use a dedicated lab database and role)")
+	dsn, err := databaseURL()
+	if err != nil {
+		return err
 	}
-	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return errors.New("invalid DATABASE_URL")
 	}
