@@ -16,6 +16,30 @@ import (
 	"time"
 )
 
+func TestDatabaseURLFile(t *testing.T) {
+	path := t.TempDir() + "/database-url"
+	if err := os.WriteFile(path, []byte("postgres://toy@private-db/toy\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("DATABASE_URL_FILE", path)
+	value, err := databaseURL()
+	if err != nil || value != "postgres://toy@private-db/toy" {
+		t.Fatalf("private file was not read: %v", err)
+	}
+	t.Setenv("DATABASE_URL", "postgres://other@private-db/toy")
+	if _, err := databaseURL(); err == nil {
+		t.Fatal("ambiguous database URL sources were accepted")
+	}
+	t.Setenv("DATABASE_URL", "")
+	if err := os.WriteFile(path, []byte("postgres://toy@private-db/toy\n\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := databaseURL(); err == nil {
+		t.Fatal("multiline database URL file was accepted")
+	}
+}
+
 type memoryStore struct {
 	mu   sync.Mutex
 	rows map[string]record

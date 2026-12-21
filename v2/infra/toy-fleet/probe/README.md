@@ -10,8 +10,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o toy
 docker build --platform linux/amd64 -t norn-toy-probe:local .
 ```
 
-Run with `DATABASE_URL` supplied through the lab secret environment. Use a dedicated
-lab database and role. Startup creates only `toy_fleet` and
+Run with `DATABASE_URL` for a local lab, or `DATABASE_URL_FILE` pointing to a
+Nomad allocation secret file. Set exactly one. Use a dedicated lab database
+and role. Startup creates only `toy_fleet` and
 `toy_fleet.toy_writes`; pass `-init-db=false` if they were already provisioned and
 the application role has only table access. The process uses at most two database
 connections, with a three-second database deadline per HTTP operation.
