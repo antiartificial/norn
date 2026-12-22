@@ -544,8 +544,8 @@ func (h *Handler) deviceEnrollmentScopes(requested []string) ([]string, error) {
 		return nil, err
 	}
 	for _, scope := range scopes {
-		if scope != ScopeAPIRead && scope != ScopeAPIWrite {
-			return nil, fmt.Errorf("Fleet authority device enrollment permits only api:read and api:write")
+		if scope != ScopeAPIRead && scope != ScopeAPIWrite && scope != ScopePlatformOperate {
+			return nil, fmt.Errorf("Fleet authority device enrollment permits only api:read, api:write, and platform:operate")
 		}
 	}
 	return scopes, nil

@@ -2873,7 +2873,7 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 			"auth": map[string]interface{}{
 				"scopes": handler.AccessTokenScopeNames(), "principal": principalInfo,
 				"githubActionsExchange": "/api/v1/auth/github-actions/exchange",
-				"enrollmentScopes":      []string{handler.ScopeAPIRead, handler.ScopeAPIWrite},
+				"enrollmentScopes":      []string{handler.ScopeAPIRead, handler.ScopeAPIWrite, handler.ScopePlatformOperate},
 				// fleet:execute is grantable only alone and only to the
 				// fleet-executor platform (plan-5-7 E1/E6).
 				"enrollmentScopesByPlatform": fleetExecutorEnrollmentScopes(),
