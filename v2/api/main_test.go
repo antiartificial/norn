@@ -477,6 +477,14 @@ func TestFleetAuthorityOnlySecurityConfigurationAndRouterAllowlist(t *testing.T)
 			t.Fatalf("%s status=%d, want 404", path, rec.Code)
 		}
 	}
+	approved := httptest.NewRequest(http.MethodGet,
+		"/api/v1/fleet/plans/00000000-0000-0000-0000-000000000001/attempts/00000000-0000-0000-0000-000000000002/approved-terminal", nil)
+	approved.Header.Set("Authorization", "Bearer "+valid.APIToken)
+	approvedResponse := httptest.NewRecorder()
+	router.ServeHTTP(approvedResponse, approved)
+	if approvedResponse.Code == http.StatusNotFound {
+		t.Fatal("approved whole-fleet terminal route is not registered in the authority-only router")
+	}
 	for _, path := range []string{"/api/health", "/api/version", "/api/v1/capabilities"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		rec := httptest.NewRecorder()

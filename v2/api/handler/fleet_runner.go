@@ -366,6 +366,48 @@ func (h *Handler) GetFleetRunnerAttempt(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, attempt)
 }
 
+// GetApprovedFleetTerminal exposes only the immutable whole-fleet observation
+// contract to the workload identity bound to this exact attempt.
+func (h *Handler) GetApprovedFleetTerminal(w http.ResponseWriter, r *http.Request) {
+	principal, ok := requireFleetRunnerPrincipal(w, r)
+	if !ok {
+		return
+	}
+	attempt, ok := h.requireFleetAttempt(w, r)
+	if !ok {
+		return
+	}
+	if !fleetRunnerPrincipalOwnsAttempt(principal, attempt) {
+		WriteControlProblem(w, r, http.StatusForbidden, "fleet_runner_attempt_binding_conflict", "only the bound GitHub Actions runner may read this attempt")
+		return
+	}
+	plan, ok := h.requireFleetPlan(w, r, attempt.PlanID)
+	if !ok {
+		return
+	}
+	typed, err := typedCapacityPlan(plan)
+	if err != nil || !h.verifyCapacityPlan(typed) || plan.Status != model.OperationSucceeded {
+		WriteControlProblem(w, r, http.StatusConflict, "fleet_plan_invalid", "fleet capacity plan failed portable integrity verification")
+		return
+	}
+	if typed.ProtectedFleetApplyPrestate == nil || typed.ProtectedFleetApplyRule == nil {
+		WriteControlProblem(w, r, http.StatusConflict, "fleet_terminal_plan_unavailable", "approved whole-fleet terminal contract is absent")
+		return
+	}
+	if form, err := typed.ProtectedTerminalForm(); err != nil || form != "whole-fleet" {
+		WriteControlProblem(w, r, http.StatusConflict, "fleet_terminal_plan_invalid", "approved whole-fleet terminal contract is invalid")
+		return
+	}
+	preventSensitiveResponseCaching(w)
+	writeJSON(w, map[string]interface{}{
+		"schemaVersion": "norn.fleet-approved-terminal-observation/v1",
+		"planId":        attempt.PlanID, "attemptId": attempt.ID,
+		"planDigest":             typed.Digest,
+		"approvedPrestate":       typed.ProtectedFleetApplyPrestate,
+		"approvedTransitionRule": typed.ProtectedFleetApplyRule,
+	})
+}
+
 // ValidateFleetRunnerFenceBinding is an exact-attempt, workload-bound check
 // immediately before a protected runner reads its provider backend.
 func (h *Handler) ValidateFleetRunnerFenceBinding(w http.ResponseWriter, r *http.Request) {
