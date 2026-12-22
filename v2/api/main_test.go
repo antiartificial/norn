@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -499,9 +500,15 @@ func TestFleetAuthorityOnlySecurityConfigurationAndRouterAllowlist(t *testing.T)
 	var capabilities struct {
 		Features  []string          `json:"features"`
 		Endpoints map[string]string `json:"endpoints"`
+		Auth struct {
+			EnrollmentScopes []string `json:"enrollmentScopes"`
+		} `json:"auth"`
 	}
 	if err := json.Unmarshal(capabilitiesResponse.Body.Bytes(), &capabilities); err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Contains(capabilities.Auth.EnrollmentScopes, handler.ScopePlatformOperate) {
+		t.Fatalf("operator enrollment scope not advertised: %#v", capabilities.Auth.EnrollmentScopes)
 	}
 	if containsCapability(capabilities.Features, "openapi-3.1") || capabilities.Endpoints["openapi"] != "" {
 		t.Fatalf("Fleet authority advertised unavailable OpenAPI: %#v", capabilities)

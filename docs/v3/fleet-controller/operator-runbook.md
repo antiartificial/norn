@@ -1,5 +1,28 @@
 # Fleet controller operator runbook
 
+## Pair an operator for controller approvals
+
+On a Fleet-only authority, a Mac may request `api:read`, `api:write`, and
+`platform:operate` through normal device pairing. The administrator must review
+the pairing code and grant the requested scope explicitly. Runner scopes and
+`admin` remain unavailable to human pairing. The device credential is revocable
+and expires after 30 days.
+
+In Norn UI, edit the Fleet authority connection, verify the authority, select
+**Approve Fleet controller plans**, and start pairing. On the authority host,
+an administrator lists pending requests with `norn access enrollments` and
+approves the displayed code with
+`norn access approve CODE --scope api:read,api:write,platform:operate`.
+Run the CLI against the authority's loopback API using its protected admin
+credential; never paste that credential into a terminal command or a chat.
+Confirm the device name and requested scopes before approving. Norn UI then
+exchanges the pairing session and stores the device credential in Keychain.
+
+The Fleet resource card shows **Approve Converge** only when the authority
+requests approval and the selected device has `platform:operate`. Review the
+exact plan ID and commit before approving. Re-pair when the credential expires;
+revoke the old device after confirming the replacement works.
+
 Audience: operators of the Norn Fleet authority (PostgreSQL authority-only
 process, or the etcd Fleet runtime) on `feature/v3-fleet-controller`. This is
 the runbook that [ADR 0009](../adrs/0009-fleet-controller.md) (H2) and

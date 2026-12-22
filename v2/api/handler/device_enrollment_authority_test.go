@@ -12,7 +12,7 @@ import (
 
 func TestFleetAuthorityHumanEnrollmentScopes(t *testing.T) {
 	h := &Handler{cfg: &config.Config{FleetAuthorityOnly: true}}
-	for _, scopes := range [][]string{nil, {ScopeAPIRead}, {ScopeAPIRead, ScopeAPIWrite}} {
+	for _, scopes := range [][]string{nil, {ScopeAPIRead}, {ScopeAPIRead, ScopeAPIWrite}, {ScopeAPIRead, ScopePlatformOperate}, {ScopeAPIRead, ScopeAPIWrite, ScopePlatformOperate}} {
 		got, err := h.deviceEnrollmentScopes(scopes)
 		if err != nil {
 			t.Fatal(err)
@@ -26,7 +26,7 @@ func TestFleetAuthorityHumanEnrollmentScopes(t *testing.T) {
 		}
 	}
 	for _, scope := range AccessTokenScopeNames() {
-		if scope == ScopeAPIRead || scope == ScopeAPIWrite {
+		if scope == ScopeAPIRead || scope == ScopeAPIWrite || scope == ScopePlatformOperate {
 			continue
 		}
 		if _, err := h.deviceEnrollmentScopes([]string{ScopeAPIRead, scope}); err == nil {
