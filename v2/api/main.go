@@ -3132,6 +3132,7 @@ func fleetAuthorityOnlyRouterWithWatcher(cfg *config.Config, h *handler.Handler,
 		r.Get("/fleet/plans/{planID}/attempts", h.ListFleetRunnerAttempts)
 		r.Post("/fleet/plans/{planID}/attempts", h.StartFleetRunnerAttempt)
 		r.Get("/fleet/plans/{planID}/attempts/{attemptID}", h.GetFleetRunnerAttempt)
+		r.Get("/fleet/plans/{planID}/attempts/{attemptID}/approved-terminal", h.GetApprovedFleetTerminal)
 		r.Post("/fleet/plans/{planID}/attempts/{attemptID}/validate-fence", h.ValidateFleetRunnerFenceBinding)
 		r.Post("/fleet/plans/{planID}/attempts/{attemptID}/heartbeat", h.HeartbeatFleetRunnerAttempt)
 		r.Post("/fleet/plans/{planID}/attempts/{attemptID}/advance", h.AdvanceFleetRunnerAttempt)
