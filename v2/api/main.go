@@ -883,6 +883,7 @@ func main() {
 		r.Get("/v1/fleet/plans/{planID}/attempts", h.ListFleetRunnerAttempts)
 		r.Post("/v1/fleet/plans/{planID}/attempts", h.StartFleetRunnerAttempt)
 		r.Get("/v1/fleet/plans/{planID}/attempts/{attemptID}", h.GetFleetRunnerAttempt)
+		r.Get("/v1/fleet/plans/{planID}/attempts/{attemptID}/approved-terminal", h.GetApprovedFleetTerminal)
 		r.Post("/v1/fleet/plans/{planID}/attempts/{attemptID}/validate-fence", h.ValidateFleetRunnerFenceBinding)
 		r.Post("/v1/fleet/plans/{planID}/attempts/{attemptID}/heartbeat", h.HeartbeatFleetRunnerAttempt)
 		r.Post("/v1/fleet/plans/{planID}/attempts/{attemptID}/advance", h.AdvanceFleetRunnerAttempt)
