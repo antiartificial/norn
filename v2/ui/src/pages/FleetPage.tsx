@@ -217,13 +217,13 @@ function PlanJourney({ plan, fallbackWorkflowURL, githubConnected, capabilities,
   })
   const pullReceipt = operationForPlan(pullReceipts.data?.operations, planID) ?? pullRequest.data
   const dispatchReceipt = operationForPlan(dispatchReceipts.data?.operations, planID) ?? dispatch.data
-  const runnerAttempt = attempts.data?.attempts[0]
+  const runnerAttempt = attempts.data?.attempts?.[0]
   const executionSteps = buildFleetExecutionSteps({ plan, reconciliations: checkpoints.data?.reconciliations ?? [], pullRequest: pullReceipt, dispatch: dispatchReceipt, runnerAttempt })
   const visibleSteps = reconciliationAvailable ? executionSteps : executionSteps.slice(0, 3)
   const complete = planIsComplete(executionSteps)
   const currentStep = complete ? undefined : currentFleetStep(visibleSteps)
   const failed = executionSteps.some((step) => step.state === 'failed')
-  const started = Boolean(pullReceipt || dispatchReceipt || runnerAttempt || (checkpoints.data?.reconciliations.length ?? 0) > 0)
+  const started = Boolean(pullReceipt || dispatchReceipt || runnerAttempt || (checkpoints.data?.reconciliations?.length ?? 0) > 0)
   return (
     <article className="fleet-journey">
       <button type="button" className="fleet-journey-summary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
@@ -252,6 +252,7 @@ function PlanJourney({ plan, fallbackWorkflowURL, githubConnected, capabilities,
               pullRequest={pullRequest}
               dispatch={dispatch}
               runnerAttempt={runnerAttempt}
+              evidenceReady={reconciliationAvailable && attemptsAvailable && checkpoints.isSuccess && attempts.isSuccess && pullReceipts.isSuccess && dispatchReceipts.isSuccess && Array.isArray(checkpoints.data?.reconciliations) && Array.isArray(attempts.data?.attempts) && Array.isArray(pullReceipts.data?.operations) && Array.isArray(dispatchReceipts.data?.operations) && !checkpoints.isRefetchError && !attempts.isRefetchError && !pullReceipts.isRefetchError && !dispatchReceipts.isRefetchError}
               canWrite={canFleetWrite}
             />
           </div>}
@@ -297,7 +298,7 @@ function FleetStepList({ steps }: { steps: FleetExecutionStep[] }) {
   ))}</ol>
 }
 
-function CurrentStepActions({ complete, githubAvailable, pullReceipt, dispatchReceipt, workflowURL, pullRequestURL, applyURL, destructive, pullRequest, dispatch, runnerAttempt, canWrite }: {
+function CurrentStepActions({ complete, githubAvailable, pullReceipt, dispatchReceipt, workflowURL, pullRequestURL, applyURL, destructive, pullRequest, dispatch, runnerAttempt, evidenceReady, canWrite }: {
   complete: boolean
   githubAvailable: boolean
   pullReceipt?: Operation
@@ -309,18 +310,21 @@ function CurrentStepActions({ complete, githubAvailable, pullReceipt, dispatchRe
   pullRequest: { isPending: boolean; mutate: () => void }
   dispatch: { isPending: boolean; mutate: () => void }
   runnerAttempt?: FleetRunnerAttempt
+  evidenceReady: boolean
   canWrite: boolean
 }) {
   const recordedPullURL = safeWorkflowURL(String(pullReceipt?.payload?.url ?? pullRequestURL ?? ''))
   const recordedApplyURL = safeWorkflowURL(String(dispatchReceipt?.payload?.url ?? applyURL ?? ''))
   const runnerURL = safeWorkflowURL(runnerAttempt?.workflowUrl ?? '')
   const runnerActive = runnerAttempt?.status === 'queued' || runnerAttempt?.status === 'running'
-  const runnerNeedsRetry = runnerAttempt?.status === 'failed' || runnerAttempt?.status === 'abandoned'
+  const runnerNeedsReview = runnerAttempt?.status === 'failed' || runnerAttempt?.status === 'abandoned' || runnerAttempt?.status === 'canceled'
   if (complete) return <span className="fleet-action-complete">No action required</span>
+  if (runnerNeedsReview) return runnerURL ? <a href={runnerURL} target="_blank" rel="noreferrer">Review runner failure ↗</a> : <span className="fleet-action-unavailable">Review the attempt, fence, and provider state before retrying.</span>
+  if (runnerActive) return runnerURL ? <a href={runnerURL} target="_blank" rel="noreferrer">View active runner ↗</a> : <span className="fleet-action-unavailable">The runner is active; wait for its result.</span>
+  if (runnerAttempt) return runnerURL ? <a href={runnerURL} target="_blank" rel="noreferrer">Review runner result ↗</a> : <span className="fleet-action-unavailable">Review the runner result and missing evidence.</span>
+  if (githubAvailable && !evidenceReady) return <span className="fleet-action-unavailable">Load current attempt and review evidence before continuing.</span>
   if (githubAvailable && !pullReceipt) return canWrite ? <button className="filter-btn active" type="button" disabled={pullRequest.isPending} onClick={() => pullRequest.mutate()}>{pullRequest.isPending ? 'Opening…' : 'Open or recover review'}</button> : <span className="fleet-action-unavailable">Read-only identity; an operator must open review.</span>
   if (githubAvailable && pullReceipt && !dispatchReceipt) return <div className="fleet-step-actions">{recordedPullURL && <a href={recordedPullURL} target="_blank" rel="noreferrer">View pull request ↗</a>}{canWrite ? <button className="filter-btn active" type="button" disabled={dispatch.isPending} onClick={() => dispatch.mutate()}>{dispatch.isPending ? 'Dispatching…' : destructive ? 'Dispatch reviewed change' : 'Dispatch protected apply'}</button> : <span className="fleet-action-unavailable">Read-only identity; an operator must dispatch.</span>}</div>
-  if (runnerNeedsRetry && runnerURL) return <a href={runnerURL} target="_blank" rel="noreferrer">Retry in protected runner ↗</a>
-  if (runnerActive && runnerURL) return <a href={runnerURL} target="_blank" rel="noreferrer">View active runner ↗</a>
   if (recordedApplyURL || recordedPullURL || workflowURL) return <div className="fleet-step-actions">{recordedApplyURL && <a href={recordedApplyURL} target="_blank" rel="noreferrer">View apply run ↗</a>}{recordedPullURL && <a href={recordedPullURL} target="_blank" rel="noreferrer">View pull request ↗</a>}{!recordedApplyURL && workflowURL && <a href={workflowURL} target="_blank" rel="noreferrer">Continue in protected runner ↗</a>}</div>
   return <span className="fleet-action-unavailable">No safe Norn action is available for this step.</span>
 }
