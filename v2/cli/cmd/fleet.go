@@ -296,7 +296,7 @@ var fleetCheckpointsCmd = &cobra.Command{
 			return fmt.Errorf("fleet checkpoints: %w", err)
 		}
 		w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "PHASE\tSTATUS\tSTATE\tEVIDENCE")
+		fmt.Fprintln(w, "ATTEMPT\tPHASE\tSTATUS\tSTATE\tEVIDENCE")
 		for index := len(result.Reconciliations) - 1; index >= 0; index-- {
 			op := result.Reconciliations[index]
 			phase, _ := op.Payload["phase"].(string)
@@ -305,7 +305,11 @@ var fleetCheckpointsCmd = &cobra.Command{
 			if value, ok := op.Payload["stateSerial"].(float64); ok && value > 0 {
 				state = fmt.Sprintf("%.0f", value)
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", phase, op.Status, state, evidence)
+			attemptID, _ := op.Payload["attemptId"].(string)
+			if strings.TrimSpace(attemptID) == "" {
+				attemptID = "unbound"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", attemptID, phase, op.Status, state, evidence)
 		}
 		return w.Flush()
 	},

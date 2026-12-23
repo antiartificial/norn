@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +44,27 @@ func TestFleetAttemptFailureShowsSafeBoundedDetail(t *testing.T) {
 	got = fleetAttemptFailure(api.FleetRunnerAttempt{Status: "failed", LastError: strings.Repeat("a", 501)})
 	if len([]rune(got)) != 501 || !strings.HasSuffix(got, "…") {
 		t.Fatalf("failure detail not bounded: %q", got)
+	}
+}
+
+func TestFleetCheckpointsIdentifyAttemptAndUnboundEvidence(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/fleet/plans/plan-1/reconciliations" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"reconciliations":[{"status":"succeeded","payload":{"phase":"readiness_verified","attemptId":"attempt-1"}},{"status":"failed","payload":{"phase":"postchange_verified"}}]}`))
+	}))
+	defer srv.Close()
+	previous := client
+	client = api.New(srv.URL)
+	t.Cleanup(func() { client = previous })
+	out, _, err := frRun(t, fleetCheckpointsCmd, "plan-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "ATTEMPT") || !strings.Contains(out, "attempt-1") || !strings.Contains(out, "unbound") {
+		t.Fatalf("checkpoint attempt bindings missing: %s", out)
 	}
 }
 
