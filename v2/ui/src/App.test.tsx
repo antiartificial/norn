@@ -93,6 +93,7 @@ function installFetch(overrides: Record<string, Response | (() => Response)> = {
     if (url.includes('/api/health')) return json({ status: 'ok', services: { postgres: 'up', nomad: 'up', consul: 'up' } })
     if (url.includes('/api/events/active')) return json({ incidents: [] })
     if (url.endsWith('/api/events')) return json({ events: [] })
+    if (url.includes('/api/v1/operations?kind=fleet.github.')) return json({ count: 0, operations: [] })
     if (url.includes('/api/v1/operations/active') || url.endsWith('/api/v1/operations')) return json({ count: 0, operations: [] })
     if (url.includes('/api/ops/platform')) return json(platformSummary())
     if (url.includes('/api/v1/releases')) return json({ current: 'abc123', releases: [] })
@@ -371,6 +372,8 @@ describe('App shell routing', () => {
     const { calls } = installFetch({
       '/api/v1/fleet/plans/plan-1/github/pull-request': () => json({ id: 'review-1', kind: 'fleet.github.pull-request', status: 'succeeded', payload: { url: 'https://github.com/acme/norn-fleet/pull/7' } }, 201),
       '/api/v1/fleet/plans/plan-1/github/dispatch': () => json({ id: 'apply-1', kind: 'fleet.github.apply-dispatch', status: 'succeeded', payload: { url: 'https://github.com/acme/norn-fleet/actions/runs/9' } }, 201),
+      '/api/v1/fleet/plans/plan-1/reconciliations': () => json({ count: 0, reconciliations: [] }),
+      '/api/v1/fleet/plans/plan-1/attempts': () => json({ count: 0, attempts: [] }),
       '/api/v1/fleet/github': json({ schemaVersion: 'norn.fleet-github-status/v1', configured: true, connected: true, repository: 'acme/norn-fleet' }),
       '/api/v1/fleet/node-pools': json({
         schemaVersion: 'norn.fleet-inventory/v1', configured: true,
@@ -384,12 +387,50 @@ describe('App shell routing', () => {
 
     expect(await screen.findByText('GitHub connected')).toBeInTheDocument()
     fireEvent.click(await screen.findByRole('button', { name: /app.*2 → 3 nodes/i }))
-    fireEvent.click(screen.getByRole('button', { name: 'Open or recover review' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Open or recover review' }))
     await waitFor(() => expect(calls).toContain('POST /api/v1/fleet/plans/plan-1/github/pull-request'))
     expect(await screen.findByRole('link', { name: /View pull request/i })).toHaveAttribute('href', 'https://github.com/acme/norn-fleet/pull/7')
     fireEvent.click(screen.getByRole('button', { name: 'Dispatch protected apply' }))
     await waitFor(() => expect(calls).toContain('POST /api/v1/fleet/plans/plan-1/github/dispatch'))
     expect(await screen.findByRole('link', { name: /View apply run/i })).toHaveAttribute('href', 'https://github.com/acme/norn-fleet/actions/runs/9')
+  })
+
+  it('offers runner review instead of a new dispatch when an attempt failed', async () => {
+    installFetch({
+      '/api/v1/fleet/github': json({ schemaVersion: 'norn.fleet-github-status/v1', configured: true, connected: true, repository: 'acme/norn-fleet' }),
+      '/api/v1/fleet/node-pools': json({
+        schemaVersion: 'norn.fleet-inventory/v1', configured: true,
+        document: { apiVersion: 'norn.dev/fleet/v1', kind: 'Cluster', cluster: { name: 'staging', provider: 'digitalocean', region: 'nyc3' } },
+        validation: { schemaVersion: 'norn.validation-report/v1', documentKind: 'fleet', valid: true, findings: [] },
+        nodePools: { app: { size: 'small', min: 2, desired: 2, max: 3 } },
+      }),
+      '/api/v1/fleet/plans/plan-1/attempts': json({ count: 1, attempts: [{ id: 'attempt-1', planId: 'plan-1', attempt: 1, status: 'failed', currentPhase: 'postchange_verified', workflowUrl: 'https://github.com/acme/norn-fleet/actions/runs/9', heartbeatAt: '2026-09-06T18:14:00Z' }] }),
+      '/api/v1/fleet/plans': () => json({ count: 1, plans: [{ id: 'plan-1', status: 'succeeded', payload: { pool: 'app', action: 'scale', current: { desired: 2 }, proposed: { desired: 3 } } }] }),
+    })
+    renderApp('/fleet')
+    fireEvent.click(await screen.findByRole('button', { name: /app.*2 → 3 nodes/i }))
+    expect(await screen.findByRole('link', { name: /Review runner failure/i })).toHaveAttribute('href', 'https://github.com/acme/norn-fleet/actions/runs/9')
+    expect(screen.queryByRole('button', { name: /Open or recover review|Dispatch protected apply/i })).not.toBeInTheDocument()
+  })
+
+  it('does not offer a fleet dispatch when attempt evidence is unavailable', async () => {
+    const { calls } = installFetch({
+      '/api/v1/fleet/github': () => json({ configured: true, connected: true, repository: 'acme/norn-fleet' }),
+      '/api/v1/fleet/node-pools': () => json({
+        schemaVersion: 'norn.fleet-inventory/v1', configured: true,
+        document: { apiVersion: 'norn.dev/fleet/v1', kind: 'Cluster', cluster: { name: 'staging', provider: 'digitalocean', region: 'nyc3' } },
+        validation: { schemaVersion: 'norn.validation-report/v1', documentKind: 'fleet', valid: true, findings: [] },
+        nodePools: { app: { size: 'small', min: 2, desired: 2, max: 3 } },
+      }),
+      '/api/v1/fleet/plans/plan-1/attempts': () => json({ error: 'unavailable' }, 403),
+      '/api/v1/fleet/plans/plan-1/reconciliations': () => json({ count: 0, reconciliations: [] }),
+      '/api/v1/fleet/plans': () => json({ count: 1, plans: [{ id: 'plan-1', status: 'succeeded', payload: { pool: 'app', action: 'scale', current: { desired: 2 }, proposed: { desired: 3 } } }] }),
+    })
+    renderApp('/fleet')
+    fireEvent.click(await screen.findByRole('button', { name: /app.*2 → 3 nodes/i }))
+    await waitFor(() => expect(calls).toContain('GET /api/v1/fleet/plans/plan-1/attempts'))
+    expect(await screen.findByText(/Load current attempt and review evidence before continuing/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Open or recover review|Dispatch protected apply/i })).not.toBeInTheDocument()
   })
 
   it('stages contraction behind readiness and drain proof', async () => {
