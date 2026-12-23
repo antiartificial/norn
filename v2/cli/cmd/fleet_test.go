@@ -68,6 +68,27 @@ func TestFleetCheckpointsIdentifyAttemptAndUnboundEvidence(t *testing.T) {
 	}
 }
 
+func TestFleetAttemptsDisplaysReportedFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/fleet/plans/plan-1/attempts" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"attempts":[{"attempt":2,"status":"failed","currentPhase":"postchange_verified","lastError":"proof unavailable\nretry review"}]}`))
+	}))
+	defer srv.Close()
+	previous := client
+	client = api.New(srv.URL)
+	t.Cleanup(func() { client = previous })
+	out, _, err := frRun(t, fleetAttemptsCmd, "plan-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "postchange_verified") || !strings.Contains(out, "Attempt 2: proof unavailable retry review") {
+		t.Fatalf("attempt failure missing: %s", out)
+	}
+}
+
 func TestFleetExecuteNonceReadsExactPrivateInode(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "dispatch-nonce")
 	nonce := strings.Repeat("a", 64) + "\n"
