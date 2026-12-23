@@ -6,9 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -322,8 +324,36 @@ var fleetAttemptsCmd = &cobra.Command{
 			elapsed, eta, confidence := fleetAttemptTimingDisplay(attempt.Timing)
 			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n", attempt.Attempt, attempt.Status, attempt.CurrentPhase, elapsed, eta, confidence, attempt.HeartbeatAt, attempt.Revision, attempt.RunnerAttemptID)
 		}
-		return w.Flush()
+		if err := w.Flush(); err != nil {
+			return err
+		}
+		for _, attempt := range result.Attempts {
+			if message := fleetAttemptFailure(attempt); message != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "Attempt %d: %s\n", attempt.Attempt, message)
+			}
+		}
+		return nil
 	},
+}
+
+func fleetAttemptFailure(attempt api.FleetRunnerAttempt) string {
+	if attempt.Status != "failed" && attempt.Status != "canceled" {
+		return ""
+	}
+	message := strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, attempt.LastError))
+	if message == "" {
+		return "No failure detail reported; inspect the protected workflow and checkpoints."
+	}
+	runes := []rune(message)
+	if len(runes) > 500 {
+		return string(runes[:500]) + "…"
+	}
+	return message
 }
 
 func fleetAttemptTimingDisplay(timing *api.FleetRunnerTiming) (elapsed, eta, confidence string) {

@@ -27,6 +27,24 @@ func TestFleetCLILeavesProtectedRunnerMutationsToGitHubWorkflows(t *testing.T) {
 	}
 }
 
+func TestFleetAttemptFailureShowsSafeBoundedDetail(t *testing.T) {
+	if got := fleetAttemptFailure(api.FleetRunnerAttempt{Status: "running", LastError: "old failure"}); got != "" {
+		t.Fatalf("running attempt reported failure: %q", got)
+	}
+	got := fleetAttemptFailure(api.FleetRunnerAttempt{Status: "failed", LastError: "failed\n\x1b[31mretry"})
+	if got != "failed  [31mretry" {
+		t.Fatalf("control characters not sanitized: %q", got)
+	}
+	got = fleetAttemptFailure(api.FleetRunnerAttempt{Status: "canceled"})
+	if !strings.Contains(got, "protected workflow and checkpoints") {
+		t.Fatalf("missing recovery guidance: %q", got)
+	}
+	got = fleetAttemptFailure(api.FleetRunnerAttempt{Status: "failed", LastError: strings.Repeat("a", 501)})
+	if len([]rune(got)) != 501 || !strings.HasSuffix(got, "…") {
+		t.Fatalf("failure detail not bounded: %q", got)
+	}
+}
+
 func TestFleetExecuteNonceReadsExactPrivateInode(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "dispatch-nonce")
 	nonce := strings.Repeat("a", 64) + "\n"
