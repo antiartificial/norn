@@ -78,7 +78,10 @@ export function buildFleetExecutionSteps({ plan, reconciliations, pullRequest, d
       reconciliations.some((operation) => operation.payload?.phase === 'postchange_verified')) {
     phases.splice(phases.indexOf('complete'), 0, 'postchange_verified')
   }
-  const latest = latestCheckpointByPhase(reconciliations, phases)
+  const currentEvidence = runnerAttempt?.id
+    ? reconciliations.filter((operation) => operation.payload?.attemptId === runnerAttempt.id)
+    : reconciliations
+  const latest = latestCheckpointByPhase(currentEvidence, phases)
   const runnerFailed = runnerAttempt?.status === 'failed' || runnerAttempt?.status === 'abandoned' || runnerAttempt?.status === 'canceled'
   const runnerActive = runnerAttempt?.status === 'queued' || runnerAttempt?.status === 'running'
   const failedIndex = phases.findIndex((phase) => latest.get(phase)?.status === 'failed' || (runnerFailed && runnerAttempt?.currentPhase === phase))

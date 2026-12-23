@@ -344,7 +344,7 @@ describe('App shell routing', () => {
         nodePools: { control: { size: 's-2vcpu-4gb', min: 3, desired: 3, max: 3 } },
       }),
       '/api/v1/fleet/plans/plan-cold/reconciliations': json({ schemaVersion: 'norn.fleet-reconciliations/v1', planId: 'plan-cold', count: 1, reconciliations: [
-        { id: 'checkpoint-infra', status: 'succeeded', payload: { phase: 'infrastructure_applied' } },
+        { id: 'checkpoint-infra', status: 'succeeded', payload: { phase: 'infrastructure_applied', attemptId: 'attempt-cold' } },
       ] }),
       '/api/v1/fleet/plans/plan-cold/attempts': json({ schemaVersion: 'norn.fleet-runner-attempt/v1', planId: 'plan-cold', count: 1, serverTime: '2026-09-06T18:14:00Z', attempts: [{
         schemaVersion: 'norn.fleet-runner-attempt/v1', id: 'attempt-cold', planId: 'plan-cold', attempt: 1, rootAttemptId: 'attempt-cold', sourceDispatchRunId: 91, pilotRunId: '',

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildFleetExecutionSteps, currentFleetStep, destructiveReconciliationPhases, operationForPlan, reconciliationPhases } from './fleetExecution.ts'
+import { buildFleetExecutionSteps, currentFleetStep, destructiveReconciliationPhases, operationForPlan, planIsComplete, reconciliationPhases } from './fleetExecution.ts'
 import type { FleetRunnerAttempt, Operation } from '../types/index.ts'
 
 const plan: Operation = { id: 'plan-1', kind: 'fleet.capacity-plan', status: 'succeeded', message: 'plan recorded' }
@@ -102,14 +102,25 @@ describe('fleet execution evidence', () => {
   })
 
   it('keeps a proven phase active until the runner advances it', () => {
+    const proven = checkpoint('configured', 'nodes_configured', 'succeeded')
+    proven.payload = { ...proven.payload, attemptId: 'attempt-1' }
     const steps = buildFleetExecutionSteps({
       plan,
-      reconciliations: [checkpoint('configured', 'nodes_configured', 'succeeded')],
+      reconciliations: [proven],
       runnerAttempt: attempt('running', 'nodes_configured'),
     })
 
     expect(steps.find((step) => step.id === 'nodes_configured')?.state).toBe('active')
     expect(steps.find((step) => step.id === 'nodes_configured')?.message).toContain('ready for an evidence-gated advance')
+  })
+
+  it('does not treat a previous attempt completion as the current result', () => {
+    const oldComplete = checkpoint('old', 'complete', 'succeeded')
+    oldComplete.payload = { ...oldComplete.payload, attemptId: 'old-attempt' }
+    const steps = buildFleetExecutionSteps({ plan, reconciliations: [oldComplete], runnerAttempt: attempt('failed', 'nodes_configured') })
+    expect(planIsComplete(steps)).toBe(false)
+    expect(steps.find((step) => step.id === 'nodes_configured')?.state).toBe('failed')
+    expect(steps.find((step) => step.id === 'complete')?.state).toBe('blocked')
   })
 })
 
