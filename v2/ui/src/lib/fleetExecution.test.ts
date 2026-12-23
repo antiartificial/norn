@@ -43,6 +43,19 @@ describe('fleet execution evidence', () => {
     expect(reconciliationPhases).not.toContain('old_nodes_drained')
   })
 
+  it('shows protected post-change verification and blocks completion on failure', () => {
+    const protectedPlan = operation('protected', 'fleet.capacity-plan', 'succeeded', { protectedApplyPrestate: {} })
+    const steps = buildFleetExecutionSteps({ plan: protectedPlan, reconciliations: [], runnerAttempt: attempt('failed', 'postchange_verified') })
+    expect(steps.find((step) => step.id === 'postchange_verified')?.state).toBe('failed')
+    expect(steps.find((step) => step.id === 'complete')?.state).toBe('blocked')
+    expect(currentFleetStep(steps)?.id).toBe('postchange_verified')
+  })
+
+  it('shows observed post-change evidence even if plan details are unavailable', () => {
+    const steps = buildFleetExecutionSteps({ plan, reconciliations: [checkpoint('post', 'postchange_verified', 'succeeded')] })
+    expect(steps.find((step) => step.id === 'postchange_verified')?.state).toBe('completed')
+  })
+
   it('shows the latest failure and blocks downstream phases', () => {
     const steps = buildFleetExecutionSteps({
       plan,

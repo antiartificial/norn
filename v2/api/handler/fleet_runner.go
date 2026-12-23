@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -530,7 +531,7 @@ func (h *Handler) AdvanceFleetRunnerAttempt(w http.ResponseWriter, r *http.Reque
 		WriteControlProblem(w, r, http.StatusInternalServerError, "fleet_plan_read_failed", "failed to read runner attempt plan")
 		return
 	}
-	next, terminal, err := nextFleetRunnerPhase(attempt.CurrentPhase, fleetPlanRequiresDrain(plan))
+	next, terminal, err := nextFleetRunnerPhaseForPlan(attempt.CurrentPhase, plan)
 	if err != nil {
 		WriteControlProblem(w, r, http.StatusConflict, "fleet_runner_phase_conflict", err.Error())
 		return
@@ -960,6 +961,38 @@ func principalHasExactScope(principal AccessPrincipal, scope string) bool {
 
 func nextFleetRunnerPhase(current string, requiresDrain bool) (string, bool, error) {
 	return lifecycle.NextPhase(lifecycle.PostgresLegacy, current, requiresDrain)
+}
+
+func nextFleetRunnerPhaseForPlan(current string, plan *model.Operation) (string, bool, error) {
+	if plan == nil {
+		return "", false, fmt.Errorf("fleet plan is unavailable")
+	}
+	data, err := json.Marshal(plan.Payload)
+	if err != nil {
+		return "", false, fmt.Errorf("fleet plan payload is invalid")
+	}
+	var typed fleet.CapacityPlan
+	if err := json.Unmarshal(data, &typed); err != nil {
+		return "", false, fmt.Errorf("fleet plan payload is invalid")
+	}
+	form, err := typed.ProtectedTerminalForm()
+	if err != nil {
+		return "", false, err
+	}
+	requiresDrain := fleetPlanRequiresDrain(plan)
+	if form == "" {
+		return nextFleetRunnerPhase(current, requiresDrain)
+	}
+	phases := lifecycle.PhasesWithProtectedPoststate(lifecycle.PostgresLegacy, requiresDrain, true)
+	for i, phase := range phases {
+		if phase == current {
+			if i == len(phases)-1 {
+				return phase, true, nil
+			}
+			return phases[i+1], false, nil
+		}
+	}
+	return "", false, fmt.Errorf("current phase is not supported")
 }
 
 func fleetRunnerPhases(requiresDrain bool) []string {

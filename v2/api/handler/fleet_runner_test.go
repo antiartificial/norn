@@ -48,6 +48,77 @@ func TestFleetRunnerStartValidation(t *testing.T) {
 	}
 }
 
+func TestFleetRunnerPhaseRespectsProtectedPlan(t *testing.T) {
+	spaces := fleet.ProtectedApplyStateSpaces{Bucket: "bucket", Key: "state", Lineage: "lineage", Serial: 32, VersionID: "v1", RawSHA256: strings.Repeat("a", 64)}
+	pre := fleet.ProtectedApplyPrestate{ProviderAccountUUID: "account", ProviderTargetID: "target", ProviderTargetState: "present", Spaces: spaces}
+	rule := fleet.ProtectedApplyTransitionRule{ProviderTargetState: "present", StateChange: "no-op"}
+	protected := &model.Operation{Payload: map[string]interface{}{"protectedApplyPrestate": pre, "protectedApplyTransitionRule": rule}}
+	counts := map[string]int{"digitalocean_database_cluster": 1, "digitalocean_droplet": 7, "digitalocean_firewall": 0, "digitalocean_loadbalancer": 0, "digitalocean_project": 0, "digitalocean_vpc": 0, "digitalocean_vpc_peering": 0}
+	whole := &model.Operation{Payload: map[string]interface{}{
+		"protectedFleetApplyPrestate": fleet.ProtectedFleetApplyPrestate{ProviderAccountUUID: "account", Spaces: spaces, ProviderInventorySHA256: strings.Repeat("b", 64), TopologyApprovalSHA256: strings.Repeat("c", 64)},
+		"protectedFleetApplyRule":     fleet.ProtectedFleetApplyRule{StateChange: "write", ExpectedCounts: counts},
+	}}
+	legacy := &model.Operation{Payload: map[string]interface{}{}}
+	for _, tc := range []struct {
+		name, current, want string
+		plan                *model.Operation
+		terminal            bool
+	}{
+		{"protected readiness", "readiness_verified", "postchange_verified", protected, false},
+		{"protected postchange", "postchange_verified", "complete", protected, false},
+		{"protected complete", "complete", "complete", protected, true},
+		{"whole fleet readiness", "readiness_verified", "postchange_verified", whole, false},
+		{"legacy readiness", "readiness_verified", "complete", legacy, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, terminal, err := nextFleetRunnerPhaseForPlan(tc.current, tc.plan)
+			if err != nil || got != tc.want || terminal != tc.terminal {
+				t.Fatalf("got (%q, %v, %v), want (%q, %v)", got, terminal, err, tc.want, tc.terminal)
+			}
+		})
+	}
+	protected.Payload["action"] = "replace"
+	if next, _, err := nextFleetRunnerPhaseForPlan("old_nodes_drained", protected); err != nil || next != "postchange_verified" {
+		t.Fatalf("protected drain: next=%q err=%v", next, err)
+	}
+	delete(protected.Payload, "protectedApplyTransitionRule")
+	if _, _, err := nextFleetRunnerPhaseForPlan("readiness_verified", protected); err == nil {
+		t.Fatal("incomplete protected plan was accepted")
+	}
+}
+
+func TestProtectedRunnerCompletionRequiresPostchangeEvidence(t *testing.T) {
+	const planID = "11111111-1111-4111-8111-111111111111"
+	const attemptID = "22222222-2222-4222-8222-222222222222"
+	commit, planSHA := strings.Repeat("a", 40), strings.Repeat("b", 64)
+	spaces := fleet.ProtectedApplyStateSpaces{Bucket: "bucket", Key: "state", Lineage: "lineage", Serial: 32, VersionID: "v1", RawSHA256: strings.Repeat("c", 64)}
+	pre := &fleet.ProtectedApplyPrestate{ProviderAccountUUID: "account", ProviderTargetID: "target", ProviderTargetState: "present", Spaces: spaces}
+	rule := &fleet.ProtectedApplyTransitionRule{ProviderTargetState: "present", StateChange: "no-op"}
+	post := &fleet.ObservedProtectedApplyPoststate{ProviderAccountUUID: "account", ProviderTargetID: "target", ProviderTargetState: "present", Spaces: spaces}
+	plan := &model.Operation{ID: planID, Payload: map[string]interface{}{"protectedApplyPrestate": pre, "protectedApplyTransitionRule": rule}}
+	history := []model.Operation{{Status: model.OperationSucceeded, Payload: map[string]interface{}{"phase": "readiness_verified", "commitSha": commit, "planSha256": planSHA}}}
+	complete := fleet.ReconciliationRequest{Phase: "complete", Status: "succeeded", AttemptID: attemptID, CommitSHA: commit, PlanSHA256: planSHA}
+	if err := store.ValidateFleetReconciliationAdmissionTransition(plan, history, complete); err == nil {
+		t.Fatal("completion was accepted without postchange evidence")
+	}
+	next, _, err := nextFleetRunnerPhaseForPlan("readiness_verified", plan)
+	if err != nil || next != "postchange_verified" {
+		t.Fatalf("readiness advanced to %q: %v", next, err)
+	}
+	intent, err := fleet.BuildProtectedApplyTerminalIntent(pre, rule, post, planID, attemptID, commit, planSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := fleet.ReconciliationRequest{Phase: next, Status: "succeeded", AttemptID: attemptID, CommitSHA: commit, PlanSHA256: planSHA, ObservedProtectedApplyPoststate: post, ProtectedApplyTerminalDigest: intent.CanonicalDigest}
+	if err := store.ValidateFleetReconciliationAdmissionTransition(plan, history, checkpoint); err != nil {
+		t.Fatalf("verified postchange rejected: %v", err)
+	}
+	history = append(history, model.Operation{Status: model.OperationSucceeded, Payload: map[string]interface{}{"phase": next, "commitSha": commit, "planSha256": planSHA}})
+	if err := store.ValidateFleetReconciliationAdmissionTransition(plan, history, complete); err != nil {
+		t.Fatalf("completion rejected after postchange: %v", err)
+	}
+}
+
 func TestFleetRunnerTimingClassificationIsBoundAndConservative(t *testing.T) {
 	for _, count := range []int{5, 7} {
 		classification, err := fleetTimingClassificationFromRequest(fleet.RunnerAttemptStartRequest{OperationClass: model.FleetTimingColdStart, CreatedNodeCount: count})

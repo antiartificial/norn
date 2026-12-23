@@ -21,7 +21,7 @@ export const destructiveReconciliationPhases = [
   'complete',
 ] as const
 
-export type ReconciliationPhase = typeof destructiveReconciliationPhases[number]
+export type ReconciliationPhase = typeof destructiveReconciliationPhases[number] | 'postchange_verified'
 export type FleetStepState = 'completed' | 'pending' | 'active' | 'failed' | 'blocked'
 
 export interface FleetExecutionStep {
@@ -70,7 +70,14 @@ export function buildFleetExecutionSteps({ plan, reconciliations, pullRequest, d
     },
   ]
 
-  const phases = fleetPlanRequiresDestructivePhases(plan) ? destructiveReconciliationPhases : reconciliationPhases
+  const phases: ReconciliationPhase[] = [...(fleetPlanRequiresDestructivePhases(plan) ? destructiveReconciliationPhases : reconciliationPhases)]
+  const payload = plan.payload ?? {}
+  if (payload.protectedApplyPrestate != null || payload.protectedApplyTransitionRule != null ||
+      payload.protectedFleetApplyPrestate != null || payload.protectedFleetApplyRule != null ||
+      runnerAttempt?.currentPhase === 'postchange_verified' ||
+      reconciliations.some((operation) => operation.payload?.phase === 'postchange_verified')) {
+    phases.splice(phases.indexOf('complete'), 0, 'postchange_verified')
+  }
   const latest = latestCheckpointByPhase(reconciliations, phases)
   const runnerFailed = runnerAttempt?.status === 'failed' || runnerAttempt?.status === 'abandoned' || runnerAttempt?.status === 'canceled'
   const runnerActive = runnerAttempt?.status === 'queued' || runnerAttempt?.status === 'running'
