@@ -6,9 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -294,7 +296,7 @@ var fleetCheckpointsCmd = &cobra.Command{
 			return fmt.Errorf("fleet checkpoints: %w", err)
 		}
 		w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "PHASE\tSTATUS\tSTATE\tEVIDENCE")
+		fmt.Fprintln(w, "ATTEMPT\tPHASE\tSTATUS\tSTATE\tEVIDENCE")
 		for index := len(result.Reconciliations) - 1; index >= 0; index-- {
 			op := result.Reconciliations[index]
 			phase, _ := op.Payload["phase"].(string)
@@ -303,7 +305,11 @@ var fleetCheckpointsCmd = &cobra.Command{
 			if value, ok := op.Payload["stateSerial"].(float64); ok && value > 0 {
 				state = fmt.Sprintf("%.0f", value)
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", phase, op.Status, state, evidence)
+			attemptID, _ := op.Payload["attemptId"].(string)
+			if strings.TrimSpace(attemptID) == "" {
+				attemptID = "unbound"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", attemptID, phase, op.Status, state, evidence)
 		}
 		return w.Flush()
 	},
@@ -322,8 +328,36 @@ var fleetAttemptsCmd = &cobra.Command{
 			elapsed, eta, confidence := fleetAttemptTimingDisplay(attempt.Timing)
 			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n", attempt.Attempt, attempt.Status, attempt.CurrentPhase, elapsed, eta, confidence, attempt.HeartbeatAt, attempt.Revision, attempt.RunnerAttemptID)
 		}
-		return w.Flush()
+		if err := w.Flush(); err != nil {
+			return err
+		}
+		for _, attempt := range result.Attempts {
+			if message := fleetAttemptFailure(attempt); message != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "Attempt %d: %s\n", attempt.Attempt, message)
+			}
+		}
+		return nil
 	},
+}
+
+func fleetAttemptFailure(attempt api.FleetRunnerAttempt) string {
+	if attempt.Status != "failed" && attempt.Status != "canceled" {
+		return ""
+	}
+	message := strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, attempt.LastError))
+	if message == "" {
+		return "No failure detail reported; inspect the protected workflow and checkpoints."
+	}
+	runes := []rune(message)
+	if len(runes) > 500 {
+		return string(runes[:500]) + "…"
+	}
+	return message
 }
 
 func fleetAttemptTimingDisplay(timing *api.FleetRunnerTiming) (elapsed, eta, confidence string) {
