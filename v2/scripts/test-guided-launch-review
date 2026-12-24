@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cache=$(mktemp -d)
+trap 'rm -rf "$cache"' EXIT
+
+cd "$root/v2/api"
+GOCACHE="$cache/go-build" GOPROXY=off GOSUMDB=off \
+	go test -count=1 -mod=readonly ./internal/launchlab/...

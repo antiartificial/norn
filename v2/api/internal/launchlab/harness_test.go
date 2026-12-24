@@ -22,51 +22,109 @@ import (
 const fixtureClock = "2026-12-24T12:00:00Z"
 const freshness = 5 * time.Minute
 
-// TestQualification exercises actual discovery and compilation. Synthetic contract
-// examples use friendly names, so remap observations by signal (one per kind).
-func TestQualification(t *testing.T) {
+// TestGuidedReviewRegression exercises the complete read-only review pipeline
+// against every fixture repository. The authored JSON uses friendly workload
+// names, so observations are rebound by required signal to the names discovered
+// from source. Checks and observations remain inputs; the expected reports are
+// not fed back into the pipeline.
+func TestGuidedReviewRegression(t *testing.T) {
 	now, err := time.Parse(time.RFC3339, fixtureClock)
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := map[string]struct {
+		readiness        string
+		verification     string
+		readinessCode    string
+		verificationCode string
+	}{
+		"ambiguous-repo":   {"blocked", "unknown", "discovery.build.ambiguous", "verification.plan.blocked"},
+		"combined":         {"blocked", "unknown", "discovery.build.ambiguous", "verification.plan.blocked"},
+		"failed-canary":    {"ready", "failed", "", "verification.evidence.failed"},
+		"go-http":          {"ready", "verified", "", ""},
+		"missing-evidence": {"ready", "unknown", "", "verification.evidence.missing"},
+		"missing-secret":   {"blocked", "verified", "readiness.keys.missing", ""},
+		"python-worker":    {"ready", "verified", "", ""},
+		"stale-evidence":   {"ready", "unknown", "", "verification.evidence.stale"},
+		"wrong-revision":   {"blocked", "unknown", "readiness.checks.mismatch", "verification.evidence.revision"},
+	}
 	for _, name := range fixtureNames(t) {
 		t.Run(name, func(t *testing.T) {
-			s := loadFixture(t, name)
+			fixture := loadFixture(t, name)
 			d, err := launchdiscovery.Discover(filepath.Join("testdata", name, "repo"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			intent := s.Plan.Intent
+			intent := fixture.Plan.Intent
 			intent.Workloads = nil
 			plan, err := launchcompiler.Compile(intent, d)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for i, o := range s.Observations {
-				for _, w := range d.Workloads {
-					if (w.Kind == "endpoint" && o.Signal == "route") || (w.Kind == "worker" && o.Signal == "canary") {
-						s.Observations[i].Name = w.Name
-					}
-				}
+			observations := bindObservations(t, fixture.Observations, d.Workloads)
+			readiness := launchreadiness.Evaluate(plan, fixture.Checks)
+			verification := launchverification.Verify(plan, observations, now, freshness)
+			expected, ok := want[name]
+			if !ok {
+				t.Fatalf("fixture %q has no regression outcome", name)
 			}
-			r := launchreadiness.Evaluate(plan, s.Checks)
-			v := launchverification.Verify(plan, s.Observations, now, freshness)
-			wantR, wantV := s.Readiness.Status, s.Verification.Status
+			if readiness.Status != expected.readiness || verification.Status != expected.verification {
+				t.Fatalf("want %s/%s, got %+v / %+v", expected.readiness, expected.verification, readiness, verification)
+			}
+			assertFindingCode(t, readiness, expected.readinessCode)
+			assertFindingCode(t, verification, expected.verificationCode)
+			if plan.Intent.Revision != fixture.Plan.Intent.Revision || len(plan.Intent.Revision) != 40 {
+				t.Fatalf("compiler did not preserve the resolved full revision: %q", plan.Intent.Revision)
+			}
 			if name == "combined" || name == "ambiguous-repo" {
-				// InfraSpec has a single build. Both fixtures offer two competing images.
-				wantR, wantV = "blocked", "unknown"
-				if len(d.Workloads) != 2 || plan.SpecYAML != "" {
-					t.Fatalf("unsafe multi-image plan: %+v", plan)
+				// Automatic analysis has no explicit workload-to-Dockerfile mapping.
+				// One InfraSpec cannot safely represent these two image builds.
+				if len(intent.Workloads) != 0 || len(d.Workloads) != 2 || plan.SpecYAML != "" {
+					t.Fatalf("unsafe automatic multi-image plan: discovery=%+v plan=%+v", d, plan)
 				}
 			}
 			if name == "missing-secret" && !reflect.DeepEqual(plan.SecretKeys, []string{"DATABASE_URL"}) {
 				t.Fatal("missing secret was not discovered")
 			}
-			if r.Status != wantR || v.Status != wantV {
-				t.Fatalf("want %s/%s, got %+v / %+v", wantR, wantV, r, v)
-			}
 		})
 	}
+}
+
+func bindObservations(t *testing.T, observations []c.Observation, workloads []c.Workload) []c.Observation {
+	t.Helper()
+	bySignal := map[string]string{}
+	for _, workload := range workloads {
+		signal := map[string]string{"endpoint": "route", "worker": "canary"}[workload.Kind]
+		if signal == "" {
+			continue
+		}
+		if prior := bySignal[signal]; prior != "" && prior != workload.Name {
+			t.Fatalf("fixture has multiple %s workloads; observation binding would be ambiguous", signal)
+		}
+		bySignal[signal] = workload.Name
+	}
+	bound := append([]c.Observation{}, observations...)
+	for i := range bound {
+		name := bySignal[bound[i].Signal]
+		if name == "" {
+			t.Fatalf("fixture observation has no discovered workload for signal %q", bound[i].Signal)
+		}
+		bound[i].Name = name
+	}
+	return bound
+}
+
+func assertFindingCode(t *testing.T, report c.Report, code string) {
+	t.Helper()
+	if code == "" {
+		return
+	}
+	for _, finding := range report.Findings {
+		if finding.Code == code {
+			return
+		}
+	}
+	t.Fatalf("missing finding %q in %+v", code, report)
 }
 
 func fixtureNames(t *testing.T) []string {

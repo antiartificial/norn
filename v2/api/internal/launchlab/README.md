@@ -53,6 +53,21 @@ tests also exercise verification separately to distinguish those two decisions.
 The CLI accepts supplied evidence for offline review only. No check authenticates
 the source revision, builds images, grants approval or modifies infrastructure.
 
+`TestGuidedReviewRegression` runs all nine repository folders through the real
+discovery, compiler, readiness and verification packages. It exercises automatic
+workload selection, with no explicit workload-to-Dockerfile mappings. The
+`combined` and `ambiguous-repo` sources each contain two root Dockerfiles, so
+discovery reports `discovery.build.ambiguous`, compilation emits no InfraSpec,
+readiness is blocked and verification is unknown. This preserves the current
+single-build InfraSpec limitation rather than treating both images as one app.
+
+The negative evidence outcomes are also pinned to the evaluator's current
+contract. `wrong-revision` is blocked by `readiness.checks.mismatch`, and its
+functional evidence remains unknown with `verification.evidence.revision`.
+`stale-evidence` is ready for launch review but verification remains unknown with
+`verification.evidence.stale`; its passing observation is one second outside the
+five-minute window. Neither outcome is approval to launch.
+
 Run `v2/scripts/test-offline-launch` from the repository root for the full local
 test. It builds a Go fixture, checks its loopback route, runs a Python worker
 canary and passes the observations through the command. Revision and admission
@@ -63,6 +78,7 @@ The script needs Go, Python 3, and the installed UI dependencies.
 ## Local checks
 
 ```sh
+v2/scripts/test-guided-launch-review
 cd v2/api
 go test -mod=readonly ./internal/launchlab/...
 go test -mod=readonly ./internal/launchlab -run 'TestStrictDecoding|TestScenarioStimuli' -count=1

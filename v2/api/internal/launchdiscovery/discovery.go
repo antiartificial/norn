@@ -4,6 +4,7 @@ package launchdiscovery
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -54,6 +55,8 @@ type scanner struct {
 	entries, bytes int
 	stopped        bool
 	units          map[string]*unit
+	workloadDirs   map[string]string
+	buildDirs      map[c.Finding]string
 	builds         map[string]bool
 	keys           map[string]bool
 }
@@ -64,27 +67,131 @@ type scanner struct {
 // Environment files (including examples) are never opened. Only literal key
 // references in supported source files and Dockerfiles are collected.
 func Discover(root string) (c.Discovery, error) {
-	s := scanner{
-		result: c.Discovery{Workloads: []c.Workload{}, SecretKeys: []string{}, Evidence: []string{}, Findings: []c.Finding{}},
-		units:  map[string]*unit{}, builds: map[string]bool{}, keys: map[string]bool{},
-	}
-	// Reject a symlink root as well as symlink descendants.
-	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return s.result, errors.New("discovery root must be an accessible directory, not a symlink")
-	}
-	s.root, err = os.OpenRoot(root)
+	s, err := scan(root)
 	if err != nil {
-		return s.result, errors.New("cannot open discovery root")
+		return s.result, err
 	}
-	defer s.root.Close()
-	s.walk(".", 0)
 	s.finish()
 	return s.result, nil
 }
 
+// Mapped applies explicit workload-to-Dockerfile selections to conservative
+// discovery. Selections must name an inferred workload and one of the regular,
+// repository-relative Dockerfiles observed by the bounded scan. Candidates are
+// returned in stable order so callers can present the valid choices for review.
+func Mapped(root string, mappings map[string]string) (c.Discovery, []string, error) {
+	return Selected(root, mappings, nil)
+}
+
+// Selected evaluates build ambiguity for the requested subset. All discovered
+// workloads remain visible so the operator can revise the selection.
+func Selected(root string, mappings map[string]string, selection []c.Workload) (c.Discovery, []string, error) {
+	s, err := scan(root)
+	if err != nil {
+		return s.result, nil, err
+	}
+	s.finish()
+
+	candidates := s.dockerfileCandidates()
+	knownCandidates := make(map[string]bool, len(candidates))
+	for _, candidate := range candidates {
+		knownCandidates[candidate] = true
+	}
+	knownWorkloads := make(map[string]bool, len(s.result.Workloads))
+	for _, workload := range s.result.Workloads {
+		knownWorkloads[workload.Name] = true
+	}
+	workloadNames := make([]string, 0, len(mappings))
+	for workload := range mappings {
+		workloadNames = append(workloadNames, workload)
+	}
+	sort.Strings(workloadNames)
+	for _, workload := range workloadNames {
+		dockerfile := mappings[workload]
+		if workload == "" || strings.TrimSpace(workload) != workload || !knownWorkloads[workload] {
+			return s.result, candidates, fmt.Errorf("mapping names unknown workload %q", workload)
+		}
+		if !safeRepositoryPath(dockerfile) {
+			return s.result, candidates, fmt.Errorf("mapping for workload %q has unsafe Dockerfile path", workload)
+		}
+		if !knownCandidates[dockerfile] {
+			return s.result, candidates, fmt.Errorf("mapping for workload %q does not select a discovered Dockerfile candidate", workload)
+		}
+	}
+	for index := range s.result.Workloads {
+		if dockerfile, ok := mappings[s.result.Workloads[index].Name]; ok {
+			s.result.Workloads[index].Dockerfile = dockerfile
+		}
+	}
+	s.clearResolvedBuildFindings(selection)
+	return s.result, candidates, nil
+}
+
+func scan(root string) (*scanner, error) {
+	s := scanner{
+		result:    c.Discovery{Workloads: []c.Workload{}, SecretKeys: []string{}, Evidence: []string{}, Findings: []c.Finding{}},
+		buildDirs: map[c.Finding]string{}, units: map[string]*unit{}, workloadDirs: map[string]string{}, builds: map[string]bool{}, keys: map[string]bool{},
+	}
+	// Reject a symlink root as well as symlink descendants.
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return &s, errors.New("discovery root must be an accessible directory, not a symlink")
+	}
+	s.root, err = os.OpenRoot(root)
+	if err != nil {
+		return &s, errors.New("cannot open discovery root")
+	}
+	defer s.root.Close()
+	s.walk(".", 0)
+	return &s, nil
+}
+
+func (s *scanner) dockerfileCandidates() []string {
+	candidates := []string{}
+	for _, u := range s.units {
+		candidates = append(candidates, u.docker...)
+	}
+	sort.Strings(candidates)
+	return candidates
+}
+
+func safeRepositoryPath(raw string) bool {
+	if raw == "" || path.IsAbs(raw) || strings.Contains(raw, `\`) {
+		return false
+	}
+	cleaned := path.Clean(raw)
+	return cleaned == raw && cleaned != "." && cleaned != ".." && !strings.HasPrefix(cleaned, "../")
+}
+
+func (s *scanner) clearResolvedBuildFindings(selection []c.Workload) {
+	selected := map[string]bool{}
+	for _, w := range selection {
+		selected[w.Name] = true
+	}
+	resolvedDirs := map[string]bool{}
+	for _, dir := range s.workloadDirs {
+		resolvedDirs[dir] = true
+	}
+	for _, workload := range s.result.Workloads {
+		if (len(selected) == 0 || selected[workload.Name]) && workload.Dockerfile == "" {
+			resolvedDirs[s.workloadDirs[workload.Name]] = false
+		}
+	}
+	findings := s.result.Findings[:0]
+	for _, finding := range s.result.Findings {
+		if dir, ok := s.buildDirs[finding]; ok && resolvedDirs[dir] {
+			continue
+		}
+		findings = append(findings, finding)
+	}
+	s.result.Findings = findings
+}
+
 func (s *scanner) finding(code, severity, file, message, action string) {
 	s.result.Findings = append(s.result.Findings, c.Finding{Code: "discovery." + code, Severity: severity, Message: file + ": " + message, Action: action})
+	if code == "build.ambiguous" || code == "build.missing" {
+		s.buildDirs[s.result.Findings[len(s.result.Findings)-1]] = file
+	}
 }
 
 func (s *scanner) walk(dir string, depth int) {
@@ -333,6 +440,7 @@ func (s *scanner) finish() {
 				w.Port = port
 			}
 			s.result.Workloads = append(s.result.Workloads, w)
+			s.workloadDirs[w.Name] = dir
 		}
 		s.finding("workload.inferred", "warn", dir, "Static hints suggest workloads; comments, libraries and examples may produce false positives.", "Confirm workload boundaries, commands and runtime requirements before planning.")
 	}
