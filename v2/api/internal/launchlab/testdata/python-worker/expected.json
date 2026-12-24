@@ -1,0 +1,64 @@
+{
+  "version": "norn.launch/v1",
+  "discovery": {
+    "workloads": [
+      {
+        "name": "worker",
+        "kind": "worker",
+        "dockerfile": "Dockerfile.worker"
+      }
+    ],
+    "secretKeys": [],
+    "evidence": [
+      "Dockerfile.worker",
+      "worker.py"
+    ],
+    "findings": []
+  },
+  "plan": {
+    "intent": {
+      "name": "python-worker",
+      "source": "https://example.invalid/launchlab/python-worker.git",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "environment": "qualification",
+      "workloads": [
+        {
+          "name": "worker",
+          "kind": "worker",
+          "dockerfile": "Dockerfile.worker"
+        }
+      ]
+    },
+    "specYaml": "name: python-worker\ndeploy: false\nprocesses:\n  worker:\n    command: python worker.py\n    resources:\n      cpu: 100\n      memory: 64\n",
+    "secretKeys": [],
+    "findings": []
+  },
+  "checks": {
+    "revision": "0123456789abcdef0123456789abcdef01234567",
+    "results": {
+      "source": "pass",
+      "build": "pass",
+      "capacity": "pass",
+      "dependencies": "pass",
+      "admission": "pass"
+    },
+    "availableKeys": []
+  },
+  "observations": [
+    {
+      "name": "worker",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "observedAt": "2026-12-24T11:59:00Z",
+      "signal": "canary",
+      "result": "pass"
+    }
+  ],
+  "readiness": {
+    "status": "ready",
+    "findings": []
+  },
+  "verification": {
+    "status": "verified",
+    "findings": []
+  }
+}

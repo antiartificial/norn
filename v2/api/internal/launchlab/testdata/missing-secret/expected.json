@@ -1,0 +1,78 @@
+{
+  "version": "norn.launch/v1",
+  "discovery": {
+    "workloads": [
+      {
+        "name": "api",
+        "kind": "endpoint",
+        "port": 8080,
+        "dockerfile": "Dockerfile.api"
+      }
+    ],
+    "secretKeys": [
+      "DATABASE_URL"
+    ],
+    "evidence": [
+      "Dockerfile.api",
+      "main.go",
+      "required-secret-keys.txt"
+    ],
+    "findings": []
+  },
+  "plan": {
+    "intent": {
+      "name": "missing-secret",
+      "source": "https://example.invalid/launchlab/missing-secret.git",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "environment": "qualification",
+      "workloads": [
+        {
+          "name": "api",
+          "kind": "endpoint",
+          "port": 8080,
+          "dockerfile": "Dockerfile.api"
+        }
+      ]
+    },
+    "specYaml": "name: missing-secret\ndeploy: false\nprocesses:\n  api:\n    port: 8080\n    health:\n      path: /readyz\n    resources:\n      cpu: 100\n      memory: 64\nsecrets:\n  - DATABASE_URL\n",
+    "secretKeys": [
+      "DATABASE_URL"
+    ],
+    "findings": []
+  },
+  "checks": {
+    "revision": "0123456789abcdef0123456789abcdef01234567",
+    "results": {
+      "source": "pass",
+      "build": "pass",
+      "capacity": "pass",
+      "dependencies": "pass",
+      "admission": "pass"
+    },
+    "availableKeys": []
+  },
+  "observations": [
+    {
+      "name": "api",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "observedAt": "2026-12-24T11:59:00Z",
+      "signal": "route",
+      "result": "pass"
+    }
+  ],
+  "readiness": {
+    "status": "blocked",
+    "findings": [
+      {
+        "code": "readiness.secret.missing",
+        "severity": "block",
+        "message": "DATABASE_URL is unavailable.",
+        "action": "Provide DATABASE_URL through the approved secret store and repeat checks."
+      }
+    ]
+  },
+  "verification": {
+    "status": "verified",
+    "findings": []
+  }
+}

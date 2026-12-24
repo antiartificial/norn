@@ -1,0 +1,80 @@
+{
+  "version": "norn.launch/v1",
+  "discovery": {
+    "workloads": [
+      {
+        "name": "api",
+        "kind": "endpoint",
+        "port": 8080,
+        "dockerfile": "Dockerfile.api"
+      }
+    ],
+    "secretKeys": [],
+    "evidence": [
+      "Dockerfile.api",
+      "main.go"
+    ],
+    "findings": []
+  },
+  "plan": {
+    "intent": {
+      "name": "wrong-revision",
+      "source": "https://example.invalid/launchlab/wrong-revision.git",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "environment": "qualification",
+      "workloads": [
+        {
+          "name": "api",
+          "kind": "endpoint",
+          "port": 8080,
+          "dockerfile": "Dockerfile.api"
+        }
+      ]
+    },
+    "specYaml": "name: wrong-revision\ndeploy: false\nprocesses:\n  api:\n    port: 8080\n    health:\n      path: /readyz\n    resources:\n      cpu: 100\n      memory: 64\n",
+    "secretKeys": [],
+    "findings": []
+  },
+  "checks": {
+    "revision": "ffffffffffffffffffffffffffffffffffffffff",
+    "results": {
+      "source": "pass",
+      "build": "pass",
+      "capacity": "pass",
+      "dependencies": "pass",
+      "admission": "pass"
+    },
+    "availableKeys": []
+  },
+  "observations": [
+    {
+      "name": "api",
+      "revision": "ffffffffffffffffffffffffffffffffffffffff",
+      "observedAt": "2026-12-24T11:59:00Z",
+      "signal": "route",
+      "result": "pass"
+    }
+  ],
+  "readiness": {
+    "status": "blocked",
+    "findings": [
+      {
+        "code": "readiness.revision.mismatch",
+        "severity": "block",
+        "message": "Checks reference a different revision.",
+        "action": "Repeat checks for the intended revision."
+      }
+    ]
+  },
+  "verification": {
+    "status": "unknown",
+    "findings": [
+      {
+        "code": "verification.revision.mismatch",
+        "severity": "block",
+        "message": "The observation references a different revision.",
+        "action": "Collect observations for the intended revision."
+      }
+    ]
+  }
+}
