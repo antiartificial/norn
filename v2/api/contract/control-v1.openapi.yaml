@@ -8,6 +8,58 @@ servers:
 security:
   - bearerAuth: []
 paths:
+  /api/v1/launch/reviews:
+    post:
+      operationId: createLaunchReview
+      description: Resolve an authorized Git revision and store a disabled, operator-scoped plan. Requires configured launch support.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [intent, ref, mappings]
+              properties:
+                intent:
+                  type: object
+                  required: [name, source, environment, workloads]
+                  properties:
+                    name: {type: string}
+                    source: {type: string}
+                    environment: {type: string}
+                    revision: {type: string}
+                    workloads:
+                      type: array
+                      items:
+                        type: object
+                        required: [name]
+                        properties:
+                          name: {type: string}
+                          kind: {type: string}
+                          port: {type: integer}
+                          dockerfile: {type: string}
+                ref: {type: string}
+                mappings: {type: object, additionalProperties: {type: string}}
+      responses:
+        '200':
+          description: Stored launch review
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GuidedLaunchReview' }
+        '422': {description: Cannot resolve or plan the requested source}
+  /api/v1/launch/reviews/{id}:
+    get:
+      operationId: getLaunchReview
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Previously stored review. Recheck evidence before use.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GuidedLaunchReview' }
+        '404': {description: Review not available to this operator}
   /api/v1/capabilities:
     get:
       operationId: getCapabilities
@@ -2406,6 +2458,14 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Operation' }
   schemas:
+    GuidedLaunchReview:
+      type: object
+      required: [id, digest, scenario, candidates]
+      properties:
+        id: {type: string}
+        digest: {type: string}
+        scenario: {type: object, description: norn.launch/v1 resolved scenario}
+        candidates: {type: array, items: {type: string}}
     FleetOfflineBackend:
       type: object
       additionalProperties: false

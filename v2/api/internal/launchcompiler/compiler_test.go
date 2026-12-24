@@ -2,11 +2,13 @@ package launchcompiler
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	c "norn/v2/api/internal/launchcontract"
+	"norn/v2/api/internal/launchdiscovery"
 	"norn/v2/api/model"
 )
 
@@ -91,6 +93,53 @@ func TestCompileResolvesOverridesAndRoundTripsInfraSpec(t *testing.T) {
 	}
 	if !reflect.DeepEqual(plan, roundTrip) {
 		t.Fatalf("plan JSON round trip changed value:\nwant: %#v\n got: %#v", plan, roundTrip)
+	}
+}
+
+func TestCompilePreservesValidatedMappedSelectionWithoutEnablingDeploy(t *testing.T) {
+	root := filepath.Join("..", "launchlab", "testdata", "combined", "repo")
+	discovery, _, err := launchdiscovery.Mapped(root, map[string]string{
+		"root-endpoint": "Dockerfile.api",
+		"root-worker":   "Dockerfile.worker",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := validIntent()
+	intent.Workloads = []c.Workload{{Name: "root-endpoint"}}
+	plan, err := Compile(intent, discovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(plan.Intent.Workloads, []c.Workload{{
+		Name: "root-endpoint", Kind: "endpoint", Port: 8080, Dockerfile: "Dockerfile.api",
+	}}) {
+		t.Fatalf("mapped selection changed during compile: %+v", plan.Intent.Workloads)
+	}
+	if plan.SpecYAML == "" {
+		t.Fatalf("mapped selection did not compile: %+v", plan.Findings)
+	}
+	spec, err := model.ParseInfraSpecDocument([]byte(plan.SpecYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Build == nil || spec.Build.Dockerfile != "Dockerfile.api" {
+		t.Fatalf("root-context Dockerfile selection lost: %+v", spec.Build)
+	}
+	if spec.Deploy || spec.Repo == nil || spec.Repo.AutoDeploy {
+		t.Fatalf("mapped review enabled deployment: %+v", spec)
+	}
+
+	allIntent := validIntent()
+	allPlan, err := Compile(allIntent, discovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(allPlan.Intent.Workloads, discovery.Workloads) {
+		t.Fatalf("multi-service selections changed during compile: %+v", allPlan.Intent.Workloads)
+	}
+	if allPlan.SpecYAML != "" || !hasCode(allPlan.Findings, "build.context.ambiguous") {
+		t.Fatalf("multi-image review was not kept deployment-blocked: %+v", allPlan)
 	}
 }
 

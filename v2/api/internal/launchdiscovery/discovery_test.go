@@ -197,3 +197,68 @@ func TestUniqueNamesAndBuildAmbiguity(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestMappedResolvesExplicitDockerfilesAndReturnsSortedCandidates(t *testing.T) {
+	root := filepath.Join("..", "launchlab", "testdata", "combined", "repo")
+	d, candidates, err := Mapped(root, map[string]string{
+		"root-worker":   "Dockerfile.worker",
+		"root-endpoint": "Dockerfile.api",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(candidates, []string{"Dockerfile.api", "Dockerfile.worker"}) {
+		t.Fatalf("candidates: %v", candidates)
+	}
+	if !reflect.DeepEqual(d.Workloads, []c.Workload{
+		{Name: "root-endpoint", Kind: "endpoint", Port: 8080, Dockerfile: "Dockerfile.api"},
+		{Name: "root-worker", Kind: "worker", Dockerfile: "Dockerfile.worker"},
+	}) {
+		t.Fatalf("mapped workloads: %+v", d.Workloads)
+	}
+	if hasCode(d, "build.ambiguous") || hasCode(d, "build.missing") {
+		t.Fatalf("resolved mapping retained build block: %+v", d.Findings)
+	}
+
+	automatic := discover(t, root)
+	if !hasCode(automatic, "build.ambiguous") {
+		t.Fatalf("Discover no longer preserves ambiguity: %+v", automatic.Findings)
+	}
+}
+
+func TestMappedPreservesPartialAmbiguityAndRejectsInvalidSelections(t *testing.T) {
+	root := filepath.Join("..", "launchlab", "testdata", "combined", "repo")
+	partial, _, err := Mapped(root, map[string]string{"root-endpoint": "Dockerfile.api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCode(partial, "build.ambiguous") {
+		t.Fatalf("partial mapping cleared ambiguity: %+v", partial.Findings)
+	}
+
+	for name, mappings := range map[string]map[string]string{
+		"unknown workload": {"api": "Dockerfile.api"},
+		"absolute":         {"root-endpoint": "/Dockerfile.api"},
+		"traversal":        {"root-endpoint": "../Dockerfile.api"},
+		"backslash":        {"root-endpoint": `dir\Dockerfile`},
+		"not candidate":    {"root-endpoint": "main.go"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, candidates, err := Mapped(root, mappings)
+			if err == nil {
+				t.Fatal("invalid mapping accepted")
+			}
+			if !reflect.DeepEqual(candidates, []string{"Dockerfile.api", "Dockerfile.worker"}) {
+				t.Fatalf("candidates missing on validation error: %v", candidates)
+			}
+		})
+	}
+}
+
+func TestSelectedResolvesOnlyChosenBuild(t *testing.T) {
+	root := filepath.Join("..", "launchlab", "testdata", "combined", "repo")
+	d, _, err := Selected(root, map[string]string{"root-worker": "Dockerfile.worker"}, []c.Workload{{Name: "root-worker"}})
+	if err != nil || len(d.Workloads) != 2 || hasCode(d, "build.ambiguous") || hasCode(d, "build.missing") {
+		t.Fatalf("selected worker: %v %+v", err, d)
+	}
+}
