@@ -21,6 +21,7 @@ import (
 )
 
 type Config struct {
+	Operators   map[string]string `json:"operators"`
 	StateDir    string            `json:"stateDir"`
 	EvidenceDir string            `json:"evidenceDir"`
 	Sources     map[string]string `json:"sources"`

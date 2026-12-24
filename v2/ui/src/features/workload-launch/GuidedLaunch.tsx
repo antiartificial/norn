@@ -1,7 +1,9 @@
 import { useRef, useState } from 'react'
 import { Button } from '../../components/ui/index.ts'
+import { ApiError } from '../../lib/api.ts'
+import { clearDurableIntent, durableIntent, type DurableIntent } from '../../lib/durableIntent.ts'
 import { orderedFindings, orderedWorkloads, requiredChecks } from './model.ts'
-import { createLaunchReview, getLaunchReview, type LaunchReview, type LaunchReviewRequest } from './reviewApi.ts'
+import { actOnLaunchReview, createLaunchReview, getLaunchReview, getLaunchReviewStatus, type LaunchReview, type LaunchReviewAction, type LaunchReviewReceipt, type LaunchReviewRequest } from './reviewApi.ts'
 import type { Intent, Workload } from './types.ts'
 import './guided-launch.css'
 
@@ -177,10 +179,192 @@ export function GuidedLaunch() {
           </div>
         )}
       </section>
+
+      <ApprovalControls key={reviewed && result ? result.digest : 'unreviewed'} review={reviewed ? result : null} blockers={blockers.length} />
     </div>
   )
 }
 
 function ReportCard({ title, status, items, empty }: { title: string; status: string; items: string[]; empty: string }) {
   return <article className="guided-launch-report"><header><strong>{title}</strong><span>{status}</span></header>{items.length > 0 ? <ul>{items.map((item, index) => <li key={index}>{item}</li>)}</ul> : <p>{empty}</p>}</article>
+}
+
+type ApprovalPending = LaunchReviewAction | 'refresh' | 'admin-load'
+
+interface FailedApprovalAction {
+  action: LaunchReviewAction
+  intent: DurableIntent
+  message: string
+}
+
+function ApprovalControls({ review, blockers }: { review: LaunchReview | null; blockers: number }) {
+  const [enabled, setEnabled] = useState(false)
+  const [receipt, setReceipt] = useState<LaunchReviewReceipt | null>(null)
+  const [pending, setPending] = useState<ApprovalPending | null>(null)
+  const [failure, setFailure] = useState<FailedApprovalAction | null>(null)
+  const [statusError, setStatusError] = useState<string | null>(null)
+  const [adminID, setAdminID] = useState('')
+  const [adminReview, setAdminReview] = useState<LaunchReview | null>(null)
+  const [adminDigest, setAdminDigest] = useState('')
+  const [adminReviewed, setAdminReviewed] = useState(false)
+  const [adminReceipt, setAdminReceipt] = useState<LaunchReviewReceipt | null>(null)
+  const [adminFailure, setAdminFailure] = useState<FailedApprovalAction | null>(null)
+
+  const eligible = isLocalReadyReview(review, blockers)
+  const receiptMatches = Boolean(review && receipt && receipt.reviewId === review.id && receipt.digest === review.digest)
+  const canSubmit = eligible && receiptMatches && receipt?.status === 'approved'
+  const adminEligible = isLocalReadyReview(adminReview, blockingFindings(adminReview))
+  const canDecide = adminEligible && adminReviewed && adminDigest.trim() === adminReview?.digest
+
+  async function operatorAction(action: 'request' | 'submit', retryIntent?: DurableIntent) {
+    if (!review || !eligible || pending) return
+    const intent = retryIntent ?? durableIntent(`launch-review:${review.id}:${action}`, { reviewId: review.id, digest: review.digest, action })
+    setPending(action)
+    setFailure(null)
+    setStatusError(null)
+    try {
+      const next = await actOnLaunchReview(review.id, action, review.digest, intent.key)
+      clearDurableIntent(intent)
+      setReceipt(next)
+    } catch (caught) {
+      setFailure({ action, intent, message: approvalError(caught) })
+    } finally {
+      setPending(null)
+    }
+  }
+
+  async function refreshStatus() {
+    if (!review || pending) return
+    setPending('refresh')
+    setStatusError(null)
+    try {
+      setReceipt(await getLaunchReviewStatus(review.id))
+    } catch (caught) {
+      setStatusError(caught instanceof Error ? caught.message : 'The durable approval status could not be refreshed.')
+    } finally {
+      setPending(null)
+    }
+  }
+
+  async function loadAdminReview() {
+    const id = adminID.trim()
+    if (!id || pending) return
+    setPending('admin-load')
+    setAdminReview(null)
+    setAdminReceipt(null)
+    setAdminFailure(null)
+    setAdminDigest('')
+    setAdminReviewed(false)
+    setStatusError(null)
+    try {
+      setAdminReview(await getLaunchReview(id))
+    } catch (caught) {
+      setStatusError(caught instanceof Error ? caught.message : 'The review could not be loaded for an administrator.')
+    } finally {
+      setPending(null)
+    }
+  }
+
+  async function adminAction(action: 'approve' | 'reject', retryIntent?: DurableIntent) {
+    if (!adminReview || !canDecide || pending) return
+    const intent = retryIntent ?? durableIntent(`launch-review:${adminReview.id}:${action}`, { reviewId: adminReview.id, digest: adminReview.digest, action })
+    setPending(action)
+    setAdminFailure(null)
+    setStatusError(null)
+    try {
+      const next = await actOnLaunchReview(adminReview.id, action, adminReview.digest, intent.key)
+      clearDurableIntent(intent)
+      setAdminReceipt(next)
+    } catch (caught) {
+      setAdminFailure({ action, intent, message: approvalError(caught) })
+    } finally {
+      setPending(null)
+    }
+  }
+
+  return (
+    <section className="guided-launch-section" aria-labelledby="guided-approval-title">
+      <div className="guided-launch-step"><span>4</span><div><strong id="guided-approval-title">Local approval rehearsal</strong><p>Opt in to approval and dry-run controls. This only rehearses the reviewed local plan; it never deploys or starts a real runner.</p></div></div>
+      <label className="guided-launch-opt-in"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> Enable M2 local rehearsal controls</label>
+      {!eligible && <div className="guided-launch-notice" role="note">A reviewed, ready, blocker-free plan with environment <code>local</code> is required.</div>}
+      {enabled && <div className="guided-launch-approval-grid">
+        <article className="guided-launch-approval-card">
+          <header><strong>Operator</strong><span>Request and rehearse</span></header>
+          <p>Request approval for the exact review digest, refresh its durable status, then submit only the approved plan to the local dry run.</p>
+          <div className="guided-launch-actions">
+            <Button type="button" size="sm" variant="primary" loading={pending === 'request'} disabled={!eligible || pending !== null || receiptMatches && receipt?.status !== 'rejected'} onClick={() => void operatorAction('request')}>Request approval</Button>
+            <Button type="button" size="sm" loading={pending === 'refresh'} disabled={!review || pending !== null} onClick={() => void refreshStatus()}>Refresh status</Button>
+            <Button type="button" size="sm" loading={pending === 'submit'} disabled={!canSubmit || pending !== null} onClick={() => void operatorAction('submit')}>Submit local dry run</Button>
+          </div>
+          {failure && <RetryNotice failure={failure} pending={pending} onRetry={() => void operatorAction(failure.action === 'submit' ? 'submit' : 'request', failure.intent)} />}
+          {receipt && <ReceiptView title="Durable operator receipt" receipt={receipt} currentDigest={review?.digest} />}
+        </article>
+
+        <article className="guided-launch-approval-card">
+          <header><strong>Independent administrator</strong><span>Decide by ID and digest</span></header>
+          <p>Use a separately authenticated administrator. The requester cannot approve their own review.</p>
+          <div className="guided-launch-inline">
+            <label className="sr-only" htmlFor="guided-admin-review-id">Administrator review ID</label>
+            <input id="guided-admin-review-id" value={adminID} onChange={(event) => setAdminID(event.target.value)} placeholder="Requested review ID" autoComplete="off" />
+            <Button type="button" size="sm" loading={pending === 'admin-load'} disabled={!adminID.trim() || pending !== null} onClick={() => void loadAdminReview()}>Load review</Button>
+          </div>
+          {adminReview && <div className="guided-launch-admin-review">
+            <dl>
+              <div><dt>Review</dt><dd>{adminReview.id}</dd></div>
+              <div><dt>Digest</dt><dd><code>{adminReview.digest}</code></dd></div>
+              <div><dt>Revision</dt><dd><code>{adminReview.scenario.plan.intent.revision}</code></dd></div>
+              <div><dt>Environment</dt><dd>{adminReview.scenario.plan.intent.environment}</dd></div>
+              <div><dt>Readiness</dt><dd>{adminReview.scenario.readiness.status}</dd></div>
+            </dl>
+            <div className="guided-launch-admin-workloads"><strong>Reviewed workloads</strong><ul>{adminReview.scenario.plan.intent.workloads.map((workload) => <li key={workload.name}><span>{workload.name}</span><code>{workload.dockerfile ?? 'Dockerfile not set'}</code></li>)}</ul></div>
+            <label>Confirm exact digest<input value={adminDigest} onChange={(event) => { setAdminDigest(event.target.value); setAdminReviewed(false) }} placeholder={adminReview.digest} spellCheck={false} autoComplete="off" /></label>
+            <label className="guided-launch-opt-in"><input type="checkbox" checked={adminReviewed} disabled={adminDigest.trim() !== adminReview.digest} onChange={(event) => setAdminReviewed(event.target.checked)} /> I reviewed this exact local plan and digest before deciding</label>
+            <div className="guided-launch-actions">
+              <Button type="button" size="sm" variant="primary" loading={pending === 'approve'} disabled={!canDecide || pending !== null || adminReceipt !== null} onClick={() => void adminAction('approve')}>Approve reviewed digest</Button>
+              <Button type="button" size="sm" variant="danger" loading={pending === 'reject'} disabled={!canDecide || pending !== null || adminReceipt !== null} onClick={() => void adminAction('reject')}>Reject reviewed digest</Button>
+            </div>
+          </div>}
+          {adminFailure && <RetryNotice failure={adminFailure} pending={pending} onRetry={() => void adminAction(adminFailure.action === 'approve' ? 'approve' : 'reject', adminFailure.intent)} />}
+          {adminReceipt && <ReceiptView title="Durable administrator receipt" receipt={adminReceipt} currentDigest={adminReview?.digest} />}
+        </article>
+      </div>}
+      {statusError && <div className="guided-launch-error" role="alert">{statusError}</div>}
+    </section>
+  )
+}
+
+function blockingFindings(review: LaunchReview | null): number {
+  if (!review) return 0
+  return [...review.scenario.discovery.findings, ...review.scenario.plan.findings, ...review.scenario.readiness.findings]
+    .filter((finding) => finding.severity === 'block').length
+}
+
+function isLocalReadyReview(review: LaunchReview | null, blockers: number): boolean {
+  return Boolean(review && review.scenario.plan.intent.environment === 'local' && review.scenario.readiness.status === 'ready' && blockers === 0)
+}
+
+function approvalError(caught: unknown): string {
+  if (caught instanceof ApiError && caught.status === 409) return `Conflict: ${caught.message} Refresh the durable status and review the current digest before retrying the same request.`
+  return `${caught instanceof Error ? caught.message : 'The approval action outcome is unknown.'} Retry with the same idempotency key.`
+}
+
+function RetryNotice({ failure, pending, onRetry }: { failure: FailedApprovalAction; pending: ApprovalPending | null; onRetry: () => void }) {
+  return <div className="guided-launch-error" role="alert"><span>{failure.message}</span><Button type="button" size="sm" disabled={pending !== null} onClick={onRetry}>Retry same request</Button></div>
+}
+
+function ReceiptView({ title, receipt, currentDigest }: { title: string; receipt: LaunchReviewReceipt; currentDigest?: string }) {
+  const mismatched = Boolean(currentDigest && receipt.digest !== currentDigest)
+  return <div className="guided-launch-receipt" role="status">
+    <strong>{title}</strong>
+    {mismatched && <div className="guided-launch-error">Receipt digest conflicts with the currently loaded review. Reload and review before acting.</div>}
+    <dl>
+      <div><dt>Status</dt><dd>{receipt.status}</dd></div>
+      <div><dt>Review</dt><dd>{receipt.reviewId}</dd></div>
+      <div><dt>Digest</dt><dd><code>{receipt.digest}</code></dd></div>
+      <div><dt>Requester</dt><dd>{receipt.requester}</dd></div>
+      {receipt.decider && <div><dt>Decider</dt><dd>{receipt.decider}</dd></div>}
+      {receipt.operationId && <div><dt>Dry-run operation</dt><dd>{receipt.operationId}</dd></div>}
+      <div><dt>Updated</dt><dd><time dateTime={receipt.updatedAt}>{receipt.updatedAt}</time></dd></div>
+    </dl>
+  </div>
 }

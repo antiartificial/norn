@@ -14,6 +14,19 @@ export interface LaunchReview {
   candidates: string[]
 }
 
+export type LaunchReviewAction = 'request' | 'approve' | 'reject' | 'submit'
+export type LaunchReviewStatus = 'pending' | 'approved' | 'rejected' | 'rehearsed'
+
+export interface LaunchReviewReceipt {
+  reviewId: string
+  digest: string
+  status: LaunchReviewStatus
+  requester: string
+  decider?: string
+  operationId?: string
+  updatedAt: string
+}
+
 export async function createLaunchReview(request: LaunchReviewRequest): Promise<LaunchReview> {
   const value = await apiFetch<unknown>('/api/v1/launch/reviews', {
     method: 'POST',
@@ -28,6 +41,24 @@ export async function getLaunchReview(id: string): Promise<LaunchReview> {
   return parseLaunchReview(value)
 }
 
+export async function actOnLaunchReview(id: string, action: LaunchReviewAction, digest: string, idempotencyKey: string): Promise<LaunchReviewReceipt> {
+  const value = await apiFetch<unknown>(`/api/v1/launch/reviews/${encodeURIComponent(id)}/actions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
+    body: JSON.stringify({ action, digest }),
+  })
+  const receipt = parseLaunchReviewReceipt(value)
+  if (receipt.reviewId !== id || receipt.digest !== digest) throw new Error('The approval receipt did not match the reviewed launch.')
+  return receipt
+}
+
+export async function getLaunchReviewStatus(id: string): Promise<LaunchReviewReceipt> {
+  const value = await apiFetch<unknown>(`/api/v1/launch/reviews/${encodeURIComponent(id)}/status`)
+  const receipt = parseLaunchReviewReceipt(value)
+  if (receipt.reviewId !== id) throw new Error('The approval receipt did not match the requested review.')
+  return receipt
+}
+
 function parseLaunchReview(value: unknown): LaunchReview {
   const record = expectRecord(value, 'review')
   const scenario = parseScenario(record.scenario)
@@ -40,6 +71,33 @@ function parseLaunchReview(value: unknown): LaunchReview {
     scenario,
     candidates: expectStringArray(record.candidates, 'Dockerfile candidates'),
   }
+}
+
+function parseLaunchReviewReceipt(value: unknown): LaunchReviewReceipt {
+  const record = expectRecord(value, 'approval receipt')
+  const status = expectString(record.status, 'approval status')
+  if (status !== 'pending' && status !== 'approved' && status !== 'rejected' && status !== 'rehearsed') {
+    throw new Error('The launch review returned an invalid approval status.')
+  }
+  const updatedAt = expectString(record.updatedAt, 'approval update time')
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(updatedAt) || Number.isNaN(Date.parse(updatedAt))) {
+    throw new Error('The launch review returned a non-RFC3339 approval update time.')
+  }
+  return {
+    reviewId: expectString(record.reviewId, 'approval review id'),
+    digest: expectString(record.digest, 'approval digest'),
+    status,
+    requester: expectString(record.requester, 'approval requester'),
+    ...optionalString(record, 'decider', 'approval decider'),
+    ...optionalString(record, 'operationId', 'rehearsal operation id'),
+    updatedAt,
+  }
+}
+
+function optionalString(record: Record<string, unknown>, key: 'decider' | 'operationId', label: string): Partial<Pick<LaunchReviewReceipt, 'decider' | 'operationId'>> {
+  const value = record[key]
+  if (value === undefined) return {}
+  return { [key]: expectString(value, label) }
 }
 
 function parseScenario(value: unknown): Scenario {

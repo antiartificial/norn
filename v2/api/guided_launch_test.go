@@ -52,7 +52,7 @@ func launchFixture(t *testing.T) (launchservice.Config, string, string) {
 	git("update-ref", "refs/heads/main", sha)
 	mirror := filepath.Join(dir, "mirror.git")
 	git("clone", "--bare", "--no-local", repo, mirror)
-	cfg := launchservice.Config{StateDir: filepath.Join(dir, "state"), EvidenceDir: filepath.Join(dir, "evidence"), Sources: map[string]string{launchURL: mirror}}
+	cfg := launchservice.Config{Operators: map[string]string{"managed-token:operator": "author", "managed-token:different": "reviewer", "managed-token:alternate": "author"}, StateDir: filepath.Join(dir, "state"), EvidenceDir: filepath.Join(dir, "evidence"), Sources: map[string]string{launchURL: mirror}}
 	for _, d := range []string{cfg.StateDir, cfg.EvidenceDir} {
 		if e := os.MkdirAll(d, 0700); e != nil {
 			t.Fatal(e)

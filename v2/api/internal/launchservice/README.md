@@ -9,6 +9,10 @@ The default installation has no launch storage or source permissions.
 {
   "stateDir": "/absolute/private/launch-state",
   "evidenceDir": "/absolute/private/launch-evidence",
+  "operators": {
+    "managed-token:example-token-id": "operator",
+    "managed-token:example-admin-id": "reviewer"
+  },
   "sources": {
     "https://github.com/example/orders.git": "/absolute/private/orders-mirror.git"
   }
@@ -35,3 +39,24 @@ App-specific credentials cannot manage repository reviews.
 Use a dedicated directory for immutable review records. They persist across
 restarts. Keep access restricted to the server account and plan retention
 before enabling this in a shared environment.
+
+## Local decisions
+
+The operators map contains non-secret token identifiers (never token values)
+or Cloudflare Access subjects prefixed with `cloudflare-access:`. Use one
+stable, unique lowercase operator ID per human across all credentials. Only
+grant access to operators permitted to read every source in this server's
+allowlist. The map grants no API scopes. Rotate access by updating the
+configuration and restarting the server. Use an isolated state root per
+trust domain and never reassign an operator ID.
+
+For the local environment, request approval for a ready immutable review.
+A different configured administrator retrieves the requested review by ID,
+inspects the planned revision and digest, then approves or rejects it. The
+original requester may then submit a dry run. The server rechecks the
+original source, exact plan and current evidence at each forward transition.
+A new review requires a new decision. Replays use the same Idempotency-Key.
+
+The persisted operation is an offline rehearsal of the preflight request.
+No job is sent to a live pipeline. The Go integration test feeds the saved
+request through the pipeline preflight boundary with an in-memory test store.

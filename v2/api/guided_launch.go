@@ -23,6 +23,12 @@ func launchScope(r *http.Request) (string, error) {
 		(p.Source != handler.AccessPrincipalSourceManagedToken && p.Source != handler.AccessPrincipalSourceCloudflareAccess) {
 		return "", errors.New("authenticated operator required")
 	}
+	if p.Source == handler.AccessPrincipalSourceManagedToken {
+		if p.TokenID == "" {
+			return "", errors.New("missing managed token id")
+		}
+		return string(p.Source) + ":" + p.TokenID, nil
+	}
 	return string(p.Source) + ":" + p.Subject, nil
 }
 func registerLaunch(r chi.Router, path string) error {
@@ -40,8 +46,11 @@ func registerLaunch(r chi.Router, path string) error {
 	if err = cfg.Validate(); err != nil {
 		return err
 	}
-	h := launchreview.Handler(filepath.Join(cfg.StateDir, "reviews"), launchScope, cfg.Plan)
+	a := launchAPI{cfg: cfg, reviews: filepath.Join(cfg.StateDir, "reviews"), approvals: filepath.Join(cfg.StateDir, "approvals"), operations: filepath.Join(cfg.StateDir, "preflight")}
+	h := launchreview.Handler(a.reviews, a.reviewScope, cfg.Plan)
 	r.Method("POST", "/v1/launch/reviews", h)
 	r.Method("GET", "/v1/launch/reviews/{id}", h)
+	r.Get("/v1/launch/reviews/{id}/status", a.status)
+	r.Post("/v1/launch/reviews/{id}/actions", a.action)
 	return nil
 }

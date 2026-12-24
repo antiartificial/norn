@@ -40,9 +40,29 @@
 .guided-launch-review summary { cursor: pointer; font-weight: 650; }
 .guided-launch-review details ul { display: grid; gap: 5px; list-style: none; margin: 8px 0 0; padding: 0; }
 .guided-launch-review details li { display: flex; justify-content: space-between; text-transform: capitalize; }
+.guided-launch-opt-in { align-items: center; display: flex !important; font-weight: 600 !important; }
+.guided-launch-opt-in input { accent-color: var(--accent); flex: 0 0 auto; height: 18px; min-height: 0; width: 18px; }
+.guided-launch-approval-grid { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.guided-launch-approval-card { border: 1px solid var(--border); border-radius: var(--radius-sm); display: grid; gap: 10px; min-width: 0; padding: 12px; }
+.guided-launch-approval-card > header { align-items: baseline; display: flex; gap: 8px; justify-content: space-between; }
+.guided-launch-approval-card > header span { color: var(--text-2); font-size: 10px; text-transform: uppercase; }
+.guided-launch-approval-card > p { color: var(--text-2); font-size: 12px; margin: 0; }
+.guided-launch-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.guided-launch-admin-review { display: grid; gap: 10px; }
+.guided-launch-admin-review dl, .guided-launch-receipt dl { display: grid; gap: 5px; margin: 0; }
+.guided-launch-admin-review dl > div, .guided-launch-receipt dl > div { display: grid; gap: 7px; grid-template-columns: 96px minmax(0, 1fr); }
+.guided-launch-admin-review dt, .guided-launch-receipt dt { color: var(--text-2); font-size: 10px; text-transform: uppercase; }
+.guided-launch-admin-review dd, .guided-launch-receipt dd { font-size: 11px; margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.guided-launch-admin-workloads { display: grid; font-size: 11px; gap: 5px; }
+.guided-launch-admin-workloads ul { display: grid; gap: 4px; list-style: none; margin: 0; padding: 0; }
+.guided-launch-admin-workloads li { display: flex; gap: 8px; justify-content: space-between; }
+.guided-launch-admin-workloads code { color: var(--text-2); font-family: var(--mono); overflow-wrap: anywhere; text-align: right; }
+.guided-launch-receipt { background: var(--surface-2); border-radius: var(--radius-sm); display: grid; gap: 8px; padding: 10px; }
+.guided-launch-receipt code { font-family: var(--mono); }
+.guided-launch-error:has(> .ui-button) { align-items: center; display: flex; gap: 10px; justify-content: space-between; }
 @media (max-width: 620px) {
   .guided-launch-resume { align-items: stretch; flex-direction: column; }
   .guided-launch-inline { flex-basis: auto; }
-  .guided-launch-fields, .guided-launch-report-grid, .guided-launch-workload { grid-template-columns: 1fr; }
+  .guided-launch-fields, .guided-launch-report-grid, .guided-launch-workload, .guided-launch-approval-grid { grid-template-columns: 1fr; }
   .guided-launch-wide { grid-column: auto; }
 }

@@ -12,6 +12,7 @@ const discovered: Workload[] = [
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  localStorage.clear()
 })
 
 describe('GuidedLaunch', () => {
@@ -75,6 +76,83 @@ describe('GuidedLaunch', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Analyze repository' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('full resolved revision')
   })
+
+  it('requests, refreshes, and submits only an approved local dry run with durable receipts', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json(receipt('pending')))
+      .mockResolvedValueOnce(json(receipt('approved', { decider: 'admin-2' })))
+      .mockResolvedValueOnce(json(receipt('rehearsed', { decider: 'admin-2', operationId: 'dry-run-7' })))
+    render(<GuidedLaunch />)
+
+    await resumeReview()
+    fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
+    fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
+
+    await screen.findByText('pending')
+    expect(fetch.mock.calls[1][0]).toBe('/api/v1/launch/reviews/review-1/actions')
+    expect(requestBody(fetch.mock.calls[1][1])).toEqual({ action: 'request', digest: 'sha256:review' })
+    expect(new Headers(fetch.mock.calls[1][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
+    expect(screen.getByRole('button', { name: 'Submit local dry run' })).toBeDisabled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+    await screen.findByText('approved')
+    expect(fetch.mock.calls[2][0]).toBe('/api/v1/launch/reviews/review-1/status')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Submit local dry run' }))
+    await screen.findByText('rehearsed')
+    expect(requestBody(fetch.mock.calls[3][1])).toEqual({ action: 'submit', digest: 'sha256:review' })
+    expect(await screen.findByText('dry-run-7')).toBeInTheDocument()
+    expect(screen.getByText(/never deploys or starts a real runner/i)).toBeInTheDocument()
+  })
+
+  it('loads a review for an independent administrator and requires exact-digest review before deciding', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json(receipt('approved', { decider: 'admin-2' })))
+    render(<GuidedLaunch />)
+
+    fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
+    fireEvent.change(screen.getByLabelText('Administrator review ID'), { target: { value: 'review/1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Load review' }))
+
+    await screen.findByLabelText('Confirm exact digest')
+    expect(fetch.mock.calls[0][0]).toBe('/api/v1/launch/reviews/review%2F1')
+    const confirmation = screen.getByLabelText(/I reviewed this exact local plan/i)
+    const approve = screen.getByRole('button', { name: 'Approve reviewed digest' })
+    expect(confirmation).toBeDisabled()
+    expect(approve).toBeDisabled()
+
+    fireEvent.change(screen.getByLabelText('Confirm exact digest'), { target: { value: 'sha256:review' } })
+    fireEvent.click(confirmation)
+    fireEvent.click(approve)
+
+    await screen.findByText('Durable administrator receipt')
+    expect(requestBody(fetch.mock.calls[1][1])).toEqual({ action: 'approve', digest: 'sha256:review' })
+    expect(new Headers(fetch.mock.calls[1][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
+    expect(screen.getByText(/requester cannot approve their own review/i)).toBeInTheDocument()
+  })
+
+  it('reports a conflict and retries the identical operator action with the same idempotency key', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json({ error: 'digest changed' }, 409))
+      .mockResolvedValueOnce(json(receipt('pending')))
+    render(<GuidedLaunch />)
+
+    await resumeReview()
+    fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
+    fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Conflict: digest changed/i)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry same request' }))
+    await screen.findByText('pending')
+
+    const firstHeaders = new Headers(fetch.mock.calls[1][1]?.headers)
+    const retryHeaders = new Headers(fetch.mock.calls[2][1]?.headers)
+    expect(retryHeaders.get('Idempotency-Key')).toBe(firstHeaders.get('Idempotency-Key'))
+    expect(requestBody(fetch.mock.calls[2][1])).toEqual(requestBody(fetch.mock.calls[1][1]))
+  })
 })
 
 function reviewResponse(workloads: Workload[]) {
@@ -94,8 +172,21 @@ function reviewResponse(workloads: Workload[]) {
   }
 }
 
-function json(value: unknown): Response {
-  return new Response(JSON.stringify(value), { status: 200, headers: { 'Content-Type': 'application/json' } })
+function receipt(status: 'pending' | 'approved' | 'rejected' | 'rehearsed', optional: { decider?: string; operationId?: string } = {}) {
+  return {
+    reviewId: 'review-1', digest: 'sha256:review', status, requester: 'operator-1',
+    ...optional, updatedAt: '2026-12-24T12:30:00Z',
+  }
+}
+
+async function resumeReview() {
+  fireEvent.change(screen.getByLabelText('Review ID'), { target: { value: 'review-1' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Resume' }))
+  await screen.findByText(revision)
+}
+
+function json(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
 }
 
 function requestBody(init: RequestInit | undefined): unknown {

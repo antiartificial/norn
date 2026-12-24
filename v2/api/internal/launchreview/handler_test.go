@@ -62,6 +62,73 @@ func TestCreateAndGetReviewAcrossHandlerRestart(t *testing.T) {
 	if loaded.ID != created.ID || loaded.Digest != created.Digest || planCalls != 1 {
 		t.Fatalf("loaded review = %#v, plan calls = %d", loaded, planCalls)
 	}
+	loadedReview, loadedRequest, err := Load(dir, "tenant-a", created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedReview.ID != loaded.ID || loadedReview.Digest != loaded.Digest || loadedRequest.Ref != "main" || loadedRequest.Mappings["web"] != "Dockerfile" {
+		t.Fatalf("Load returned review = %#v, request = %#v", loadedReview, loadedRequest)
+	}
+}
+
+func TestLoadPreservesOriginalRequestWhenPlannerMutatesItsCopy(t *testing.T) {
+	dir := t.TempDir()
+	h := Handler(dir, scope("tenant"), func(_ context.Context, request Request) (c.Scenario, []string, error) {
+		request.Mappings["web"] = "changed/Dockerfile"
+		request.Intent.Workloads = append(request.Intent.Workloads, c.Workload{Name: "changed"})
+		return scenario(request.Intent, resolvedRevision), []string{"web"}, nil
+	})
+	created := createReview(t, h)
+
+	_, loaded, err := Load(dir, "tenant", created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Mappings["web"] != "Dockerfile" || len(loaded.Intent.Workloads) != 0 {
+		t.Fatalf("stored request was changed by planner: %#v", loaded)
+	}
+}
+
+func TestLoadRejectsTamperedOrMissingInputWhileGetStillWorks(t *testing.T) {
+	t.Run("tampered", func(t *testing.T) {
+		dir := t.TempDir()
+		h := Handler(dir, scope("tenant"), successfulPlan)
+		created := createReview(t, h)
+		path := filepath.Join(h.(*handler).scopeDir("tenant"), created.ID+inputFileSuffix)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tampered := strings.Replace(string(data), `"ref":"main"`, `"ref":"other"`, 1)
+		if tampered == string(data) {
+			t.Fatal("test fixture did not contain request ref")
+		}
+		if err := os.WriteFile(path, []byte(tampered), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Load(dir, "tenant", created.ID); err == nil {
+			t.Fatal("Load accepted tampered input")
+		}
+	})
+
+	t.Run("missing or legacy", func(t *testing.T) {
+		dir := t.TempDir()
+		h := Handler(dir, scope("tenant"), successfulPlan)
+		created := createReview(t, h)
+		path := filepath.Join(h.(*handler).scopeDir("tenant"), created.ID+inputFileSuffix)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Load(dir, "tenant", created.ID); err == nil {
+			t.Fatal("Load accepted review without original input")
+		}
+
+		response := httptest.NewRecorder()
+		h.ServeHTTP(response, httptest.NewRequest(http.MethodGet, collectionPath+"/"+created.ID, nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("legacy GET status = %d, body = %s", response.Code, response.Body.String())
+		}
+	})
 }
 
 func TestReviewIsIsolatedByAuthorizedScope(t *testing.T) {

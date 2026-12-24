@@ -23,13 +23,14 @@ import (
 )
 
 const (
-	collectionPath = "/api/v1/launch/reviews"
-	maxRequestBody = 64 << 10
-	maxStoredBody  = 1 << 20
-	maxScopeLength = 512
-	maxRefLength   = 256
-	maxMappings    = 128
-	maxWorkloads   = 128
+	collectionPath  = "/api/v1/launch/reviews"
+	inputFileSuffix = ".input.json"
+	maxRequestBody  = 64 << 10
+	maxStoredBody   = 1 << 20
+	maxScopeLength  = 512
+	maxRefLength    = 256
+	maxMappings     = 128
+	maxWorkloads    = 128
 )
 
 var (
@@ -52,6 +53,13 @@ type Review struct {
 	Digest     string                  `json:"digest"`
 	Scenario   launchcontract.Scenario `json:"scenario"`
 	Candidates []string                `json:"candidates"`
+}
+
+type storedRequest struct {
+	ReviewID     string  `json:"reviewId"`
+	ReviewDigest string  `json:"reviewDigest"`
+	Request      Request `json:"request"`
+	Integrity    string  `json:"integrity"`
 }
 
 type planner func(context.Context, Request) (launchcontract.Scenario, []string, error)
@@ -133,6 +141,7 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request, scope string) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	originalRequest := cloneRequest(request)
 
 	scenario, candidates, err := h.plan(r.Context(), request)
 	if err != nil {
@@ -148,7 +157,7 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request, scope string) {
 		http.Error(w, "launch review result is invalid", http.StatusUnprocessableEntity)
 		return
 	}
-	if err := h.write(scope, review); err != nil {
+	if err := h.write(scope, review, originalRequest); err != nil {
 		http.Error(w, "could not persist launch review", http.StatusInternalServerError)
 		return
 	}
@@ -294,25 +303,79 @@ func reviewDigest(review Review) (string, error) {
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
+func cloneRequest(request Request) Request {
+	cloned := request
+	cloned.Intent.Workloads = append([]launchcontract.Workload(nil), request.Intent.Workloads...)
+	cloned.Mappings = make(map[string]string, len(request.Mappings))
+	for name, dockerfile := range request.Mappings {
+		cloned.Mappings[name] = dockerfile
+	}
+	return cloned
+}
+
+func requestIntegrity(review Review, request Request) (string, error) {
+	payload := struct {
+		ReviewID     string  `json:"reviewId"`
+		ReviewDigest string  `json:"reviewDigest"`
+		Request      Request `json:"request"`
+	}{review.ID, review.Digest, request}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal stored request integrity: %w", err)
+	}
+	sum := sha256.Sum256(encoded)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
 func (h *handler) scopeDir(scope string) string {
 	sum := sha256.Sum256([]byte(scope))
 	return filepath.Join(h.dir, hex.EncodeToString(sum[:]))
 }
 
-func (h *handler) write(scope string, review Review) error {
+func (h *handler) write(scope string, review Review, request Request) error {
 	dir := h.scopeDir(scope)
 	if err := ensureScopeDir(h.dir, dir); err != nil {
 		return err
 	}
-	encoded, err := json.Marshal(review)
+	integrity, err := requestIntegrity(review, request)
 	if err != nil {
 		return err
 	}
-	if len(encoded) > maxStoredBody {
+	input := storedRequest{
+		ReviewID:     review.ID,
+		ReviewDigest: review.Digest,
+		Request:      request,
+		Integrity:    integrity,
+	}
+	inputEncoded, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	reviewEncoded, err := json.Marshal(review)
+	if err != nil {
+		return err
+	}
+	if len(inputEncoded) > maxStoredBody || len(reviewEncoded) > maxStoredBody {
 		return errors.New("review exceeds storage limit")
 	}
+	inputPath := filepath.Join(dir, review.ID+inputFileSuffix)
+	if err := writeImmutable(inputPath, filepath.Join(dir, "."+review.ID+".input.tmp"), inputEncoded); err != nil {
+		return err
+	}
+	if err := syncDir(dir); err != nil {
+		_ = os.Remove(inputPath)
+		return err
+	}
 	path := filepath.Join(dir, review.ID+".json")
-	tempPath := filepath.Join(dir, "."+review.ID+".tmp")
+	if err := writeImmutable(path, filepath.Join(dir, "."+review.ID+".tmp"), reviewEncoded); err != nil {
+		_ = os.Remove(inputPath)
+		_ = syncDir(dir)
+		return err
+	}
+	return syncDir(dir)
+}
+
+func writeImmutable(path, tempPath string, encoded []byte) error {
 	file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
@@ -336,7 +399,7 @@ func (h *handler) write(scope string, review Review) error {
 	if err := os.Remove(tempPath); err != nil {
 		return err
 	}
-	return syncDir(dir)
+	return nil
 }
 
 func containsControl(value string) bool {
@@ -387,6 +450,71 @@ func (h *handler) read(scope, id string) (Review, error) {
 		return Review{}, errors.New("invalid stored review digest")
 	}
 	return review, nil
+}
+
+// Load returns an immutable review and its original client request for trusted
+// backend revalidation. Records created before request persistence was added,
+// and records with either half missing or altered, are rejected.
+func Load(dir, scope, id string) (Review, Request, error) {
+	if err := validateScope(scope); err != nil {
+		return Review{}, Request{}, err
+	}
+	if !reviewIDPattern.MatchString(id) {
+		return Review{}, Request{}, errors.New("invalid review ID")
+	}
+	h := &handler{dir: dir}
+	review, err := h.read(scope, id)
+	if err != nil {
+		return Review{}, Request{}, err
+	}
+	input, err := h.readRequest(scope, id)
+	if errors.Is(err, os.ErrNotExist) {
+		return Review{}, Request{}, errors.New("stored launch review input is missing")
+	}
+	if err != nil {
+		return Review{}, Request{}, err
+	}
+	if input.ReviewID != review.ID || input.ReviewDigest != review.Digest {
+		return Review{}, Request{}, errors.New("stored launch review input does not match review")
+	}
+	if err := validateRequest(input.Request); err != nil {
+		return Review{}, Request{}, errors.New("invalid stored launch review input")
+	}
+	integrity, err := requestIntegrity(review, input.Request)
+	if err != nil || integrity != input.Integrity {
+		return Review{}, Request{}, errors.New("stored launch review input failed integrity validation")
+	}
+	if revision := input.Request.Intent.Revision; revision != "" && revision != review.Scenario.Plan.Intent.Revision {
+		return Review{}, Request{}, errors.New("stored launch review revision does not match review")
+	}
+	return review, input.Request, nil
+}
+
+func (h *handler) readRequest(scope, id string) (storedRequest, error) {
+	dir := h.scopeDir(scope)
+	path := filepath.Join(dir, id+inputFileSuffix)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return storedRequest{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxStoredBody {
+		return storedRequest{}, errors.New("invalid launch review input file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return storedRequest{}, err
+	}
+	defer file.Close()
+	decoder := json.NewDecoder(io.LimitReader(file, maxStoredBody+1))
+	decoder.DisallowUnknownFields()
+	var input storedRequest
+	if err := decoder.Decode(&input); err != nil {
+		return storedRequest{}, err
+	}
+	if err := requireJSONEOF(decoder); err != nil {
+		return storedRequest{}, err
+	}
+	return input, nil
 }
 
 func ensureScopeDir(root, dir string) error {

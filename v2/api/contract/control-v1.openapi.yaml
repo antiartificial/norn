@@ -60,6 +60,37 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/GuidedLaunchReview' }
         '404': {description: Review not available to this operator}
+  /api/v1/launch/reviews/{id}/actions:
+    post:
+      operationId: actOnLaunchReview
+      description: API-write operators may request or submit their own review, while an independent admin may approve or reject it; self-approval is forbidden. Request, approval, and submit revalidate the digest-bound review. Submit performs only a dry-run rehearsal and is allowed only when the review environment is local; it never enqueues work, starts a runner, or deploys anything.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LaunchReviewActionRequest' }
+      responses:
+        '200':
+          description: Current receipt for the idempotent local approval or rehearsal action
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchReviewReceipt' }
+        '410': { $ref: '#/components/responses/Problem' }
+  /api/v1/launch/reviews/{id}/status:
+    get:
+      operationId: getLaunchReviewStatus
+      description: Returns the current receipt. An independent admin may use this endpoint to read a review after it has been requested.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Current local approval or dry-run rehearsal receipt
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchReviewReceipt' }
   /api/v1/capabilities:
     get:
       operationId: getCapabilities
@@ -2466,6 +2497,25 @@ components:
         digest: {type: string}
         scenario: {type: object, description: norn.launch/v1 resolved scenario}
         candidates: {type: array, items: {type: string}}
+    LaunchReviewActionRequest:
+      type: object
+      additionalProperties: false
+      required: [action, digest]
+      properties:
+        action: { type: string, enum: [request, approve, reject, submit] }
+        digest: { type: string }
+    LaunchReviewReceipt:
+      type: object
+      additionalProperties: false
+      required: [reviewId, digest, status, requester, updatedAt]
+      properties:
+        reviewId: { type: string }
+        digest: { type: string }
+        status: { type: string, enum: [pending, approved, rejected, rehearsed] }
+        requester: { type: string }
+        decider: { type: string }
+        operationId: { type: string }
+        updatedAt: { type: string, format: date-time }
     FleetOfflineBackend:
       type: object
       additionalProperties: false
