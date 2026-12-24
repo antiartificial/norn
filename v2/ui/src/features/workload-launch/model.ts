@@ -47,7 +47,9 @@ export function readinessFindings(scenario: Scenario): Finding[] {
   if (scenario.readiness.status !== 'ready' && !findings.some(f => f.severity === 'block')) {
     block('launch.readiness.blocked', 'Readiness has not been established.', 'Refresh readiness evidence and review again.')
   }
-  return orderedFindings(findings)
+  // Each stage may carry earlier findings forward.
+  const unique = new Map(findings.map(f => [JSON.stringify([f.code, f.severity, f.message, f.action]), f]))
+  return orderedFindings([...unique.values()])
 }
 export function verificationStatus(scenario: Scenario): 'verified' | 'failed' | 'unknown' {
   if (scenario.verification.status === 'failed') return 'failed'

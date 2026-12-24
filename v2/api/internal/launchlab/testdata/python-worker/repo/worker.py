@@ -1,5 +1,9 @@
+import sys
 import time
 
-while True:
-    print("canary: ready", flush=True)
-    time.sleep(60)
+if sys.argv[1:] == ["--canary"]:
+    print(input().upper())
+else:
+    while True:
+        print("canary: ready", flush=True)
+        time.sleep(60)

@@ -1,8 +1,10 @@
 # Launch qualification fixtures
 
-This package owns offline synthetic inputs and expected `launchcontract.Scenario`
-JSON. It does not discover, plan, evaluate readiness, or verify a running service.
-Real execution and qualification remain **pending**.
+The table describes synthetic JSON contract examples. TestQualification also
+runs discovery, compilation, readiness and verification against all nine source
+folders. It maps the sample observations by signal to discovered workload names.
+Both two-Dockerfile repositories block automatic planning. The combined JSON
+illustrates a manually selected plan, beyond automatic single-image planning.
 
 Clock: `2026-12-24T12:00:00Z`. Freshness window: five minutes. Normal observations
 are one minute old; the stale observation is five minutes and one second old.
@@ -46,58 +48,17 @@ separates preflight readiness from observed failure.
 - Expected statuses equal the explicit table. Focused stimulus assertions pin
   the distinguishing inputs without recomputing evaluator decisions.
 
-These tests do **not** prove discovery accuracy, planner output, policy behavior,
-image builds, HTTP serving, canary execution, secret availability, capacity,
-admission, network routing or live infrastructure health. The worker's printed
-canary message is illustrative source; observations are hand-authored inputs.
-Actionable finding text is reviewed content; tests check its presence and shape,
-not whether an action resolves a real incident. `ready` implies no approval or
-mutation. Missing evidence is never recorded as verified.
+The command suppresses verification when readiness is blocked. The package
+tests also exercise verification separately to distinguish those two decisions.
+The CLI accepts supplied evidence for offline review only. No check authenticates
+the source revision, builds images, grants approval or modifies infrastructure.
 
-## Integration recipe after the four packages merge
-
-1. Add `integration_test.go` here using `package launchlab`. Import the four merged
-   implementation packages and `c "norn/v2/api/internal/launchcontract"` as needed.
-   Use their actual exported signatures; no speculative sibling imports exist now.
-2. Define `TestMergedQualification(t *testing.T)` and call
-   `runQualification(t, stages{discover: discoverAdapter, plan: planAdapter,
-   readiness: readinessAdapter, verify: verifyAdapter})`.
-3. Each adapter calls its real package once. Discovery receives the local repo
-   path; planning receives the selected intent and actual discovery; readiness
-   receives the actual plan and synthetic checks; verification receives the actual
-   plan, observations, fixed clock and five-minute window. Adapt arguments only;
-   do not return expected JSON or reproduce evaluator logic in adapters.
-4. Run `go test -mod=readonly ./internal/launchlab/...` from `v2/api`.
-   The harness calls all four stages once per scenario and compares the entire
-   resulting Scenario to the stored expectation. Resolve contract gaps explicitly
-   before changing goldens; never regenerate them silently to match an evaluator.
-
-No integration test is skipped or presented as passing today: the adapter runner
-has no caller until this wiring lands. The smallest next step is that one test
-file with four thin adapters, after API and expectation reconciliation.
-
-## Frozen-contract gaps for handoff
-
-- The contract supplies data types, but no package names, function signatures,
-  errors or clock-injection API. The harness callback signatures are local adapter
-  seams, not claimed implementation APIs.
-- Finding codes/text and ordering rules are not enumerated by the Go contract.
-  Dotted codes and exact messages in these goldens are proposed fixture expectations
-  requiring reconciliation with the merged implementations.
-- Discovery has no explicit selection/ambiguity field. These fixtures represent
-  ambiguity as empty workloads plus a blocking finding; combined selection is
-  carried in Intent. A real discoverer may report both candidates before selection.
-- Checks have no timestamp/provenance. Freshness can only be tested for observations;
-  synthetic check values cannot prove build/capacity/dependency/admission results.
-- Missing/wrong/stale observation precedence, exact freshness-boundary inclusivity,
-  future timestamps and duplicate observation precedence are unspecified. These
-  fixtures avoid the exact boundary and mixed contradictory observations.
-- Verification is modeled independently from readiness; wrong revision is unknown,
-  not failed, here. Confirm these semantics at integration.
-- InfraSpec serialization/canonicalization and build mapping for multiple
-  Dockerfiles are unspecified. Stored YAML is a parseable process-level expectation,
-  not a deployable combined-image build recipe. Exact YAML comparison in the runner
-  makes formatting differences visible rather than silently normalizing them.
+Run `v2/scripts/test-offline-launch` from the repository root for the full local
+test. It builds a Go fixture, checks its loopback route, runs a Python worker
+canary and passes the observations through the command. Revision and admission
+remain synthetic. The UI tests use the real command with simulated evidence and
+an in-memory approval callback. Only the two checked-in fixtures are executed.
+The script needs Go, Python 3, and the installed UI dependencies.
 
 ## Local checks
 

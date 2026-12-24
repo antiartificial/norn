@@ -35,9 +35,8 @@ Contract gaps and local validation policy:
 - Plan has no validity flag or version field. Validate scenario version at the
   integration boundary. Here a valid plan has populated name/source/environment,
   a lowercase full SHA, unique named endpoint/worker workloads, no block findings,
-  and one nonempty YAML mapping. Endpoint ports are 1–65535; workers have no port.
-  Dockerfile is optional as tagged. Full spec schema validation and consistency
-  with intent must be supplied by planning/preflight; no schema is duplicated here.
+  and a validated disabled InfraSpec. Endpoint ports are 1–65535; workers have no port.
+  Dockerfile is optional as tagged. The shared parser and validator check schema, then app identity, ports, process names and secret names must agree. Source provenance still requires preflight.
 - Secret key grammar is unspecified. This package accepts environment-style key
   names `[A-Za-z_][A-Za-z0-9_]*`; duplicate key names are treated as set membership.
   Unknown result keys are ignored; all five required results must be exact `pass`.

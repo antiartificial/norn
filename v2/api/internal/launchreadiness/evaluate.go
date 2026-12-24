@@ -2,19 +2,19 @@
 package launchreadiness
 
 import (
-	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
-	"gopkg.in/yaml.v3"
 	c "norn/v2/api/internal/launchcontract"
+	"norn/v2/api/model"
 )
 
 var (
 	revisionPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	keyPattern      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	codePattern     = regexp.MustCompile(`^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$`)
+	codePattern     = regexp.MustCompile(`^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$`)
 )
 
 // Evaluate reports offline readiness, never authorization to mutate or deploy.
@@ -40,8 +40,8 @@ func Evaluate(p c.Plan, checks c.Checks) c.Report {
 	if !revisionPattern.MatchString(p.Intent.Revision) {
 		block("readiness.plan.revision", "Plan revision is invalid.", "Resolve the source to a lowercase full 40-hex Git SHA.")
 	}
-	if !validSpec(p.SpecYAML) {
-		block("readiness.plan.spec", "Plan specification is missing or malformed.", "Provide one nonempty YAML mapping and validate its schema through preflight.")
+	if !validSpec(p) {
+		block("readiness.plan.spec", "Plan specification is missing or malformed.", "Regenerate a valid disabled InfraSpec matching the intended app, processes and secret names.")
 	}
 	if len(p.Intent.Workloads) == 0 {
 		block("readiness.plan.workloads", "Plan has no workloads.", "Plan at least one endpoint or worker.")
@@ -128,12 +128,25 @@ func Evaluate(p c.Plan, checks c.Checks) c.Report {
 
 func nonblank(s string) bool { return s != "" && strings.TrimSpace(s) == s }
 
-func validSpec(spec string) bool {
-	decoder := yaml.NewDecoder(strings.NewReader(spec))
-	var mapping map[string]any
-	if err := decoder.Decode(&mapping); err != nil || len(mapping) == 0 {
+func validSpec(p c.Plan) bool {
+	spec, err := model.ParseInfraSpecDocument([]byte(p.SpecYAML))
+	if err != nil || spec.Deploy || spec.App != p.Intent.Name || len(spec.Processes) != len(p.Intent.Workloads) || !slices.Equal(keys(spec.Secrets), keys(p.SecretKeys)) || !model.ValidateSpec(spec).Valid {
 		return false
 	}
-	var extra any
-	return decoder.Decode(&extra) == io.EOF
+	if spec.Repo != nil && (spec.Repo.AutoDeploy || spec.Repo.URL != p.Intent.Source) {
+		return false
+	}
+	for _, w := range p.Intent.Workloads {
+		proc, exists := spec.Processes[w.Name]
+		if !exists || proc.Port != w.Port {
+			return false
+		}
+	}
+	return true
+}
+
+func keys(input []string) []string {
+	out := slices.Clone(input)
+	slices.Sort(out)
+	return slices.Compact(out)
 }

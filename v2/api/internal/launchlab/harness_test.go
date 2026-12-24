@@ -12,56 +12,58 @@ import (
 	"testing"
 	"time"
 
+	"norn/v2/api/internal/launchcompiler"
 	c "norn/v2/api/internal/launchcontract"
+	"norn/v2/api/internal/launchdiscovery"
+	"norn/v2/api/internal/launchreadiness"
+	"norn/v2/api/internal/launchverification"
 )
 
 const fixtureClock = "2026-12-24T12:00:00Z"
 const freshness = 5 * time.Minute
 
-// stages adapts the four merged packages without importing unfinished code.
-// Each callback must call the real implementation; it must not return goldens.
-type stages struct {
-	discover  func(string) (c.Discovery, error)
-	plan      func(c.Intent, c.Discovery) (c.Plan, error)
-	readiness func(c.Plan, c.Checks) (c.Report, error)
-	verify    func(c.Plan, []c.Observation, time.Time, time.Duration) (c.Report, error)
-}
-
-// runQualification is dormant until a package-local test supplies real adapters.
-// It calls each stage once per fixture, including blocked/unknown scenarios.
-func runQualification(t *testing.T, api stages) {
-	t.Helper()
-	if api.discover == nil || api.plan == nil || api.readiness == nil || api.verify == nil {
-		t.Fatal("all four real stage adapters are required")
-	}
+// TestQualification exercises actual discovery and compilation. Synthetic contract
+// examples use friendly names, so remap observations by signal (one per kind).
+func TestQualification(t *testing.T) {
 	now, err := time.Parse(time.RFC3339, fixtureClock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range fixtureNames(t) {
 		t.Run(name, func(t *testing.T) {
-			want := loadFixture(t, name)
-			input := loadFixture(t, name) // Keep mutable adapter inputs separate from goldens.
-			got := c.Scenario{Version: c.Version, Checks: input.Checks, Observations: input.Observations}
-			var err error
-			got.Discovery, err = api.discover(filepath.Join("testdata", name, "repo"))
+			s := loadFixture(t, name)
+			d, err := launchdiscovery.Discover(filepath.Join("testdata", name, "repo"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			got.Plan, err = api.plan(input.Plan.Intent, got.Discovery)
+			intent := s.Plan.Intent
+			intent.Workloads = nil
+			plan, err := launchcompiler.Compile(intent, d)
 			if err != nil {
 				t.Fatal(err)
 			}
-			got.Readiness, err = api.readiness(got.Plan, got.Checks)
-			if err != nil {
-				t.Fatal(err)
+			for i, o := range s.Observations {
+				for _, w := range d.Workloads {
+					if (w.Kind == "endpoint" && o.Signal == "route") || (w.Kind == "worker" && o.Signal == "canary") {
+						s.Observations[i].Name = w.Name
+					}
+				}
 			}
-			got.Verification, err = api.verify(got.Plan, got.Observations, now, freshness)
-			if err != nil {
-				t.Fatal(err)
+			r := launchreadiness.Evaluate(plan, s.Checks)
+			v := launchverification.Verify(plan, s.Observations, now, freshness)
+			wantR, wantV := s.Readiness.Status, s.Verification.Status
+			if name == "combined" || name == "ambiguous-repo" {
+				// InfraSpec has a single build. Both fixtures offer two competing images.
+				wantR, wantV = "blocked", "unknown"
+				if len(d.Workloads) != 2 || plan.SpecYAML != "" {
+					t.Fatalf("unsafe multi-image plan: %+v", plan)
+				}
 			}
-			if !reflect.DeepEqual(got, want) {
-				t.Errorf("qualification mismatch\ngot: %#v\nwant: %#v", got, want)
+			if name == "missing-secret" && !reflect.DeepEqual(plan.SecretKeys, []string{"DATABASE_URL"}) {
+				t.Fatal("missing secret was not discovered")
+			}
+			if r.Status != wantR || v.Status != wantV {
+				t.Fatalf("want %s/%s, got %+v / %+v", wantR, wantV, r, v)
 			}
 		})
 	}

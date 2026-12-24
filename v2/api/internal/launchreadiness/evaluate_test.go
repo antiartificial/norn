@@ -10,7 +10,17 @@ import (
 
 func fixture() (c.Plan, c.Checks) {
 	sha := strings.Repeat("a", 40)
-	return c.Plan{Intent: c.Intent{Name: "app", Source: "local/source", Environment: "test", Revision: sha, Workloads: []c.Workload{{Name: "web", Kind: "endpoint", Port: 8080}, {Name: "jobs", Kind: "worker"}}}, SpecYAML: "app: example\n", SecretKeys: []string{"TOKEN"}}, c.Checks{Revision: sha, AvailableKeys: []string{"TOKEN"}, Results: map[string]string{"source": "pass", "build": "pass", "capacity": "pass", "dependencies": "pass", "admission": "pass"}}
+	return c.Plan{Intent: c.Intent{Name: "app", Source: "local/source", Environment: "test", Revision: sha, Workloads: []c.Workload{{Name: "web", Kind: "endpoint", Port: 8080}, {Name: "jobs", Kind: "worker"}}}, SpecYAML: `name: app
+deploy: false
+secrets: [TOKEN]
+processes:
+  web:
+    port: 8080
+    health: {path: /readyz}
+    resources: {cpu: 100, memory: 64}
+  jobs:
+    resources: {cpu: 100, memory: 64}
+`, SecretKeys: []string{"TOKEN"}}, c.Checks{Revision: sha, AvailableKeys: []string{"TOKEN"}, Results: map[string]string{"source": "pass", "build": "pass", "capacity": "pass", "dependencies": "pass", "admission": "pass"}}
 }
 func requireBlocked(t *testing.T, p c.Plan, checks c.Checks, code string) {
 	t.Helper()
@@ -32,11 +42,13 @@ func TestReady(t *testing.T) {
 	if err != nil || string(raw) != `{"status":"ready","findings":[]}` {
 		t.Fatalf("%s %v", raw, err)
 	}
+	p.SpecYAML = strings.Replace(p.SpecYAML, "secrets: [TOKEN]", "secrets: []", 1)
 	p.SecretKeys = nil
 	checks.AvailableKeys = nil
 	if Evaluate(p, checks).Status != "ready" {
 		t.Fatal("empty key sets should pass")
 	}
+	p, checks = fixture()
 	p.SecretKeys = []string{"TOKEN", "TOKEN"}
 	checks.AvailableKeys = []string{"TOKEN", "EXTRA", "TOKEN"}
 	checks.Results["future"] = "unknown"
@@ -91,7 +103,7 @@ func TestPlanValidation(t *testing.T) {
 			requireBlocked(t, p, checks, "readiness.plan."+tt.code)
 		})
 	}
-	for _, spec := range []string{"", " ", "{}", "app: [", "scalar", "[]", "app: a\n---\napp: b", "app: a\n---\n", "app: a\napp: b"} {
+	for _, spec := range []string{"name: wrong", "unexpected: value", "", " ", "{}", "app: [", "scalar", "[]", "app: a\n---\napp: b", "app: a\n---\n", "app: a\napp: b"} {
 		t.Run("spec/"+spec, func(t *testing.T) {
 			p, checks := fixture()
 			p.SpecYAML = spec

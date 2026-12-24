@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../api"
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/norn-launch" "$tmp/endpoint"; rmdir "$tmp"' EXIT
+go test -count=1 -mod=readonly ./internal/launch... ./cmd/norn-launch
+go build -mod=readonly -o "$tmp/norn-launch" ./cmd/norn-launch
+go build -mod=readonly -o "$tmp/endpoint" ./internal/launchlab/testdata/go-http/repo/main.go
+python3 -I ../scripts/launch-loopback.py "$tmp/norn-launch" "$tmp/endpoint"
+cd ../ui
+NORN_OFFLINE_LAUNCH="$tmp/norn-launch" pnpm exec vitest run src/features/workload-launch launch-lab/offline.test.jsx
