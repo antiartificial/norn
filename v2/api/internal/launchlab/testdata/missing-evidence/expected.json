@@ -1,0 +1,65 @@
+{
+  "version": "norn.launch/v1",
+  "discovery": {
+    "workloads": [
+      {
+        "name": "api",
+        "kind": "endpoint",
+        "port": 8080,
+        "dockerfile": "Dockerfile.api"
+      }
+    ],
+    "secretKeys": [],
+    "evidence": [
+      "Dockerfile.api",
+      "main.go"
+    ],
+    "findings": []
+  },
+  "plan": {
+    "intent": {
+      "name": "missing-evidence",
+      "source": "https://example.invalid/launchlab/missing-evidence.git",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "environment": "qualification",
+      "workloads": [
+        {
+          "name": "api",
+          "kind": "endpoint",
+          "port": 8080,
+          "dockerfile": "Dockerfile.api"
+        }
+      ]
+    },
+    "specYaml": "name: missing-evidence\ndeploy: false\nprocesses:\n  api:\n    port: 8080\n    health:\n      path: /readyz\n    resources:\n      cpu: 100\n      memory: 64\n",
+    "secretKeys": [],
+    "findings": []
+  },
+  "checks": {
+    "revision": "0123456789abcdef0123456789abcdef01234567",
+    "results": {
+      "source": "pass",
+      "build": "pass",
+      "capacity": "pass",
+      "dependencies": "pass",
+      "admission": "pass"
+    },
+    "availableKeys": []
+  },
+  "observations": [],
+  "readiness": {
+    "status": "ready",
+    "findings": []
+  },
+  "verification": {
+    "status": "unknown",
+    "findings": [
+      {
+        "code": "verification.evidence.missing",
+        "severity": "block",
+        "message": "No workload evidence is available.",
+        "action": "Collect a route observation for the intended revision."
+      }
+    ]
+  }
+}
