@@ -1,0 +1,74 @@
+{
+  "version": "norn.launch/v1",
+  "discovery": {
+    "workloads": [],
+    "secretKeys": [],
+    "evidence": [
+      "Dockerfile.api",
+      "Dockerfile.worker",
+      "main.go",
+      "worker.py"
+    ],
+    "findings": [
+      {
+        "code": "discovery.workload.ambiguous",
+        "severity": "block",
+        "message": "The repository has multiple unselected entry points.",
+        "action": "Select the intended workloads explicitly."
+      }
+    ]
+  },
+  "plan": {
+    "intent": {
+      "name": "ambiguous-repo",
+      "source": "https://example.invalid/launchlab/ambiguous-repo.git",
+      "revision": "0123456789abcdef0123456789abcdef01234567",
+      "environment": "qualification",
+      "workloads": []
+    },
+    "specYaml": "",
+    "secretKeys": [],
+    "findings": [
+      {
+        "code": "discovery.workload.ambiguous",
+        "severity": "block",
+        "message": "The repository has multiple unselected entry points.",
+        "action": "Select the intended workloads explicitly."
+      }
+    ]
+  },
+  "checks": {
+    "revision": "0123456789abcdef0123456789abcdef01234567",
+    "results": {
+      "source": "pass",
+      "build": "pass",
+      "capacity": "pass",
+      "dependencies": "pass",
+      "admission": "pass"
+    },
+    "availableKeys": []
+  },
+  "observations": [],
+  "readiness": {
+    "status": "blocked",
+    "findings": [
+      {
+        "code": "discovery.workload.ambiguous",
+        "severity": "block",
+        "message": "The repository has multiple unselected entry points.",
+        "action": "Select the intended workloads explicitly."
+      }
+    ]
+  },
+  "verification": {
+    "status": "unknown",
+    "findings": [
+      {
+        "code": "verification.evidence.missing",
+        "severity": "block",
+        "message": "No workload evidence is available.",
+        "action": "Select workloads and collect matching observations."
+      }
+    ]
+  }
+}
