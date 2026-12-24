@@ -90,6 +90,7 @@ describe('GuidedLaunch', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
 
     await screen.findByText('pending')
+    expect(screen.queryByRole('button', { name: 'Run local simulation' })).not.toBeInTheDocument()
     expect(fetch.mock.calls[1][0]).toBe('/api/v1/launch/reviews/review-1/actions')
     expect(requestBody(fetch.mock.calls[1][1])).toEqual({ action: 'request', digest: 'sha256:review' })
     expect(new Headers(fetch.mock.calls[1][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
@@ -104,6 +105,59 @@ describe('GuidedLaunch', () => {
     expect(requestBody(fetch.mock.calls[3][1])).toEqual({ action: 'submit', digest: 'sha256:review' })
     expect(await screen.findByText('dry-run-7')).toBeInTheDocument()
     expect(screen.getByText(/never deploys or starts a real runner/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run local simulation' })).toBeInTheDocument()
+  })
+
+  it('runs an explicit local qualification and presents revisions, timeline, and observations', async () => {
+    const qualification = rehearsalResult('failed-route')
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(reviewResponse([discovered[0]])))
+      .mockResolvedValueOnce(json(receipt('rehearsed', { decider: 'admin-2', operationId: 'dry-run-7' })))
+      .mockResolvedValueOnce(json(qualification))
+    render(<GuidedLaunch />)
+
+    await resumeReview()
+    fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
+    fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
+
+    await screen.findByText('M3 local recovery qualification')
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('Local simulation only')).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Failed route (endpoint)' })).toBeEnabled()
+    expect(screen.getByRole('option', { name: 'Failed canary (worker)' })).toBeDisabled()
+
+    fireEvent.change(screen.getByLabelText('Simulation mode'), { target: { value: 'failed-route' } })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: 'Run local simulation' }))
+
+    await screen.findByText('Local simulation result')
+    expect(fetch.mock.calls[2][0]).toBe('/api/v1/launch/reviews/review-1/rehearsals')
+    expect(requestBody(fetch.mock.calls[2][1])).toEqual({ operationId: 'dry-run-7', mode: 'failed-route' })
+    expect(new Headers(fetch.mock.calls[2][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
+    expect(screen.getByText('Attempted revision')).toBeInTheDocument()
+    expect(screen.getByText('Active revision')).toBeInTheDocument()
+    expect(screen.getByText('route failed')).toBeInTheDocument()
+    expect(screen.getByText((_content, element) => element?.tagName === 'SPAN' && element.textContent === 'api · route · fail')).toBeInTheDocument()
+  })
+
+  it('loads the previous qualification only on request and handles an absent result', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json(receipt('rehearsed', { decider: 'admin-2', operationId: 'dry-run-7' })))
+      .mockResolvedValueOnce(json({ error: 'not found' }, 404))
+    render(<GuidedLaunch />)
+
+    await resumeReview()
+    fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
+    fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
+    await screen.findByText('M3 local recovery qualification')
+    expect(fetch).toHaveBeenCalledTimes(2)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load previous result' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('No previous local qualification exists')
+    expect(fetch.mock.calls[2][0]).toBe('/api/v1/launch/reviews/review-1/rehearsals')
+    expect(fetch.mock.calls[2][1]?.method).toBeUndefined()
+    expect(fetch.mock.calls[2][1]?.body).toBeUndefined()
   })
 
   it('loads a review for an independent administrator and requires exact-digest review before deciding', async () => {
@@ -176,6 +230,15 @@ function receipt(status: 'pending' | 'approved' | 'rejected' | 'rehearsed', opti
   return {
     reviewId: 'review-1', digest: 'sha256:review', status, requester: 'operator-1',
     ...optional, updatedAt: '2026-12-24T12:30:00Z',
+  }
+}
+
+function rehearsalResult(mode: 'healthy' | 'failed-canary' | 'failed-route' | 'stale' | 'interrupted') {
+  return {
+    reviewId: 'review-1', operationId: 'dry-run-7', revision, mode, status: 'rolled-back', activeRevision: 'b'.repeat(40),
+    observations: [{ name: 'api', revision, signal: 'route', result: 'fail', observedAt: '2026-12-24T12:31:00Z' }],
+    verification: { status: 'failed', findings: [{ code: 'route.failed', severity: 'block', message: 'Route failed.', action: 'Keep the prior revision active.' }] },
+    events: ['toy service started', 'route failed', 'prior revision restored'], updatedAt: '2026-12-24T12:32:00Z',
   }
 }
 

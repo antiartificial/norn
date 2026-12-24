@@ -60,3 +60,30 @@ A new review requires a new decision. Replays use the same Idempotency-Key.
 The persisted operation is an offline rehearsal of the preflight request.
 No job is sent to a live pipeline. The Go integration test feeds the saved
 request through the pipeline preflight boundary with an in-memory test store.
+
+## Local recovery rehearsal
+
+After dry-run submission, use the web review's local rehearsal controls.
+The macOS client can read the latest result. Run a healthy baseline first,
+then try a second commit for the same operator, app and repository.
+A failed route, failed worker canary or expired observation must preserve the
+previous verified checkpoint. Interrupting a rehearsal leaves a pending marker.
+The next run recovers the prior checkpoint before evaluating a new result.
+
+The laboratory exercises disposable HTTP and worker probes. It does not run
+the Git repository, build an image, provision services, route customer traffic
+or restore a running deployment. The reported active revision belongs only
+to the local journal. Every observation is for the local simulation.
+
+Run the following from v2/api with Go and Git installed.
+
+```sh
+go test -count=1 -run '^TestGuided' .
+go test -race ./internal/launch...
+```
+
+The end-to-end test creates two commits in a temporary local mirror. It makes
+authenticated test requests through a fresh router for each transition,
+checks isolation and retries, verifies a mixed service and worker, interrupts
+the candidate, exercises failure and recovery, then verifies the candidate.
+Use a new private lab directory for each independent rehearsal series.

@@ -27,6 +27,40 @@ export interface LaunchReviewReceipt {
   updatedAt: string
 }
 
+export type RehearsalMode = 'healthy' | 'failed-canary' | 'failed-route' | 'stale' | 'interrupted'
+export type RehearsalStatus = 'verified' | 'rolled-back' | 'blocked' | 'interrupted'
+
+export interface RehearsalObservation {
+  name: string
+  revision: string
+  signal: 'route' | 'canary'
+  result: 'pass' | 'fail'
+  observedAt: string
+}
+
+export interface RehearsalFinding {
+  code: string
+  severity: string
+  message: string
+  action: string
+}
+
+export interface RehearsalResult {
+  reviewId: string
+  operationId: string
+  revision: string
+  mode: RehearsalMode
+  status: RehearsalStatus
+  activeRevision: string
+  observations: RehearsalObservation[]
+  verification: {
+    status: 'verified' | 'failed' | 'unknown'
+    findings: RehearsalFinding[]
+  }
+  events: string[]
+  updatedAt: string
+}
+
 export async function createLaunchReview(request: LaunchReviewRequest): Promise<LaunchReview> {
   const value = await apiFetch<unknown>('/api/v1/launch/reviews', {
     method: 'POST',
@@ -57,6 +91,20 @@ export async function getLaunchReviewStatus(id: string): Promise<LaunchReviewRec
   const receipt = parseLaunchReviewReceipt(value)
   if (receipt.reviewId !== id) throw new Error('The approval receipt did not match the requested review.')
   return receipt
+}
+
+export async function runLaunchRehearsal({ id, operationId, mode, idempotencyKey }: { id: string; operationId: string; mode: RehearsalMode; idempotencyKey: string }): Promise<RehearsalResult> {
+  const value = await apiFetch<unknown>(`/api/v1/launch/reviews/${encodeURIComponent(id)}/rehearsals`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
+    body: JSON.stringify({ operationId, mode }),
+  })
+  return parseRehearsalResult(value, id, operationId)
+}
+
+export async function getLatestLaunchRehearsal({ id, operationId }: { id: string; operationId: string }): Promise<RehearsalResult> {
+  const value = await apiFetch<unknown>(`/api/v1/launch/reviews/${encodeURIComponent(id)}/rehearsals`)
+  return parseRehearsalResult(value, id, operationId)
 }
 
 function parseLaunchReview(value: unknown): LaunchReview {
@@ -91,6 +139,68 @@ function parseLaunchReviewReceipt(value: unknown): LaunchReviewReceipt {
     ...optionalString(record, 'decider', 'approval decider'),
     ...optionalString(record, 'operationId', 'rehearsal operation id'),
     updatedAt,
+  }
+}
+
+function parseRehearsalResult(value: unknown, reviewId: string, operationId: string): RehearsalResult {
+  const record = expectRecord(value, 'local rehearsal result')
+  const mode = expectString(record.mode, 'local rehearsal mode')
+  const status = expectString(record.status, 'local rehearsal status')
+  if (mode !== 'healthy' && mode !== 'failed-canary' && mode !== 'failed-route' && mode !== 'stale' && mode !== 'interrupted') {
+    throw new Error('The launch review returned an invalid local rehearsal mode.')
+  }
+  if (status !== 'verified' && status !== 'rolled-back' && status !== 'blocked' && status !== 'interrupted') {
+    throw new Error('The launch review returned an invalid local rehearsal status.')
+  }
+  const responseReviewId = expectString(record.reviewId, 'local rehearsal review id')
+  const responseOperationId = expectString(record.operationId, 'local rehearsal operation id')
+  if (responseReviewId !== reviewId || responseOperationId !== operationId) {
+    throw new Error('The local rehearsal result did not match the rehearsed launch.')
+  }
+  const verification = expectRecord(record.verification, 'local rehearsal verification')
+  const verificationStatus = expectString(verification.status, 'local rehearsal verification status')
+  if (verificationStatus !== 'verified' && verificationStatus !== 'failed' && verificationStatus !== 'unknown') {
+    throw new Error('The launch review returned an invalid local rehearsal verification status.')
+  }
+  return {
+    reviewId: responseReviewId,
+    operationId: responseOperationId,
+    revision: expectString(record.revision, 'local rehearsal revision'),
+    mode,
+    status,
+    activeRevision: expectString(record.activeRevision, 'local rehearsal active revision', status === 'blocked' || status === 'interrupted'),
+    observations: expectArray(record.observations, 'local rehearsal observations').map(parseRehearsalObservation),
+    verification: {
+      status: verificationStatus,
+      findings: expectArray(verification.findings, 'local rehearsal findings').map(parseRehearsalFinding),
+    },
+    events: expectStringArray(record.events, 'local rehearsal events'),
+    updatedAt: expectString(record.updatedAt, 'local rehearsal update time'),
+  }
+}
+
+function parseRehearsalObservation(value: unknown): RehearsalObservation {
+  const record = expectRecord(value, 'local rehearsal observation')
+  const signal = expectString(record.signal, 'local rehearsal observation signal')
+  const result = expectString(record.result, 'local rehearsal observation result')
+  if (signal !== 'route' && signal !== 'canary') throw new Error('The launch review returned an invalid local rehearsal observation signal.')
+  if (result !== 'pass' && result !== 'fail') throw new Error('The launch review returned an invalid local rehearsal observation result.')
+  return {
+    name: expectString(record.name, 'local rehearsal observation name'),
+    revision: expectString(record.revision, 'local rehearsal observation revision'),
+    signal,
+    result,
+    observedAt: expectString(record.observedAt, 'local rehearsal observation time'),
+  }
+}
+
+function parseRehearsalFinding(value: unknown): RehearsalFinding {
+  const record = expectRecord(value, 'local rehearsal finding')
+  return {
+    code: expectString(record.code, 'local rehearsal finding code'),
+    severity: expectString(record.severity, 'local rehearsal finding severity'),
+    message: expectString(record.message, 'local rehearsal finding message'),
+    action: expectString(record.action, 'local rehearsal finding action'),
   }
 }
 

@@ -91,6 +91,38 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/LaunchReviewReceipt' }
+  /api/v1/launch/reviews/{id}/rehearsals:
+    post:
+      operationId: runLaunchRecoveryRehearsal
+      description: Runs an M3 local simulation against the local toy service and worker only. The review must already have M2 rehearsed status. This never performs a real rollout or connects to Fleet, staging, or live services.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LaunchRehearsalRequest' }
+      responses:
+        '200':
+          description: Latest result from the idempotent M3 local simulation; no real rollout occurred
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchRehearsalResult' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '410': { $ref: '#/components/responses/Problem' }
+    get:
+      operationId: getLatestLaunchRecoveryRehearsal
+      description: Returns the latest M3 local simulation result for a review. It never observes or represents a real rollout.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Latest M3 local simulation result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchRehearsalResult' }
+        '404': { description: No M3 local simulation has run for this review }
   /api/v1/capabilities:
     get:
       operationId: getCapabilities
@@ -2516,6 +2548,61 @@ components:
         decider: { type: string }
         operationId: { type: string }
         updatedAt: { type: string, format: date-time }
+    LaunchRehearsalRequest:
+      type: object
+      additionalProperties: false
+      required: [operationId, mode]
+      properties:
+        operationId: { type: string }
+        mode: { type: string, enum: [healthy, failed-canary, failed-route, stale, interrupted] }
+    LaunchRehearsalResult:
+      type: object
+      additionalProperties: false
+      description: Evidence from an M3 local simulation using only the local toy service and worker; it is never evidence of a real rollout.
+      required: [reviewId, operationId, revision, mode, status, activeRevision, observations, verification, events, updatedAt]
+      properties:
+        reviewId: { type: string }
+        operationId: { type: string }
+        revision: { type: string }
+        mode: { type: string, enum: [healthy, failed-canary, failed-route, stale, interrupted] }
+        status: { type: string, enum: [verified, rolled-back, blocked, interrupted] }
+        activeRevision: { type: string }
+        observations:
+          type: array
+          items: { $ref: '#/components/schemas/LaunchRehearsalObservation' }
+        verification: { $ref: '#/components/schemas/LaunchRehearsalVerification' }
+        events:
+          type: array
+          items: { type: string }
+        updatedAt: { type: string, format: date-time }
+    LaunchRehearsalObservation:
+      type: object
+      additionalProperties: false
+      required: [name, revision, signal, result, observedAt]
+      properties:
+        name: { type: string }
+        revision: { type: string }
+        signal: { type: string, enum: [route, canary] }
+        result: { type: string, enum: [pass, fail] }
+        observedAt: { type: string, format: date-time }
+    LaunchRehearsalVerification:
+      type: object
+      additionalProperties: false
+      required: [status, findings]
+      properties:
+        status: { type: string, enum: [verified, failed, unknown] }
+        findings:
+          type: array
+          items: { $ref: '#/components/schemas/LaunchRehearsalFinding' }
+    LaunchRehearsalFinding:
+      type: object
+      additionalProperties: false
+      required: [code, severity, message, action]
+      properties:
+        code: { type: string }
+        severity: { type: string }
+        message: { type: string }
+        action: { type: string }
     FleetOfflineBackend:
       type: object
       additionalProperties: false

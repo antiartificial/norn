@@ -24,6 +24,12 @@ const launchURL = "https://github.com/example/norn-demo.git"
 
 func launchFixture(t *testing.T) (launchservice.Config, string, string) {
 	t.Helper()
+	cfg, path, sha, _ := launchRepo(t, false)
+	return cfg, path, sha
+}
+
+func launchRepo(t *testing.T, mixed bool) (launchservice.Config, string, string, string) {
+	t.Helper()
 	dir := t.TempDir()
 	repo := filepath.Join(dir, "repo")
 	if err := os.CopyFS(repo, os.DirFS("internal/launchlab/testdata/go-http/repo")); err != nil {
@@ -40,6 +46,15 @@ func launchFixture(t *testing.T) (launchservice.Config, string, string) {
 		return strings.TrimSpace(string(out))
 	}
 	git("init", "-q", "-b", "main")
+	if mixed {
+		worker, err := os.ReadFile("internal/launchlab/testdata/combined/repo/worker.py")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(repo, "worker.py"), worker, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	git("add", ".")
 	// Create a fixture object directly, without running hooks or changing the developer's repository.
 	tree := git("write-tree")
@@ -50,6 +65,19 @@ func launchFixture(t *testing.T) (launchservice.Config, string, string) {
 	}
 	sha := git("hash-object", "-w", "-t", "commit", file)
 	git("update-ref", "refs/heads/main", sha)
+	next := ""
+	if mixed {
+		if err := os.WriteFile(filepath.Join(repo, "release.txt"), []byte("candidate"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "release.txt")
+		candidate := strings.Replace(string(body), "tree "+tree, "tree "+git("write-tree")+"\nparent "+sha, 1)
+		if err := os.WriteFile(file, []byte(candidate), 0600); err != nil {
+			t.Fatal(err)
+		}
+		next = git("hash-object", "-w", "-t", "commit", file)
+		git("update-ref", "refs/heads/candidate", next)
+	}
 	mirror := filepath.Join(dir, "mirror.git")
 	git("clone", "--bare", "--no-local", repo, mirror)
 	cfg := launchservice.Config{Operators: map[string]string{"managed-token:operator": "author", "managed-token:different": "reviewer", "managed-token:alternate": "author"}, StateDir: filepath.Join(dir, "state"), EvidenceDir: filepath.Join(dir, "evidence"), Sources: map[string]string{launchURL: mirror}}
@@ -63,7 +91,7 @@ func launchFixture(t *testing.T) (launchservice.Config, string, string) {
 	if e := os.WriteFile(path, b, 0600); e != nil {
 		t.Fatal(e)
 	}
-	return cfg, path, sha
+	return cfg, path, sha, next
 }
 func launchRouter(t *testing.T, path string) http.Handler {
 	router := chi.NewRouter()

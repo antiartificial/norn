@@ -3,7 +3,7 @@ import { Button } from '../../components/ui/index.ts'
 import { ApiError } from '../../lib/api.ts'
 import { clearDurableIntent, durableIntent, type DurableIntent } from '../../lib/durableIntent.ts'
 import { orderedFindings, orderedWorkloads, requiredChecks } from './model.ts'
-import { actOnLaunchReview, createLaunchReview, getLaunchReview, getLaunchReviewStatus, type LaunchReview, type LaunchReviewAction, type LaunchReviewReceipt, type LaunchReviewRequest } from './reviewApi.ts'
+import { actOnLaunchReview, createLaunchReview, getLatestLaunchRehearsal, getLaunchReview, getLaunchReviewStatus, runLaunchRehearsal, type LaunchReview, type LaunchReviewAction, type LaunchReviewReceipt, type LaunchReviewRequest, type RehearsalMode, type RehearsalResult } from './reviewApi.ts'
 import type { Intent, Workload } from './types.ts'
 import './guided-launch.css'
 
@@ -297,7 +297,7 @@ function ApprovalControls({ review, blockers }: { review: LaunchReview | null; b
             <Button type="button" size="sm" loading={pending === 'submit'} disabled={!canSubmit || pending !== null} onClick={() => void operatorAction('submit')}>Submit local dry run</Button>
           </div>
           {failure && <RetryNotice failure={failure} pending={pending} onRetry={() => void operatorAction(failure.action === 'submit' ? 'submit' : 'request', failure.intent)} />}
-          {receipt && <ReceiptView title="Durable operator receipt" receipt={receipt} currentDigest={review?.digest} />}
+          {receipt && <ReceiptView title="Durable operator receipt" receipt={receipt} review={review} />}
         </article>
 
         <article className="guided-launch-approval-card">
@@ -325,7 +325,7 @@ function ApprovalControls({ review, blockers }: { review: LaunchReview | null; b
             </div>
           </div>}
           {adminFailure && <RetryNotice failure={adminFailure} pending={pending} onRetry={() => void adminAction(adminFailure.action === 'approve' ? 'approve' : 'reject', adminFailure.intent)} />}
-          {adminReceipt && <ReceiptView title="Durable administrator receipt" receipt={adminReceipt} currentDigest={adminReview?.digest} />}
+          {adminReceipt && <ReceiptView title="Durable administrator receipt" receipt={adminReceipt} review={adminReview} />}
         </article>
       </div>}
       {statusError && <div className="guided-launch-error" role="alert">{statusError}</div>}
@@ -352,8 +352,8 @@ function RetryNotice({ failure, pending, onRetry }: { failure: FailedApprovalAct
   return <div className="guided-launch-error" role="alert"><span>{failure.message}</span><Button type="button" size="sm" disabled={pending !== null} onClick={onRetry}>Retry same request</Button></div>
 }
 
-function ReceiptView({ title, receipt, currentDigest }: { title: string; receipt: LaunchReviewReceipt; currentDigest?: string }) {
-  const mismatched = Boolean(currentDigest && receipt.digest !== currentDigest)
+function ReceiptView({ title, receipt, review }: { title: string; receipt: LaunchReviewReceipt; review: LaunchReview | null }) {
+  const mismatched = Boolean(review && receipt.digest !== review.digest)
   return <div className="guided-launch-receipt" role="status">
     <strong>{title}</strong>
     {mismatched && <div className="guided-launch-error">Receipt digest conflicts with the currently loaded review. Reload and review before acting.</div>}
@@ -366,5 +366,94 @@ function ReceiptView({ title, receipt, currentDigest }: { title: string; receipt
       {receipt.operationId && <div><dt>Dry-run operation</dt><dd>{receipt.operationId}</dd></div>}
       <div><dt>Updated</dt><dd><time dateTime={receipt.updatedAt}>{receipt.updatedAt}</time></dd></div>
     </dl>
+    {receipt.status === 'rehearsed' && receipt.operationId && review && <RecoveryQualification review={review} operationId={receipt.operationId} />}
+  </div>
+}
+
+const rehearsalModes: { value: RehearsalMode; label: string; workloadKind?: Workload['kind'] }[] = [
+  { value: 'healthy', label: 'Healthy' },
+  { value: 'failed-route', label: 'Failed route (endpoint)', workloadKind: 'endpoint' },
+  { value: 'failed-canary', label: 'Failed canary (worker)', workloadKind: 'worker' },
+  { value: 'stale', label: 'Stale observations' },
+  { value: 'interrupted', label: 'Interrupted run' },
+]
+
+function RecoveryQualification({ review, operationId }: { review: LaunchReview; operationId: string }) {
+  const [mode, setMode] = useState<RehearsalMode>('healthy')
+  const [result, setResult] = useState<RehearsalResult | null>(null)
+  const [pending, setPending] = useState<'run' | 'load' | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const workloadKinds = new Set(review.scenario.plan.intent.workloads.map((workload) => workload.kind))
+
+  async function submit() {
+    if (pending) return
+    const intent = durableIntent(`launch-review:${review.id}:rehearsal:${mode}`, { reviewId: review.id, operationId, mode })
+    setPending('run')
+    setError(null)
+    setResult(null)
+    try {
+      const next = await runLaunchRehearsal({ id: review.id, operationId, mode, idempotencyKey: intent.key })
+      clearDurableIntent(intent)
+      setResult(next)
+    } catch (caught) {
+      setError(`${caught instanceof Error ? caught.message : 'The local qualification outcome is unknown.'} Retry to use the same idempotency key.`)
+    } finally {
+      setPending(null)
+    }
+  }
+
+  async function loadPrevious() {
+    if (pending) return
+    setPending('load')
+    setError(null)
+    setResult(null)
+    try {
+      setResult(await getLatestLaunchRehearsal({ id: review.id, operationId }))
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 404) {
+        setResult(null)
+        setError('No previous local qualification exists for this rehearsed review.')
+      } else {
+        setError(caught instanceof Error ? caught.message : 'The previous local qualification could not be loaded.')
+      }
+    } finally {
+      setPending(null)
+    }
+  }
+
+  return <section className="guided-launch-qualification" aria-labelledby="guided-qualification-title">
+    <header><div><strong id="guided-qualification-title">M3 local recovery qualification</strong><span>Local simulation only</span></div><p>Runs a toy-service recovery scenario. It does not perform a real rollout or contact Fleet, staging, or live services.</p></header>
+    <div className="guided-launch-qualification-controls">
+      <label>Simulation mode<select value={mode} disabled={pending !== null} onChange={(event) => setMode(rehearsalMode(event.target.value))}>{rehearsalModes.map((option) => <option key={option.value} value={option.value} disabled={option.workloadKind !== undefined && !workloadKinds.has(option.workloadKind)}>{option.label}</option>)}</select></label>
+      <div className="guided-launch-actions">
+        <Button type="button" size="sm" variant="primary" loading={pending === 'run'} disabled={pending !== null} onClick={() => void submit()}>Run local simulation</Button>
+        <Button type="button" size="sm" loading={pending === 'load'} disabled={pending !== null} onClick={() => void loadPrevious()}>Load previous result</Button>
+      </div>
+    </div>
+    {error && <div className="guided-launch-error" role="alert">{error}</div>}
+    {result && <RehearsalResultView result={result} />}
+  </section>
+}
+
+function rehearsalMode(value: string): RehearsalMode {
+  const match = rehearsalModes.find((option) => option.value === value)
+  if (!match) throw new Error('Select a supported local simulation mode.')
+  return match.value
+}
+
+function RehearsalResultView({ result }: { result: RehearsalResult }) {
+  return <div className="guided-launch-qualification-result">
+    <strong>Local simulation result</strong>
+    <dl>
+      <div><dt>Status</dt><dd>{result.status}</dd></div>
+      <div><dt>Mode</dt><dd>{result.mode}</dd></div>
+      <div><dt>Attempted revision</dt><dd><code>{result.revision}</code></dd></div>
+      <div><dt>Active revision</dt><dd><code>{result.activeRevision || 'No verified revision'}</code></dd></div>
+      <div><dt>Verification</dt><dd>{result.verification.status}</dd></div>
+      <div><dt>Updated</dt><dd><time dateTime={result.updatedAt}>{result.updatedAt}</time></dd></div>
+    </dl>
+    {result.verification.findings.length > 0 && <div><strong>Findings</strong><ul>{result.verification.findings.map((finding) => <li key={`${finding.code}:${finding.message}`}><span>{finding.severity}: {finding.message}</span><small>{finding.action}</small></li>)}</ul></div>}
+    <div><strong>Timeline</strong>{result.events.length > 0 ? <ol>{result.events.map((event, index) => <li key={`${index}:${event}`}>{event}</li>)}</ol> : <p>No timeline events reported.</p>}</div>
+    <div><strong>Observations</strong>{result.observations.length > 0 ? <ul>{result.observations.map((observation) => <li key={`${observation.name}:${observation.signal}:${observation.observedAt}`}><span><b>{observation.name}</b> · {observation.signal} · {observation.result}</span><small><code>{observation.revision}</code> at <time dateTime={observation.observedAt}>{observation.observedAt}</time></small></li>)}</ul> : <p>No observations reported.</p>}</div>
   </div>
 }

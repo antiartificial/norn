@@ -52,5 +52,7 @@ func registerLaunch(r chi.Router, path string) error {
 	r.Method("GET", "/v1/launch/reviews/{id}", h)
 	r.Get("/v1/launch/reviews/{id}/status", a.status)
 	r.Post("/v1/launch/reviews/{id}/actions", a.action)
+	r.Get("/v1/launch/reviews/{id}/rehearsals", a.rehearsal)
+	r.Post("/v1/launch/reviews/{id}/rehearsals", a.rehearsal)
 	return nil
 }
