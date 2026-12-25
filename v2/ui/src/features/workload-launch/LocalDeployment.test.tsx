@@ -107,7 +107,8 @@ describe('LocalDeployment', () => {
     render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
 
     const history = await screen.findByRole('heading', { name: 'Execution history' })
-    const items = within(history.parentElement!).getAllByRole('listitem')
+    fireEvent.click(screen.getByText('Show historical checkpoints'))
+    const items = within(history.closest('section')!).getAllByRole('listitem')
     expect(items).toHaveLength(2)
     expect(items[0]).toHaveTextContent('operation:newer')
     expect(items[1]).toHaveTextContent('operation:older')
@@ -125,6 +126,76 @@ describe('LocalDeployment', () => {
     expect(await screen.findByText('blocked')).toBeInTheDocument()
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
+  })
+
+  it('shows active diagnostics separately from the historical checkpoint', async () => {
+    mockFetch(json(deploymentReceipt({
+      activeRevision: '5'.repeat(40),
+      observedAt: '2026-12-25T12:00:00Z',
+      diagnostics: {
+        health: 'healthy',
+        checkedAt: '2026-12-25T12:30:00Z',
+        repair: 'enabled',
+        alert: 'verified',
+      },
+    })))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    const active = await screen.findByRole('region', { name: 'Active revision' })
+    expect(active).toHaveTextContent('55555555')
+    expect(active).toHaveTextContent(/Healthy.*Dec 25.*UTC/i)
+    expect(active).toHaveTextContent('Repair: Enabled')
+
+    fireEvent.click(screen.getByText('Technical details'))
+    expect(screen.getByText(/Health applies to the active revision/i)).toBeInTheDocument()
+    expect(screen.getByText('2026-12-25T12:00:00Z')).toBeInTheDocument()
+  })
+
+  it('prioritizes unhealthy live status over an earlier verification', async () => {
+    mockFetch(json(deploymentReceipt({
+      status: 'verified', canDeploy: false, activeRevision: revision,
+      diagnostics: { health: 'unhealthy', checkedAt: '2026-12-25T12:30:00Z', repair: 'enabled', alert: 'unhealthy' },
+    })))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+    expect(await screen.findByText('Check active revision health')).toBeInTheDocument()
+    expect(screen.queryByText(/No further action/i)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).not.toBeInTheDocument()
+  })
+
+  it('rejects invalid optional diagnostics', async () => {
+    mockFetch(json({ ...deploymentReceipt(), diagnostics: { health: 'mostly-fine' } }))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('invalid local execution receipt')
+  })
+
+  it.each([
+    ['inventory_clock_skew', /sync the guest clock/i],
+    ['inventory_unavailable', /restore inventory reporting/i],
+    ['admission_hold', /resolve the hold/i],
+  ])('blocks deploy for %s and gives a human next step', async (reason, guidance) => {
+    mockFetch(json(deploymentReceipt({ reason })))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    expect(await screen.findByText(guidance)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Refresh execution status' })).toBeInTheDocument()
+  })
+
+  it('announces meaningful state without including changing timestamps', async () => {
+    const diagnostics = { health: 'healthy' as const, checkedAt: '2026-12-25T12:30:00Z', repair: 'enabled' as const, alert: 'none' as const }
+    mockFetch(
+      json(deploymentReceipt({ activeRevision: revision, diagnostics })),
+      json(deploymentReceipt({ activeRevision: revision, observedAt: '2026-12-25T12:31:00Z', diagnostics: { ...diagnostics, checkedAt: '2026-12-25T12:31:00Z' } })),
+    )
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    await screen.findByText('Shared local executor')
+    expect(screen.getByRole('status')).toHaveTextContent('Execution status: Ready. Active revision 33333333.')
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh execution status' }))
+    expect(await within(screen.getByRole('region', { name: 'Active revision' })).findByText(/Dec 25.*12:31.*UTC/i)).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Execution status: Ready. Active revision 33333333.')
+    expect(screen.getByRole('status')).not.toHaveTextContent('12:31')
   })
 })
 

@@ -424,7 +424,7 @@ describe('GuidedLaunch', () => {
 
     expect(await screen.findByText('Shared local executor')).toBeInTheDocument()
     expect(apiCalls(fetch)[3][0]).toBe(`/api/v1/launch/reviews/${exactReview.id}/deployment`)
-    expect(screen.getByText(/Execution is separate from the simulation/i)).toBeInTheDocument()
+    expect(screen.getByText(/This step runs on the local guest. It requires a grant for this review/i)).toBeInTheDocument()
   })
 
   it('keeps a recovered review usable when status recovery fails', async () => {

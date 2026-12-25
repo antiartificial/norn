@@ -22,15 +22,27 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
   const [confirming, setConfirming] = useState<LocalDeploymentAction | null>(null)
   const [failure, setFailure] = useState<FailedAttempt | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [announcement, setAnnouncement] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const requestSequence = useRef(0)
   const pendingRef = useRef(false)
+  const announcedState = useRef<string | null>(null)
 
   useEffect(() => {
     pendingRef.current = false
+    announcedState.current = null
+    setAnnouncement(null)
     void refresh()
     return () => { requestSequence.current++ }
   }, [reviewId, digest, revision])
+
+  useEffect(() => {
+    if (!receipt) return
+    const signature = announcementSignature(receipt)
+    if (signature === announcedState.current) return
+    announcedState.current = signature
+    setAnnouncement(executionAnnouncement(receipt))
+  }, [receipt])
 
   useEffect(() => {
     if (receipt?.status !== 'running') return
@@ -84,7 +96,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
 
   async function execute(action: LocalDeploymentAction, retryIntent?: DurableIntent) {
     if (!receipt || pendingRef.current || error || (failure && !retryIntent)) return
-    if (!retryIntent && ((action === 'deploy' && !receipt.canDeploy) || (action === 'recover' && !receipt.canRecover))) return
+    if (!retryIntent && ((action === 'deploy' && (!receipt.canDeploy || isDeployBlocked(receipt))) || (action === 'recover' && !receipt.canRecover))) return
     const before = receipt
     const intent = retryIntent ?? durableIntent(`launch-review:${reviewId}:local-execution:${action}`, {
       reviewId,
@@ -134,43 +146,72 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
     }
   }
 
-  const canDeploy = Boolean(receipt?.canDeploy && !error && !failure)
+  const canDeploy = Boolean(receipt?.canDeploy && !isDeployBlocked(receipt) && !error && !failure)
   const canRecover = Boolean(receipt?.canRecover && !error && !failure)
+  const primaryAction = canRecover ? 'recover' : canDeploy ? 'deploy' : null
 
   return <section className="guided-launch-section" aria-labelledby="guided-local-execution-title">
-    <div className="guided-launch-step"><span>5</span><div><strong id="guided-local-execution-title">Local execution</strong><p>Execution is separate from the simulation. It requires an exact operator-provisioned grant for this review and local guest.</p></div></div>
+    <div className="guided-launch-step"><span>5</span><div><strong id="guided-local-execution-title">Local execution</strong><p>This step runs on the local guest. It requires a grant for this review.</p></div></div>
     {loading && !receipt && <p className="guided-launch-empty" role="status">Checking the local execution grant…</p>}
     {missing && <div className="guided-launch-notice" role="status">No local execution grant exists for this rehearsed review.</div>}
-    {receipt && <article className="guided-launch-approval-card">
-      <header><strong>Shared local executor</strong><span>{receipt.status}</span></header>
-      <p>Only the original requester can read or use this exact, expiring grant. Nothing runs until you confirm an action.</p>
-      <dl>
-        <div><dt>Review</dt><dd>{receipt.reviewId}</dd></div>
-        <div><dt>Revision</dt><dd><code>{receipt.revision}</code></dd></div>
-        <div><dt>Artifact</dt><dd><code>{receipt.artifact}</code></dd></div>
-        <div><dt>Target</dt><dd>{receipt.target}</dd></div>
-        <div><dt>Operation</dt><dd>{receipt.operationId}</dd></div>
-        <div><dt>Active revision</dt><dd><code>{receipt.activeRevision || 'Not observed'}</code></dd></div>
-        <div><dt>Observed</dt><dd>{receipt.observedAt ? <time dateTime={receipt.observedAt}>{receipt.observedAt}</time> : 'Not observed'}</dd></div>
-        <div><dt>Reason</dt><dd>{receipt.reason || 'None'}</dd></div>
-      </dl>
-      <div className="guided-launch-actions">
-        {canDeploy && <Button type="button" size="sm" variant="primary" disabled={pending !== null} onClick={() => setConfirming('deploy')}>Deploy to local guest</Button>}
-        {canRecover && <Button type="button" size="sm" variant="danger" disabled={pending !== null} onClick={() => setConfirming('recover')}>Recover local guest</Button>}
+    {receipt && <article className="guided-launch-approval-card guided-local-deployment">
+      <header>
+        <div><strong>Shared local executor</strong><small>Local guest only</small></div>
+        <span className={`guided-local-status is-${receipt.status}`}>{receipt.status}</span>
+      </header>
+      <div className="guided-local-revisions">
+        <section aria-label="Active revision">
+          <span>Active</span>
+          <strong>{receipt.activeRevision ? shortRevision(receipt.activeRevision) : 'Not observed'}</strong>
+          <small>{activeHealthLabel(receipt)}</small>
+          <small>Repair: {repairLabel(receipt)}</small>
+        </section>
+        <section aria-label="Candidate revision">
+          <span>Candidate</span>
+          <strong>{shortRevision(receipt.revision)}</strong>
+          <small>{receipt.activeRevision === receipt.revision ? 'Matches active revision' : 'Awaiting local execution'}</small>
+        </section>
+      </div>
+      <div className={`guided-local-guidance${isDeployBlocked(receipt) ? ' is-blocked' : ''}`} role="note">
+        <strong>{guidanceTitle(receipt)}</strong>
+        <span>{nextRecoveryAction(receipt)}</span>
+      </div>
+      <div className="guided-launch-actions guided-local-actions">
+        {primaryAction === 'deploy' && <Button type="button" size="sm" variant="primary" disabled={pending !== null} onClick={() => setConfirming('deploy')}>Deploy to local guest</Button>}
+        {primaryAction === 'recover' && <Button type="button" size="sm" variant="danger" disabled={pending !== null} onClick={() => setConfirming('recover')}>Recover local guest</Button>}
         <Button type="button" size="sm" loading={pending === 'refresh'} disabled={pending !== null} onClick={() => void refresh()}>Refresh execution status</Button>
       </div>
-      <div className="guided-launch-notice" role="note">{nextRecoveryAction(receipt)}</div>
-      {receipt.timeline.length > 0 && <section aria-labelledby="guided-local-history-title">
-        <h4 id="guided-local-history-title">Execution history</h4>
-        <p>Historical observations for this revision. History never starts an operation.</p>
-        <ol>
-          {receipt.timeline.map((item, index) => <li key={`${item.operationId}:${item.observedAt}:${index}`}>
-            <strong>{item.stage}</strong> · <time dateTime={item.observedAt}>{item.observedAt}</time><br />
-            <code>{item.operationId}</code>{item.reason ? ` · ${item.reason}` : ''}
-          </li>)}
-        </ol>
+      <details className="guided-local-details">
+        <summary>Technical details</summary>
+        <dl>
+          <div><dt>Review</dt><dd><code>{receipt.reviewId}</code></dd></div>
+          <div><dt>Candidate</dt><dd><code>{receipt.revision}</code></dd></div>
+          <div><dt>Artifact</dt><dd><code>{receipt.artifact}</code></dd></div>
+          <div><dt>Target</dt><dd>{receipt.target}</dd></div>
+          <div><dt>Operation</dt><dd><code>{receipt.operationId}</code></dd></div>
+          <div><dt>Active</dt><dd><code>{receipt.activeRevision || 'Not observed'}</code></dd></div>
+          <div><dt>Repair</dt><dd>{repairLabel(receipt)}</dd></div>
+          <div><dt>Health checked</dt><dd>{receipt.diagnostics?.checkedAt ? <time dateTime={receipt.diagnostics.checkedAt}>{formatCheckedAt(receipt.diagnostics.checkedAt)}</time> : 'Not reported'}</dd></div>
+          <div><dt>Historical checkpoint</dt><dd>{receipt.observedAt ? <time dateTime={receipt.observedAt}>{receipt.observedAt}</time> : 'Not observed'}</dd></div>
+          <div><dt>Reason</dt><dd>{humanReason(receipt.reason)}</dd></div>
+        </dl>
+        <p>Health applies to the active revision. The historical checkpoint records an execution observation and is not a current health check.</p>
+      </details>
+      {receipt.timeline.length > 0 && <section className="guided-local-history" aria-labelledby="guided-local-history-title">
+        <div><h4 id="guided-local-history-title">Execution history</h4><span>{receipt.timeline.length}</span></div>
+        <details>
+          <summary>Show historical checkpoints</summary>
+          <ol>
+            {receipt.timeline.map((item, index) => <li key={`${item.operationId}:${item.observedAt}:${index}`}>
+              <div><strong>{statusLabel(item.stage)}</strong><time dateTime={item.observedAt}>{formatCheckedAt(item.observedAt)}</time></div>
+              <code>{item.operationId}</code>
+              {item.reason && <span>{humanReason(item.reason)}</span>}
+            </li>)}
+          </ol>
+        </details>
       </section>}
     </article>}
+    {announcement && <div className="guided-local-announcement" role="status">{announcement}</div>}
     {notice && <div className="guided-launch-notice" role="status">{notice}</div>}
     {failure && <div className="guided-launch-error" role="alert"><span>{failure.message}</span>{failure.kind === 'retryable' && <Button type="button" size="sm" disabled={pending !== null} onClick={() => void execute(failure.action, failure.intent)}>Retry same attempt</Button>}</div>}
     {error && <div className="guided-launch-error" role="alert">{error}</div>}
@@ -188,13 +229,101 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
 }
 
 function nextRecoveryAction(receipt: LocalDeploymentReceipt): string {
+  if (receipt.reason === 'inventory_clock_skew') return 'The guest clock is ahead. Sync the guest clock, then refresh execution status.'
+  if (receipt.reason === 'inventory_unavailable') return 'Guest inventory is unavailable. Restore inventory reporting, then refresh execution status.'
+  if (receipt.reason === 'admission_hold') return 'An admission hold blocks deployment. Resolve the hold, then refresh execution status.'
   if (receipt.canRecover) return 'Review the last attempt, then confirm recovery to reconcile the guest with its saved state.'
   if (receipt.status === 'running') return 'Verification is in progress. This view refreshes automatically.'
+  if (healthHold(receipt)) return 'Check the active worker, then refresh status before continuing.'
   if (receipt.status === 'verified') return 'Deployment verified. No further action is needed.'
   if (receipt.canDeploy) return receipt.status === 'rolled-back'
     ? 'The previous revision is active. Review the failure before trying again.'
     : 'Review the revision and artifact before confirming deployment.'
   return 'Refresh status after the operator resolves the hold.'
+}
+
+const deployBlockingReasons = new Set(['inventory_clock_skew', 'inventory_unavailable', 'admission_hold'])
+
+function healthHold(receipt: LocalDeploymentReceipt): boolean {
+  return receipt.diagnostics?.health === 'unhealthy' || receipt.diagnostics?.health === 'unknown'
+}
+
+function isDeployBlocked(receipt: LocalDeploymentReceipt): boolean {
+  return healthHold(receipt) || deployBlockingReasons.has(receipt.reason)
+}
+
+function guidanceTitle(receipt: LocalDeploymentReceipt): string {
+  if (receipt.reason === 'inventory_clock_skew') return 'Guest clock needs attention'
+  if (receipt.reason === 'inventory_unavailable') return 'Inventory is unavailable'
+  if (receipt.reason === 'admission_hold') return 'Deployment is on hold'
+  if (receipt.canRecover) return 'Recovery is available'
+  if (receipt.status === 'running') return 'Deployment is running'
+  if (healthHold(receipt)) return 'Check active revision health'
+  if (receipt.status === 'verified') return 'Active revision verified'
+  if (receipt.canDeploy) return 'Ready for confirmation'
+  return 'Operator action required'
+}
+
+function activeHealthLabel(receipt: LocalDeploymentReceipt): string {
+  const health = receipt.diagnostics?.health
+  const checked = receipt.diagnostics?.checkedAt
+  if (!health) return 'Health not reported'
+  return `${statusLabel(health)}${checked ? ` · ${formatCheckedAt(checked)}` : ''}`
+}
+
+function repairLabel(receipt: LocalDeploymentReceipt): string {
+  const repair = receipt.diagnostics?.repair
+  return repair ? statusLabel(repair) : 'Not reported'
+}
+
+function formatCheckedAt(value: string): string {
+  return new Intl.DateTimeFormat('en', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'UTC',
+    timeZoneName: 'short',
+  }).format(new Date(value))
+}
+
+function shortRevision(value: string): string {
+  return value.slice(0, 8)
+}
+
+function statusLabel(value: string): string {
+  return value.replaceAll('-', ' ').replace(/(^|\s)\S/g, character => character.toUpperCase())
+}
+
+function humanReason(reason: string): string {
+  if (!reason) return 'None reported'
+  const labels: Record<string, string> = {
+    inventory_clock_skew: 'Guest clock is ahead',
+    inventory_unavailable: 'Guest inventory is unavailable',
+    admission_hold: 'Admission hold',
+    transport_lost: 'Connection was interrupted',
+  }
+  return labels[reason] ?? statusLabel(reason.replaceAll('_', ' '))
+}
+
+function announcementSignature(receipt: LocalDeploymentReceipt): string {
+  return [
+    receipt.status,
+    receipt.operationId,
+    receipt.activeRevision,
+    receipt.reason,
+    receipt.canDeploy,
+    receipt.canRecover,
+    receipt.diagnostics?.health ?? '',
+    receipt.diagnostics?.repair ?? '',
+    receipt.diagnostics?.alert ?? '',
+  ].join('|')
+}
+
+function executionAnnouncement(receipt: LocalDeploymentReceipt): string {
+  const active = receipt.activeRevision ? ` Active revision ${shortRevision(receipt.activeRevision)}.` : ''
+  return `Execution status: ${statusLabel(receipt.status)}.${active}`
 }
 
 function changedAfterAttempt(before: LocalDeploymentReceipt, after: LocalDeploymentReceipt): boolean {

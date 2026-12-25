@@ -20,10 +20,18 @@ it.runIf(file)('deploys the baseline or retries the rolled-back local candidate'
     const caps = await apiFetch('/api/v1/capabilities')
     expect(caps.features).toContain('launch-executor-local-v1')
     render(<GuidedLaunch initialReviewId={review} executorEnabled />)
+    if (mode === 'paused' || mode === 'paused-verified') {
+      if (mode === 'paused-verified') expect(await screen.findByText('verified', {selector: 'header span'}, {timeout: 10000})).toBeTruthy()
+      expect(screen.queryByText(/No further action/i)).toBeNull()
+      if (mode === 'paused-verified') expect(screen.getByText('Check active revision health')).toBeTruthy()
+      await screen.findByText(/^Unhealthy/i, {selector: 'small'}, {timeout: 10000})
+      expect(screen.queryByRole('button', {name: 'Deploy to local guest'})).toBeNull()
+      return
+    }
     if (mode === 'reopen') {
       const history = await screen.findByRole('heading', { name: 'Execution history' }, { timeout: 10000 })
-      expect(history.parentElement.textContent).toContain('interrupted_attempt')
-      expect(history.parentElement.textContent).toContain('worker_canary_failed')
+      expect(history.closest("section").textContent).toContain('Interrupted Attempt')
+      expect(history.closest("section").textContent).toContain('Worker Canary Failed')
       expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).toBeNull()
       expect(screen.getByText(/Deployment verified. No further action/i)).toBeTruthy()
       return
