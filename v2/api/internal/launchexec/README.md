@@ -136,3 +136,27 @@ effects. Real workers would need fencing before processing shared work.
 The latest 32 revision events are historical. Use current action flags to
 decide what can be confirmed. A past verifying event can remain visible
 while the executor waits for recovery.
+
+## Verify worker exclusivity
+
+In the shared guest, readiness probes can succeed for both workers. Real
+fixture work uses a separate command. During the interruption above, run
+the following inside the guest for each exact worker name listed by
+`nerdctl --namespace norn-lab-shared ps`.
+
+```sh
+sudo nerdctl --namespace norn-lab-shared exec "$worker" /workload work
+```
+
+Only the baseline may return its revision while verification is pending.
+The interrupted candidate must exit unsuccessfully. After promotion only
+the new worker may succeed. The worker holds a shared lock for the entire
+simulated action. The executor transfers the owner under an exclusive
+lock after recording verification and before retiring the old pair.
+For a timeout drill, hold a shared lock on fence/lock for 30 seconds
+before a first deployment. The 25-second guest deadline should put the
+attempt on hold. Release the lock, reconcile and check only one start.
+
+This fence covers the cooperative fixture on a single guest. External
+queues, databases and multiple hosts need their own enforcement at the
+point of work. A successful container health check cannot prove that.

@@ -28,6 +28,7 @@ import (
 	"norn/v2/api/internal/launchcheckpoint"
 	"norn/v2/api/internal/launchcontainer"
 	"norn/v2/api/internal/launchexec"
+	"norn/v2/api/internal/launchfence"
 	"norn/v2/api/internal/launchroute"
 )
 
@@ -35,7 +36,7 @@ const (
 	namespace       = "norn-lab-shared"
 	checkpointApp   = "orders"
 	maxRequestBytes = 4096
-	requestTimeout  = 2 * time.Minute
+	requestTimeout  = 25 * time.Second
 	healthTimeout   = 3 * time.Second
 )
 
@@ -157,6 +158,9 @@ func (d *daemon) serveRun(w http.ResponseWriter, request *http.Request) {
 	switch input.Action {
 	case "status":
 		state, err = launchcheckpoint.Read(d.dir, checkpointApp)
+		if err == nil && !d.ownsWork(state) {
+			state.Stage = "attention"
+		}
 	case "deploy":
 		if !validBoundRequest(input) {
 			writeError(w, http.StatusBadRequest, "request_invalid")
@@ -186,10 +190,21 @@ func (d *daemon) serveRun(w http.ResponseWriter, request *http.Request) {
 
 var errConflict = errors.New("execution conflict")
 
+func (d *daemon) ownsWork(state launchcheckpoint.State) bool {
+	if d.runner.Authorize == nil {
+		return true
+	}
+	owner, err := launchfence.Owner(d.dir)
+	return err == nil && owner == state.Active.Worker
+}
+
 func (d *daemon) deploy(ctx context.Context, input runRequest) (launchcheckpoint.State, error) {
 	current, err := launchcheckpoint.Read(d.dir, checkpointApp)
 	if err != nil {
 		return launchcheckpoint.State{}, err
+	}
+	if !d.ownsWork(current) {
+		return launchcheckpoint.State{}, errConflict
 	}
 	candidate := targetFor(input)
 	if current.Active == candidate && current.Pending == (launchcheckpoint.Target{}) {
@@ -220,7 +235,7 @@ func (d *daemon) deploy(ctx context.Context, input runRequest) (launchcheckpoint
 	if readErr != nil {
 		return launchcheckpoint.State{}, errors.Join(runErr, readErr)
 	}
-	if state.Retiring != (launchcheckpoint.Target{}) {
+	if !d.ownsWork(state) || state.Retiring != (launchcheckpoint.Target{}) {
 		return launchcheckpoint.State{}, errors.New("cleanup incomplete")
 	}
 	if runErr != nil && !d.terminalStateFor(state, candidate.OperationID) {
@@ -247,7 +262,10 @@ func (d *daemon) recover(ctx context.Context, input runRequest) (launchcheckpoin
 	if readErr != nil {
 		return launchcheckpoint.State{}, errors.Join(recoverErr, readErr)
 	}
-	if recoverErr != nil && !d.terminalStateFor(state, bound.OperationID) {
+	if !d.ownsWork(state) || state.Retiring != (launchcheckpoint.Target{}) {
+		return launchcheckpoint.State{}, errors.New("work handoff incomplete")
+	}
+	if recoverErr != nil && !(state.Stage == "rolled-back" || state.Stage == "blocked" || state.Stage == "attention") {
 		return launchcheckpoint.State{}, recoverErr
 	}
 	return state, nil
@@ -369,6 +387,13 @@ func (d *daemon) serveHealth(w http.ResponseWriter, request *http.Request) {
 	if err != nil || workerRevision != state.Active.Revision {
 		writeError(w, http.StatusServiceUnavailable, "active_worker_unavailable")
 		return
+	}
+	if rt, ok := d.runtime.(launchcontainer.Runtime); ok && rt.FenceDir != "" {
+		rev, err := rt.ProbeWork(ctx, state.Active.Worker)
+		if err != nil || rev != state.Active.Revision {
+			writeError(w, http.StatusServiceUnavailable, "worker_fenced")
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -577,7 +602,21 @@ func run(ctx context.Context, dir, failCanaryOnce string) error {
 		return err
 	}
 	defer route.Close()
-	d := newDaemon(dir, launchcontainer.Runtime{Namespace: namespace}, route, failCanaryOnce)
+	if err := launchfence.Init(dir); err != nil {
+		return err
+	}
+	rt := launchcontainer.Runtime{Namespace: namespace, FenceDir: filepath.Join(dir, "fence")}
+	d := newDaemon(dir, rt, route, failCanaryOnce)
+	d.runner.Authorize = func(ctx context.Context, t launchcheckpoint.Target) error {
+		if err := launchfence.Set(ctx, dir, t.Worker); err != nil {
+			return err
+		}
+		rev, err := rt.ProbeWork(ctx, t.Worker)
+		if err != nil || rev != t.Revision {
+			return errors.New("active worker did not accept work")
+		}
+		return nil
+	}
 	startupCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	err = reconcileOnStart(startupCtx, d)
 	cancel()
@@ -597,7 +636,7 @@ func run(ctx context.Context, dir, failCanaryOnce string) error {
 		Handler:           d.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       requestTimeout + 5*time.Second,
-		WriteTimeout:      requestTimeout + 5*time.Second,
+		WriteTimeout:      requestTimeout + 35*time.Second,
 		IdleTimeout:       15 * time.Second,
 		MaxHeaderBytes:    8 << 10,
 	}

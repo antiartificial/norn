@@ -112,8 +112,109 @@ func TestStartWorkerHasNoNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := runner.commands[0].args
-	if !containsSequence(args, "--net", "none") || contains(args, "--publish") {
+	if !containsSequence(args, "--net", "none") || contains(args, "--publish") || contains(args, "--mount") || containsPrefix(args, "NORN_WORKER_ID=") {
 		t.Fatalf("worker arguments = %q", args)
+	}
+}
+
+func TestStartWorkerMountsConfiguredFenceAndSetsValidatedID(t *testing.T) {
+	runner := &fakeCommandRunner{}
+	useFakeRunner(t, runner)
+	fenceDir := mountedFence(t)
+	name := testNamespace + "-orders-worker"
+
+	err := (Runtime{Namespace: testNamespace, FenceDir: fenceDir}).Start(context.Background(), name, testRevision, "worker", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := runner.commands[0].args
+	if !containsSequence(args, "--mount", "type=bind,src="+fenceDir+",dst=/fence,ro") {
+		t.Fatalf("worker arguments do not contain read-only fence mount: %q", args)
+	}
+	if !containsSequence(args, "--env", "NORN_WORKER_ID="+name) {
+		t.Fatalf("worker arguments do not contain worker ID: %q", args)
+	}
+}
+
+func TestConfiguredFenceDoesNotChangeEndpointArguments(t *testing.T) {
+	runner := &fakeCommandRunner{}
+	useFakeRunner(t, runner)
+	runtime := Runtime{Namespace: testNamespace, FenceDir: mountedFence(t)}
+
+	if err := runtime.Start(context.Background(), testNamespace+"-orders-endpoint", testRevision, "endpoint", "", 23456); err != nil {
+		t.Fatal(err)
+	}
+	args := runner.commands[0].args
+	if contains(args, "--mount") || containsPrefix(args, "NORN_WORKER_ID=") {
+		t.Fatalf("endpoint arguments = %q", args)
+	}
+}
+
+func TestProbeWorkRequiresConfiguredFenceAndOwnedName(t *testing.T) {
+	tests := []struct {
+		name    string
+		runtime Runtime
+		worker  string
+	}{
+		{name: "unconfigured", runtime: Runtime{Namespace: testNamespace}, worker: testNamespace + "-orders-worker"},
+		{name: "unowned", runtime: Runtime{Namespace: testNamespace, FenceDir: mountedFence(t)}, worker: "norn-lab-other-orders-worker"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runner := &fakeCommandRunner{}
+			useFakeRunner(t, runner)
+			if _, err := test.runtime.ProbeWork(context.Background(), test.worker); err == nil {
+				t.Fatal("expected validation error")
+			}
+			if len(runner.commands) != 0 {
+				t.Fatalf("ran commands: %#v", runner.commands)
+			}
+		})
+	}
+}
+
+func TestProbeWorkUsesFixedCommand(t *testing.T) {
+	runner := &fakeCommandRunner{outputs: [][]byte{[]byte("completed\n")}}
+	useFakeRunner(t, runner)
+	name := testNamespace + "-orders-worker"
+	runtime := Runtime{Namespace: testNamespace, FenceDir: mountedFence(t)}
+
+	result, err := runtime.ProbeWork(context.Background(), name)
+	if err != nil || result != "completed" {
+		t.Fatalf("result = %q, error = %v", result, err)
+	}
+	want := recordedCommand{name: "sudo", args: []string{
+		"-n", "nerdctl", "--namespace", testNamespace, "exec", name, "/workload", "work",
+	}}
+	if len(runner.commands) != 1 || !reflect.DeepEqual(runner.commands[0], want) {
+		t.Fatalf("command = %#v, want %#v", runner.commands, want)
+	}
+}
+
+func TestUnsafeFenceDirectoriesNeverRunCommand(t *testing.T) {
+	privateDir := t.TempDir()
+	publicDir := filepath.Join(privateDir, "public")
+	if err := os.Mkdir(publicDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(publicDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(privateDir, "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []string{"relative", privateDir + string(os.PathSeparator) + ".." + string(os.PathSeparator) + filepath.Base(privateDir), privateDir + ",readonly", publicDir, file}
+	for _, fenceDir := range tests {
+		runner := &fakeCommandRunner{}
+		useFakeRunner(t, runner)
+		runtime := Runtime{Namespace: testNamespace, FenceDir: fenceDir}
+		if err := runtime.Start(context.Background(), testNamespace+"-orders-worker", testRevision, "worker", "", 0); err == nil {
+			t.Fatalf("FenceDir %q: expected validation error", fenceDir)
+		}
+		if len(runner.commands) != 0 {
+			t.Fatalf("FenceDir %q ran commands: %#v", fenceDir, runner.commands)
+		}
 	}
 }
 
@@ -208,10 +309,35 @@ func containsSequence(items []string, first, second string) bool {
 	return false
 }
 
+func containsPrefix(items []string, want string) bool {
+	for _, item := range items {
+		if strings.HasPrefix(item, want) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestNativeImageEnvelope(t *testing.T) {
 	const digest = "sha256:982f9f9e988609378c098cf99fefd5f93b1faa1dc0ee7f017ca6a60bce760c0e"
 	got, err := manifestDigest([]byte(`[{"Image":{"Target":{"digest":"` + digest + `"}}}]`))
 	if err != nil || got != digest {
 		t.Fatalf("native inspection %s %v", got, err)
 	}
+}
+
+func mountedFence(t *testing.T) string {
+	t.Helper()
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(parent, "fence")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

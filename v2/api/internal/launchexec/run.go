@@ -20,10 +20,20 @@ type Route interface {
 	Promote(context.Context, int, string) error
 }
 type Runner struct {
+	// Authorize transfers work permission only after the durable promotion.
+	// Probing a candidate never grants it permission to process work.
+	Authorize      func(context.Context, cp.Target) error
 	RetirePrevious bool
 	Dir, App       string
 	Runtime        Runtime
 	Route          Route
+}
+
+func (r Runner) authorize(ctx context.Context, t cp.Target) error {
+	if r.Authorize != nil {
+		return r.Authorize(ctx, t)
+	}
+	return nil
 }
 
 func (r Runner) verify(ctx context.Context, t cp.Target) error {
@@ -38,7 +48,7 @@ func (r Runner) verify(ctx context.Context, t cp.Target) error {
 			return errors.New("endpoint verification failed")
 		}
 	}
-	return nil
+	return r.authorize(ctx, t)
 }
 
 func (r Runner) save(ctx context.Context, a, p cp.Target, stage, reason string) error {
@@ -163,6 +173,9 @@ func (r Runner) Run(ctx context.Context, p cp.Target, fault string) error {
 			}
 		}
 		if e = r.transition(ctx, p, cp.Target{}, a, p, "verified", "", 0); e != nil {
+			return e
+		}
+		if e = r.authorize(ctx, p); e != nil {
 			return e
 		}
 		if r.RetirePrevious {
