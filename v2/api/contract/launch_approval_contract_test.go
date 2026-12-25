@@ -60,7 +60,7 @@ func TestLaunchApprovalRequestAndReceiptSchemas(t *testing.T) {
 		t.Error("LaunchReviewActionRequest must reject unknown fields")
 	}
 	assertLaunchRequiredFields(t, "LaunchReviewActionRequest", request, []string{"action", "digest"})
-	assertLaunchEnum(t, "LaunchReviewActionRequest.action", request["properties"].(map[string]interface{})["action"].(map[string]interface{})["enum"], []string{"request", "approve", "reject", "submit"})
+	assertLaunchEnum(t, "LaunchReviewActionRequest.action", request["properties"].(map[string]interface{})["action"].(map[string]interface{})["enum"], []string{"request", "approve", "reject", "submit", "cancel"})
 
 	receipt := schemas["LaunchReviewReceipt"].(map[string]interface{})
 	if receipt["additionalProperties"] != false {
@@ -68,7 +68,7 @@ func TestLaunchApprovalRequestAndReceiptSchemas(t *testing.T) {
 	}
 	assertLaunchRequiredFields(t, "LaunchReviewReceipt", receipt, []string{"reviewId", "digest", "status", "requester", "updatedAt"})
 	properties := receipt["properties"].(map[string]interface{})
-	assertLaunchEnum(t, "LaunchReviewReceipt.status", properties["status"].(map[string]interface{})["enum"], []string{"pending", "approved", "rejected", "rehearsed"})
+	assertLaunchEnum(t, "LaunchReviewReceipt.status", properties["status"].(map[string]interface{})["enum"], []string{"pending", "approved", "rejected", "rehearsed", "cancelled"})
 	if properties["updatedAt"].(map[string]interface{})["format"] != "date-time" {
 		t.Error("LaunchReviewReceipt.updatedAt must use the RFC3339 date-time format")
 	}

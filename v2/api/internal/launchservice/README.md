@@ -87,3 +87,52 @@ authenticated test requests through a fresh router for each transition,
 checks isolation and retries, verifies a mixed service and worker, interrupts
 the candidate, exercises failure and recovery, then verifies the candidate.
 Use a new private lab directory for each independent rehearsal series.
+
+## Recover an interrupted review
+
+Use GET /api/v1/launch/reviews to find up to 100 recent reviews for the
+current operator, newest first. This index never grants another operator's
+access, including when the caller is an administrator. Resume older reviews
+directly by ID. A draft has no approval receipt. An unavailable record needs
+investigation before any retry.
+
+Read the pinned plan and current status before sending a new action. If a
+reply was lost, reuse the exact request and original idempotency key. Compare
+the returned review ID and digest to the open plan. An earlier replay can
+return the original receipt, so reload current status before continuing.
+The original requester can cancel pending or approved work by posting the
+cancel action with the review digest and a new key. Cancellation is final
+for that review and does not roll back an existing operation. Once rehearsed,
+inspect the operation ID and latest rehearsal before considering a new run.
+
+## Find reviews and decisions
+
+With guided-launch-v1 enabled, Apps shows the current operator's recent
+reviews. A review can exist before the application has ever been deployed.
+Select a row to resume its exact plan. If the service cannot confirm its
+status, restore connectivity and check again before changing anything.
+
+GET /api/v1/launch/inbox is for independent administrators. It returns
+pending work from other configured operators only. Open the pinned plan,
+inspect its revision, workload selection and findings, then approve or reject.
+A different token mapped to the same human cannot approve their own review.
+
+GET /api/v1/launch/reviews/{id}/history returns the last 100 simulation
+results for the rehearsed operation, newest first. The owner or an authorized
+administrator can inspect the timeline. Each active revision describes the
+local checkpoint at observation time. Check the actual deployment timeline
+separately before drawing conclusions about running workloads.
+
+## Diagnose an interrupted simulation
+
+GET /api/v1/launch/reviews/{id}/diagnostics returns the review owner's
+latest saved simulation summary. Compare revision with activeRevision and
+check observedAt before retrying. The summary includes controlled signal
+counts and a suggested next action. It omits free-form events, source
+contents, workload names and raw errors. An unavailable checkpoint requires
+inspection before a new mutation.
+
+A simulation cannot establish current service health. For the separate
+container qualification procedure, see [disposable workload qualification](../launchexec/README.md).
+
+See [qualification and recovery decisions](QUALIFICATION.md) for operator guidance and outstanding release gates.

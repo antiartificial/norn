@@ -17,20 +17,23 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"norn/v2/api/internal/launchcontract"
 )
 
 const (
-	collectionPath  = "/api/v1/launch/reviews"
-	inputFileSuffix = ".input.json"
-	maxRequestBody  = 64 << 10
-	maxStoredBody   = 1 << 20
-	maxScopeLength  = 512
-	maxRefLength    = 256
-	maxMappings     = 128
-	maxWorkloads    = 128
+	collectionPath   = "/api/v1/launch/reviews"
+	inputFileSuffix  = ".input.json"
+	maxRequestBody   = 64 << 10
+	maxStoredBody    = 1 << 20
+	maxScopeLength   = 512
+	maxRefLength     = 256
+	maxMappings      = 128
+	maxWorkloads     = 128
+	maxListedReviews = 100
 )
 
 var (
@@ -488,6 +491,75 @@ func Load(dir, scope, id string) (Review, Request, error) {
 		return Review{}, Request{}, errors.New("stored launch review revision does not match review")
 	}
 	return review, input.Request, nil
+}
+
+// List returns the latest reviews belonging to scope, ordered newest first by
+// modification time. At most 100 reviews are returned. Files outside the
+// immutable review naming scheme, including interrupted-write temporaries, are
+// ignored.
+func List(dir, scope string) ([]Review, error) {
+	if err := validateScope(scope); err != nil {
+		return nil, err
+	}
+	h := &handler{dir: dir}
+	scopeDir := h.scopeDir(scope)
+	info, err := os.Lstat(scopeDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return []Review{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("invalid review scope directory")
+	}
+	entries, err := os.ReadDir(scopeDir)
+	if err != nil {
+		return nil, err
+	}
+
+	type candidate struct {
+		id      string
+		modTime time.Time
+	}
+	candidates := make([]candidate, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if filepath.Ext(name) != ".json" {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".json")
+		if !reviewIDPattern.MatchString(id) {
+			continue
+		}
+		entryInfo, err := os.Lstat(filepath.Join(scopeDir, name))
+		if err != nil {
+			return nil, err
+		}
+		if !entryInfo.Mode().IsRegular() {
+			return nil, errors.New("invalid review file")
+		}
+		candidates = append(candidates, candidate{id: id, modTime: entryInfo.ModTime()})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].modTime.Equal(candidates[j].modTime) {
+			return candidates[i].id < candidates[j].id
+		}
+		return candidates[i].modTime.After(candidates[j].modTime)
+	})
+	if len(candidates) > maxListedReviews {
+		candidates = candidates[:maxListedReviews]
+	}
+
+	reviews := make([]Review, 0, len(candidates))
+	for _, candidate := range candidates {
+		review, err := h.read(scope, candidate.id)
+		if err != nil {
+			return nil, err
+		}
+		reviews = append(reviews, review)
+	}
+	return reviews, nil
 }
 
 func (h *handler) readRequest(scope, id string) (storedRequest, error) {

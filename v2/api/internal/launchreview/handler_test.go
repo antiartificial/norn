@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	c "norn/v2/api/internal/launchcontract"
 )
@@ -129,6 +131,97 @@ func TestLoadRejectsTamperedOrMissingInputWhileGetStillWorks(t *testing.T) {
 			t.Fatalf("legacy GET status = %d, body = %s", response.Code, response.Body.String())
 		}
 	})
+}
+
+func TestListReturnsLatestScopedReviewsAndSkipsTemporaryFiles(t *testing.T) {
+	dir := t.TempDir()
+	h := &handler{dir: dir}
+	scopeDir := h.scopeDir("tenant")
+	if err := os.MkdirAll(scopeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Unix(1_700_000_000, 0)
+	for i := 0; i < maxListedReviews+2; i++ {
+		id := fmt.Sprintf("%032x", i+1)
+		writeReviewFixture(t, scopeDir, id, base.Add(time.Duration(i)*time.Second))
+	}
+	otherScopeDir := h.scopeDir("other-tenant")
+	if err := os.MkdirAll(otherScopeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeReviewFixture(t, otherScopeDir, strings.Repeat("f", 32), base.Add(24*time.Hour))
+	if err := os.WriteFile(filepath.Join(scopeDir, "."+strings.Repeat("d", 32)+".tmp"), []byte("incomplete"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scopeDir, strings.Repeat("e", 32)+inputFileSuffix), []byte("not a review"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	reviews, err := List(dir, "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reviews) != maxListedReviews {
+		t.Fatalf("List returned %d reviews, want %d", len(reviews), maxListedReviews)
+	}
+	if reviews[0].ID != fmt.Sprintf("%032x", maxListedReviews+2) || reviews[len(reviews)-1].ID != fmt.Sprintf("%032x", 3) {
+		t.Fatalf("unexpected capped order: first %q, last %q", reviews[0].ID, reviews[len(reviews)-1].ID)
+	}
+	for i := 1; i < len(reviews); i++ {
+		if reviews[i-1].ID <= reviews[i].ID {
+			t.Fatalf("reviews are not recent-first at %d: %q then %q", i, reviews[i-1].ID, reviews[i].ID)
+		}
+	}
+}
+
+func TestListUsesReviewIDToStabilizeEqualModificationTimes(t *testing.T) {
+	dir := t.TempDir()
+	h := &handler{dir: dir}
+	scopeDir := h.scopeDir("tenant")
+	if err := os.MkdirAll(scopeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	modTime := time.Unix(1_700_000_000, 0)
+	higherID := strings.Repeat("b", 32)
+	lowerID := strings.Repeat("a", 32)
+	writeReviewFixture(t, scopeDir, higherID, modTime)
+	writeReviewFixture(t, scopeDir, lowerID, modTime)
+
+	reviews, err := List(dir, "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reviews) != 2 || reviews[0].ID != lowerID || reviews[1].ID != higherID {
+		t.Fatalf("equal-time review order = %#v, want IDs in ascending order", reviews)
+	}
+}
+
+func TestListHandlesMissingScopeAndValidatesStoredReviews(t *testing.T) {
+	dir := t.TempDir()
+	reviews, err := List(dir, "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reviews == nil || len(reviews) != 0 {
+		t.Fatalf("missing scope returned %#v, want an empty list", reviews)
+	}
+	if _, err := List(dir, " bad-scope"); err == nil {
+		t.Fatal("List accepted an invalid scope")
+	}
+
+	h := &handler{dir: dir}
+	scopeDir := h.scopeDir("tenant")
+	if err := os.MkdirAll(scopeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 32)
+	if err := os.WriteFile(filepath.Join(scopeDir, id+".json"), []byte(`{"id":"tampered"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := List(dir, "tenant"); err == nil {
+		t.Fatal("List accepted an invalid stored review")
+	}
 }
 
 func TestReviewIsIsolatedByAuthorizedScope(t *testing.T) {
@@ -279,6 +372,31 @@ func createReview(t *testing.T, h http.Handler) Review {
 func decodeJSON(t *testing.T, response *httptest.ResponseRecorder, value any) {
 	t.Helper()
 	if err := json.NewDecoder(response.Body).Decode(value); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeReviewFixture(t *testing.T, dir, id string, modTime time.Time) {
+	t.Helper()
+	review := Review{
+		ID:         id,
+		Scenario:   scenario(c.Intent{Name: id}, resolvedRevision),
+		Candidates: []string{"web"},
+	}
+	digest, err := reviewDigest(review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	review.Digest = digest
+	encoded, err := json.Marshal(review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, id+".json")
+	if err := os.WriteFile(path, encoded, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, modTime, modTime); err != nil {
 		t.Fatal(err)
 	}
 }

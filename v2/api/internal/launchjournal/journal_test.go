@@ -1,14 +1,17 @@
 package launchjournal
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -147,14 +150,98 @@ func TestInterruptedTemporaryFileIsIgnored(t *testing.T) {
 	}
 }
 
+func TestAbruptProcessDeathReleasesLockAndPreservesState(t *testing.T) {
+	dir := t.TempDir()
+	setRevision(t, dir, "rev-1")
+	ready := filepath.Join(dir, "child-ready")
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLaunchJournalLockHolder$")
+	cmd.Env = append(os.Environ(),
+		"NORN_LAUNCH_JOURNAL_HELPER=1",
+		"NORN_LAUNCH_JOURNAL_DIR="+dir,
+		"NORN_LAUNCH_JOURNAL_READY="+ready,
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lock holder did not become ready; stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+		time.Sleep(lockRetry)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	called := false
+	if err := Update(ctx, dir, "toy-app", func(*State) error {
+		called = true
+		return nil
+	}); !errors.Is(err, context.DeadlineExceeded) || called {
+		t.Fatalf("contended update error = %v, callback called = %v", err, called)
+	}
+
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("abruptly killed lock holder exited successfully")
+	}
+
+	state, err := Read(dir, "toy-app")
+	if err != nil || state.ActiveRevision != "rev-1" {
+		t.Fatalf("abrupt death changed published state: %#v, %v", state, err)
+	}
+	if err := Update(context.Background(), dir, "toy-app", func(state *State) error {
+		state.ActiveRevision = "rev-2"
+		return nil
+	}); err != nil {
+		t.Fatalf("restart update: %v", err)
+	}
+	state, err = Read(dir, "toy-app")
+	if err != nil || state.ActiveRevision != "rev-2" {
+		t.Fatalf("state after restart = %#v, %v", state, err)
+	}
+}
+
+func TestLaunchJournalLockHolder(t *testing.T) {
+	if os.Getenv("NORN_LAUNCH_JOURNAL_HELPER") != "1" {
+		return
+	}
+	dir := os.Getenv("NORN_LAUNCH_JOURNAL_DIR")
+	ready := os.Getenv("NORN_LAUNCH_JOURNAL_READY")
+	if err := Update(context.Background(), dir, "toy-app", func(state *State) error {
+		if err := os.WriteFile(ready, []byte("ready"), 0o600); err != nil {
+			return err
+		}
+		state.ActiveRevision = "must-not-publish"
+		select {}
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMalformedAndOversizedStateFailClosed(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "toy-app.json")
-	if err := os.WriteFile(path, []byte(`{"activeRevision":`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Read(dir, "toy-app"); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("malformed read error = %v", err)
+	for _, input := range []string{`{"activeRevision":`, `null`, `[]`} {
+		if err := os.WriteFile(path, []byte(input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Read(dir, "toy-app"); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("input %q read error = %v", input, err)
+		}
 	}
 	called := false
 	if err := Update(context.Background(), dir, "toy-app", func(*State) error {
@@ -169,6 +256,32 @@ func TestMalformedAndOversizedStateFailClosed(t *testing.T) {
 	}
 	if _, err := Read(dir, "toy-app"); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("oversized read error = %v", err)
+	}
+}
+
+func TestAmbiguousAndNonRegularStateFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "toy-app.json")
+	duplicate := `{"activeRevision":"trusted","activeRevision":"shadowed"}`
+	if err := os.WriteFile(path, []byte(duplicate), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(dir, "toy-app"); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("duplicate-key read error = %v", err)
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	if _, err := Read(dir, "toy-app"); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("FIFO read error = %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
+		t.Fatalf("FIFO read blocked for %s", elapsed)
 	}
 }
 

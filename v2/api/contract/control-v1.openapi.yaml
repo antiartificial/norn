@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Norn Control Protocol
-  version: 1.8.0
+  version: 1.9.0
   description: Versioned contract for native and automated Norn control clients.
 servers:
   - url: /
@@ -9,6 +9,17 @@ security:
   - bearerAuth: []
 paths:
   /api/v1/launch/reviews:
+    get:
+      operationId: listLaunchReviews
+      description: Up to 100 recent local review summaries for the requesting operator only, newest reviews first. Clients must not poll this endpoint while its view is hidden. This read performs no automatic writes; use the existing review GET and actions endpoints to resume a review or make a decision.
+      responses:
+        '200':
+          description: Owner-scoped review history
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchReviewSummaryList' }
+        '403': {description: Operator required}
+        '503': {description: Review history unavailable}
     post:
       operationId: createLaunchReview
       description: Resolve an authorized Git revision and store a disabled, operator-scoped plan. Requires configured launch support.
@@ -48,6 +59,18 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/GuidedLaunchReview' }
         '422': {description: Cannot resolve or plan the requested source}
+  /api/v1/launch/inbox:
+    get:
+      operationId: listLaunchReviewInbox
+      description: Up to 100 pending local review summaries requested by other operators, newest reviews first. Available only to independent admins. Clients must not poll this endpoint while its view is hidden. This read performs no automatic writes; use the existing review GET and actions endpoints to resume a review or make a decision. It is unavailable when launch support is not configured.
+      responses:
+        '200':
+          description: Pending review inbox excluding the requesting admin's own reviews
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchReviewSummaryList' }
+        '403': {description: Independent admin required}
+        '503': {description: Launch support is not configured}
   /api/v1/launch/reviews/{id}:
     get:
       operationId: getLaunchReview
@@ -63,7 +86,7 @@ paths:
   /api/v1/launch/reviews/{id}/actions:
     post:
       operationId: actOnLaunchReview
-      description: API-write operators may request or submit their own review, while an independent admin may approve or reject it; self-approval is forbidden. Request, approval, and submit revalidate the digest-bound review. Submit performs only a dry-run rehearsal and is allowed only when the review environment is local; it never enqueues work, starts a runner, or deploys anything.
+      description: API-write operators may request or submit their own review. Only the original requester may cancel a pending or approved review. Cancellation is terminal. An independent admin may approve or reject it and self-approval is forbidden. Request, approval, and submit revalidate the digest-bound review. Submit performs only a dry-run rehearsal and is allowed only when the review environment is local; it never enqueues work, starts a runner, or deploys anything.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
@@ -123,6 +146,37 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/LaunchRehearsalResult' }
         '404': { description: No M3 local simulation has run for this review }
+  /api/v1/launch/reviews/{id}/history:
+    get:
+      operationId: listLaunchReviewHistory
+      description: Returns up to 100 local simulation results for the review's operation, newest first. Available only to the review owner or an independent admin. This read performs no writes, never observes deployed operations, and is unavailable when launch support is not configured.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Local simulation history for the review operation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchRehearsalHistory' }
+        '403': {description: Review owner or independent admin required}
+        '404': {description: Review or its operation was not found}
+        '503': {description: Launch support is not configured}
+  /api/v1/launch/reviews/{id}/diagnostics:
+    get:
+      operationId: getLaunchReviewDiagnostic
+      description: Returns a bounded summary of the owner's most recent local simulation. No live deployment or runtime data is queried.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Local observation and suggested recovery action
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchDiagnostic' }
+        '403': {description: Configured operator required}
+        '404': {description: No accessible simulation}
+        '409': {description: Unverified checkpoint or diagnostic}
+        '503': {description: Rehearsal state unavailable}
   /api/v1/capabilities:
     get:
       operationId: getCapabilities
@@ -2521,6 +2575,31 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Operation' }
   schemas:
+    LaunchReviewSummaryList:
+      type: object
+      additionalProperties: false
+      required: [reviews]
+      properties:
+        reviews:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/LaunchReviewSummary' }
+    LaunchReviewSummary:
+      type: object
+      additionalProperties: false
+      required: [reviewId, app, environment, revision, status]
+      properties:
+        reviewId: { type: string }
+        app: { type: string }
+        environment: { type: string }
+        revision: { type: string }
+        status: { type: string, enum: [draft, pending, approved, rejected, cancelled, rehearsed, unavailable] }
+        updatedAt: { type: string, format: date-time }
+        operationId: { type: string }
+        requester: { type: string }
+        rehearsalStatus: { type: string, enum: [verified, rolled-back, blocked, interrupted], description: Status from the latest local simulation result when present. }
+        activeRevision: { type: string, description: Active revision from the latest local simulation result when present; never evidence of a deployed operation. }
+        observedAt: { type: string, format: date-time, description: Observation time from the latest local simulation result when present. }
     GuidedLaunchReview:
       type: object
       required: [id, digest, scenario, candidates]
@@ -2534,7 +2613,7 @@ components:
       additionalProperties: false
       required: [action, digest]
       properties:
-        action: { type: string, enum: [request, approve, reject, submit] }
+        action: { type: string, enum: [request, approve, reject, submit, cancel] }
         digest: { type: string }
     LaunchReviewReceipt:
       type: object
@@ -2543,7 +2622,7 @@ components:
       properties:
         reviewId: { type: string }
         digest: { type: string }
-        status: { type: string, enum: [pending, approved, rejected, rehearsed] }
+        status: { type: string, enum: [pending, approved, rejected, rehearsed, cancelled] }
         requester: { type: string }
         decider: { type: string }
         operationId: { type: string }
@@ -2575,6 +2654,28 @@ components:
           type: array
           items: { type: string }
         updatedAt: { type: string, format: date-time }
+    LaunchDiagnostic:
+      type: object
+      required: [reviewId, operationId, revision, status, observedAt, next, simulation]
+      properties:
+        reviewId: { type: string }
+        operationId: { type: string }
+        revision: { type: string }
+        activeRevision: { type: string }
+        status: { type: string }
+        observedAt: { type: string, format: date-time }
+        next: { type: string }
+        simulation: { type: boolean, enum: [true] }
+        signals: { type: array, items: { type: string } }
+    LaunchRehearsalHistory:
+      type: object
+      additionalProperties: false
+      required: [results]
+      properties:
+        results:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/LaunchRehearsalResult' }
     LaunchRehearsalObservation:
       type: object
       additionalProperties: false

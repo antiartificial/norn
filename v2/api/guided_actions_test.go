@@ -61,6 +61,24 @@ func TestGuidedApproval(t *testing.T) {
 		t.Fatal(e)
 	}
 	item := url + "/" + rev.ID
+	history := func(token, scope string) []launchSummary {
+		t.Helper()
+		var result struct {
+			Reviews []launchSummary `json:"reviews"`
+		}
+		data := call(token, scope, url, "", "", true)
+		if err := json.Unmarshal(data, &result); err != nil || result.Reviews == nil || strings.Contains(string(data), "specYaml") {
+			t.Fatalf("unexpected history: %.300s", data)
+		}
+		return result.Reviews
+	}
+	if rows := history("operator", handler.ScopeAPIRead); len(rows) != 1 || rows[0].ReviewID != rev.ID || rows[0].Status != "draft" {
+		t.Fatal(rows)
+	}
+	if rows := history("different", admin); len(rows) != 0 {
+		t.Fatal("admin listing crossed owners")
+	}
+
 	call("different", admin, item, "", "", false)
 	act := func(token, scope, action, key, digest string, ok bool) launchapproval.Receipt {
 		t.Helper()
@@ -96,10 +114,34 @@ func TestGuidedApproval(t *testing.T) {
 		t.Fatal("duplicate operation")
 	}
 	call("operator", handler.ScopeAPIRead, item+"/status", "", "", true)
+	act("operator", write, "cancel", "too-late", rev.Digest, false)
+	if rows := history("operator", handler.ScopeAPIRead); len(rows) != 1 || rows[0].OperationID != rec.OperationID || rows[0].Status != "rehearsed" {
+		t.Fatal(rows)
+	}
+	if rows := history("different", admin); len(rows) != 0 {
+		t.Fatal("admin listing exposed approved review")
+	}
 	assertPreflightBoundary(t, rev, filepath.Join(cfg.StateDir, "preflight"), rec.OperationID)
 	stored, e := launchpreflight.Load(filepath.Join(cfg.StateDir, "preflight"), rec.OperationID)
 	if e != nil || stored.Digest != rev.Digest || stored.Scenario.Plan.Intent.Revision != sha {
 		t.Fatalf("operation lost pinned review %v", e)
+	}
+	other := call("operator", write, url, "", `{"intent":{"name":"go-http","environment":"local","source":"example/norn-demo","workloads":[]},"ref":"main","mappings":{}}`, true)
+	if err := json.Unmarshal(other, &rev); err != nil {
+		t.Fatal(err)
+	}
+	item = url + "/" + rev.ID
+	act("operator", write, "request", "request-02", rev.Digest, true)
+	act("different", admin, "cancel", "not-owner", rev.Digest, false)
+	for i := 0; i < 2; i++ {
+		if act("operator", write, "cancel", "cancel-02", rev.Digest, true).Status != "cancelled" {
+			t.Fatal("cancel failed")
+		}
+	}
+	act("different", admin, "approve", "stale-decision", rev.Digest, false)
+	act("operator", write, "submit", "stale-submit", rev.Digest, false)
+	if rows := history("operator", handler.ScopeAPIRead); len(rows) != 2 || rows[0].Status != "cancelled" {
+		t.Fatal(rows)
 	}
 }
 

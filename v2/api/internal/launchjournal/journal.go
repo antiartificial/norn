@@ -20,6 +20,7 @@ const (
 	maxStateSize = 1 << 20
 	maxAppLength = 63
 	lockRetry    = 5 * time.Millisecond
+	maxLockWait  = 2 * time.Second
 )
 
 var (
@@ -31,6 +32,7 @@ var (
 
 // State is the durable orchestration state for one server-generated app ID.
 type State struct {
+	Previous        string                     `json:"previous,omitempty"`
 	ActiveRevision  string                     `json:"activeRevision"`
 	ActiveOperation string                     `json:"activeOperation"`
 	Pending         string                     `json:"pending"`
@@ -98,13 +100,33 @@ func Read(dir, app string) (State, error) {
 }
 
 func acquire(ctx context.Context, path string, mode int) (*os.File, error) {
-	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	waitCtx, cancel := context.WithTimeout(ctx, maxLockWait)
+	defer cancel()
+
+	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open launch journal lock: %w", err)
 	}
+	info, err := lock.Stat()
+	if err != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("inspect launch journal lock: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = lock.Close()
+		return nil, fmt.Errorf("%w: launch journal lock is not a regular file", ErrCorrupt)
+	}
 	for {
+		if err := waitCtx.Err(); err != nil {
+			_ = lock.Close()
+			return nil, err
+		}
 		err = syscall.Flock(int(lock.Fd()), mode|syscall.LOCK_NB)
 		if err == nil {
+			if err := waitCtx.Err(); err != nil {
+				release(lock)
+				return nil, err
+			}
 			return lock, nil
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
@@ -113,12 +135,12 @@ func acquire(ctx context.Context, path string, mode int) (*os.File, error) {
 		}
 		timer := time.NewTimer(lockRetry)
 		select {
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			if !timer.Stop() {
 				<-timer.C
 			}
 			_ = lock.Close()
-			return nil, ctx.Err()
+			return nil, waitCtx.Err()
 		case <-timer.C:
 		}
 	}
@@ -130,9 +152,12 @@ func release(lock *os.File) {
 }
 
 func readFile(path string) (State, error) {
-	file, err := os.Open(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return State{}, ErrNotFound
+	}
+	if errors.Is(err, syscall.ELOOP) {
+		return State{}, fmt.Errorf("%w: launch journal state is a symbolic link", ErrCorrupt)
 	}
 	if err != nil {
 		return State{}, fmt.Errorf("open launch journal state: %w", err)
@@ -143,6 +168,9 @@ func readFile(path string) (State, error) {
 	if err != nil {
 		return State{}, fmt.Errorf("inspect launch journal state: %w", err)
 	}
+	if !info.Mode().IsRegular() {
+		return State{}, fmt.Errorf("%w: launch journal state is not a regular file", ErrCorrupt)
+	}
 	if info.Size() > maxStateSize {
 		return State{}, ErrTooLarge
 	}
@@ -152,6 +180,14 @@ func readFile(path string) (State, error) {
 	}
 	if len(data) > maxStateSize {
 		return State{}, ErrTooLarge
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return State{}, fmt.Errorf("%w: launch journal state must be a JSON object", ErrCorrupt)
+	}
+
+	if err := rejectDuplicateKeys(data); err != nil {
+		return State{}, err
 	}
 
 	var state State
@@ -165,6 +201,67 @@ func readFile(path string) (State, error) {
 	}
 	normalize(&state)
 	return state, nil
+}
+
+func rejectDuplicateKeys(data []byte) error {
+	type objectFrame struct {
+		keys         map[string]struct{}
+		expectingKey bool
+	}
+	type frame struct {
+		object *objectFrame
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var stack []frame
+	markValue := func() {
+		if len(stack) == 0 || stack[len(stack)-1].object == nil {
+			return
+		}
+		stack[len(stack)-1].object.expectingKey = true
+	}
+	for {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrCorrupt, err)
+		}
+
+		if delimiter, ok := token.(json.Delim); ok {
+			switch delimiter {
+			case '{':
+				markValue()
+				stack = append(stack, frame{object: &objectFrame{keys: make(map[string]struct{}), expectingKey: true}})
+			case '[':
+				markValue()
+				stack = append(stack, frame{})
+			case '}', ']':
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+
+		if len(stack) == 0 || stack[len(stack)-1].object == nil {
+			continue
+		}
+		object := stack[len(stack)-1].object
+		if !object.expectingKey {
+			object.expectingKey = true
+			continue
+		}
+		key, ok := token.(string)
+		if !ok {
+			return fmt.Errorf("%w: non-string object key", ErrCorrupt)
+		}
+		if _, exists := object.keys[key]; exists {
+			return fmt.Errorf("%w: duplicate object key %q", ErrCorrupt, key)
+		}
+		object.keys[key] = struct{}{}
+		object.expectingKey = false
+	}
 }
 
 func ensureEOF(decoder *json.Decoder) error {

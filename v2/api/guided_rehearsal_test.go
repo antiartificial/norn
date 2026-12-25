@@ -21,39 +21,7 @@ func TestGuidedRecoveryAcrossRevisions(t *testing.T) {
 	if base == next || next == "" {
 		t.Fatal("need two revisions")
 	}
-	call := func(who, url, key string, body, out any) {
-		t.Helper()
-		method := "POST"
-		if body == nil {
-			method = "GET"
-		}
-		data, e := json.Marshal(body)
-		if e != nil {
-			t.Fatal(e)
-		}
-		r := httptest.NewRequest(method, url, bytes.NewReader(data))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Idempotency-Key", key)
-		role := []string{handler.ScopeAPIRead, handler.ScopeAPIWrite}
-		if who == "different" {
-			role = []string{handler.ScopeAdmin}
-		}
-		r = handler.WithAccessPrincipal(r, &handler.AccessPrincipal{Source: handler.AccessPrincipalSourceManagedToken, Subject: who, TokenID: who, Scopes: role})
-		w := httptest.NewRecorder()
-		launchRouter(t, path).ServeHTTP(w, r)
-		if out == nil {
-			if w.Code < 400 || w.Code >= 500 {
-				t.Fatalf("expected rejection at %s, got %d", url, w.Code)
-			}
-			return
-		}
-		if w.Code != 200 {
-			t.Fatalf("%s %s: %d %.200s", url, key, w.Code, w.Body)
-		}
-		if e := json.Unmarshal(w.Body.Bytes(), out); e != nil {
-			t.Fatal(e)
-		}
-	}
+	call := launchCaller(t, path)
 	prepare := func(sha string) launchapproval.Receipt {
 		t.Helper()
 		dir := filepath.Join(cfg.EvidenceDir, "combined", "local")
@@ -95,8 +63,19 @@ func TestGuidedRecoveryAcrossRevisions(t *testing.T) {
 	}
 	path2 := "/api/v1/launch/reviews/" + second.ReviewID + "/rehearsals"
 	call("operator", path2, "", nil, nil)
+	historyURL := "/api/v1/launch/reviews/" + second.ReviewID + "/history"
+	var timeline struct {
+		Results []launchrun.Result `json:"results"`
+	}
+	call("operator", historyURL, "", nil, &timeline)
+	if timeline.Results == nil || len(timeline.Results) != 0 {
+		t.Fatal("expected empty timeline")
+	}
+	call("unconfigured", historyURL, "", nil, nil)
 	call("different", path2, "cross", map[string]string{"operationId": second.OperationID, "mode": "healthy"}, nil)
 	call("operator", path2, "mismatch", map[string]string{"operationId": first.OperationID, "mode": "healthy"}, nil)
+	diagnosticURL := "/api/v1/launch/reviews/" + second.ReviewID + "/diagnostics"
+	call("operator", diagnosticURL, "", nil, nil)
 	without := run(first, "failed-route", "without-baseline")
 	if without.Status != "blocked" || without.ActiveRevision != "" {
 		t.Fatalf("failure without baseline: %+v", without)
@@ -115,11 +94,69 @@ func TestGuidedRecoveryAcrossRevisions(t *testing.T) {
 	}
 	for _, mode := range []string{"failed-canary", "failed-route", "stale"} {
 		bad := run(second, mode, mode)
+		var report map[string]any
+		call("operator", diagnosticURL, "", nil, &report)
+		if report["simulation"] != true || report["status"] != "rolled-back" || report["activeRevision"] != base || report["revision"] != next || report["next"] == "" {
+			t.Fatalf("unsafe diagnostic: %v", report)
+		}
+		call("different", diagnosticURL, "", nil, nil)
 		if bad.Status != "rolled-back" || bad.Revision != next || bad.ActiveRevision != base || bad.Verification.Status == "verified" {
 			t.Fatalf("%s: %+v", mode, bad)
 		}
 	}
 	if got := run(second, "healthy", "recover"); got.ActiveRevision != next || got.Status != "verified" {
 		t.Fatalf("recovery %+v", got)
+	}
+	call("different", historyURL, "", nil, &timeline)
+	if len(timeline.Results) != 5 || timeline.Results[0].Status != "verified" || timeline.Results[4].Status != "interrupted" {
+		t.Fatalf("unexpected history: %+v", timeline)
+	}
+	for _, r := range timeline.Results {
+		if r.OperationID != second.OperationID || r.ReviewID != second.ReviewID {
+			t.Fatal("mixed history")
+		}
+	}
+	var history struct {
+		Reviews []launchSummary `json:"reviews"`
+	}
+	call("operator", "/api/v1/launch/reviews", "", nil, &history)
+	if len(history.Reviews) != 2 || history.Reviews[0].RehearsalStatus != "verified" || history.Reviews[0].ActiveRevision != next || history.Reviews[0].ObservedAt == "" {
+		t.Fatal(history)
+	}
+}
+
+func launchCaller(t *testing.T, path string) func(string, string, string, any, any) {
+	return func(who, url, key string, body, out any) {
+		t.Helper()
+		method := "POST"
+		if body == nil {
+			method = "GET"
+		}
+		data, e := json.Marshal(body)
+		if e != nil {
+			t.Fatal(e)
+		}
+		r := httptest.NewRequest(method, url, bytes.NewReader(data))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", key)
+		role := []string{handler.ScopeAPIRead, handler.ScopeAPIWrite}
+		if who == "different" {
+			role = []string{handler.ScopeAdmin}
+		}
+		r = handler.WithAccessPrincipal(r, &handler.AccessPrincipal{Source: handler.AccessPrincipalSourceManagedToken, Subject: who, TokenID: who, Scopes: role})
+		w := httptest.NewRecorder()
+		launchRouter(t, path).ServeHTTP(w, r)
+		if out == nil {
+			if w.Code < 400 || w.Code >= 500 {
+				t.Fatalf("expected rejection at %s, got %d", url, w.Code)
+			}
+			return
+		}
+		if w.Code != 200 {
+			t.Fatalf("%s %s: %d %.200s", url, key, w.Code, w.Body)
+		}
+		if e := json.Unmarshal(w.Body.Bytes(), out); e != nil {
+			t.Fatal(e)
+		}
 	}
 }

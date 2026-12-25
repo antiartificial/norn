@@ -94,6 +94,73 @@ func TestRejectIsTerminalAndDoesNotValidate(t *testing.T) {
 	}
 }
 
+func TestCancelPendingRequiresRequesterAndOriginalDigest(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	validate := func(context.Context) error { return nil }
+	apply(t, ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "request", Actor: "requester", Key: "request"}, validate, nil)
+
+	for _, test := range []struct {
+		name  string
+		input Input
+		want  error
+	}{
+		{"different actor", Input{ReviewID: "r", Digest: "d", Action: "cancel", Actor: "other", Key: "cancel-other"}, ErrForbidden},
+		{"different digest", Input{ReviewID: "r", Digest: "different", Action: "cancel", Actor: "requester", Key: "cancel-digest"}, ErrConflict},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := Apply(ctx, dir, test.input, nil, nil); !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+		})
+	}
+
+	cancelled := apply(t, ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "cancel", Actor: "requester", Key: "cancel"}, nil, nil)
+	assertReceipt(t, cancelled, "cancelled", "requester", "", "")
+	if _, err := Apply(ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "submit", Actor: "requester", Key: "submit"}, validate, func(context.Context) (string, error) {
+		t.Fatal("cancelled review ran rehearsal")
+		return "", nil
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("submit cancelled review error = %v", err)
+	}
+	if _, err := Apply(ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "approve", Actor: "admin", Key: "approve", Admin: true}, validate, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("approve cancelled review error = %v", err)
+	}
+}
+
+func TestCancelApprovedSurvivesRestartAndLostReply(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	validate := func(context.Context) error { return nil }
+	apply(t, ctx, dir, Input{ReviewID: "cancelled", Digest: "d1", Action: "request", Actor: "requester", Key: "request-1"}, validate, nil)
+	apply(t, ctx, dir, Input{ReviewID: "cancelled", Digest: "d1", Action: "approve", Actor: "admin", Key: "approve-1", Admin: true}, validate, nil)
+	apply(t, ctx, dir, Input{ReviewID: "untouched", Digest: "d2", Action: "request", Actor: "requester", Key: "request-2"}, validate, nil)
+
+	cancel := Input{ReviewID: "cancelled", Digest: "d1", Action: "cancel", Actor: "requester", Key: "cancel-1"}
+	original := apply(t, ctx, dir, cancel, nil, nil)
+	assertReceipt(t, original, "cancelled", "requester", "admin", "")
+
+	// A new Apply call represents a retry after the successful response was lost.
+	replayed := apply(t, ctx, dir, cancel, func(context.Context) error {
+		t.Fatal("cancel replay called validation")
+		return nil
+	}, func(context.Context) (string, error) {
+		t.Fatal("cancel replay ran rehearsal")
+		return "", nil
+	})
+	if replayed != original {
+		t.Fatalf("replay = %#v, want original %#v", replayed, original)
+	}
+	loaded, err := Load(dir, "cancelled")
+	if err != nil || loaded != original {
+		t.Fatalf("loaded cancelled receipt = %#v, %v", loaded, err)
+	}
+	untouched, err := Load(dir, "untouched")
+	if err != nil || untouched.Status != "pending" {
+		t.Fatalf("other review was changed: %#v, %v", untouched, err)
+	}
+}
+
 func TestIdempotencyReplayReturnsOriginalResponse(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -117,6 +184,37 @@ func TestIdempotencyReplayReturnsOriginalResponse(t *testing.T) {
 	conflict.Action = "submit"
 	if _, err := Apply(ctx, dir, conflict, validate, func(context.Context) (string, error) { return "op", nil }); !errors.Is(err, ErrConflict) {
 		t.Fatalf("reused key error = %v", err)
+	}
+}
+
+func TestLostSubmitReplyReplaysDurableReceipt(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	validate := func(context.Context) error { return nil }
+	apply(t, ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "request", Actor: "requester", Key: "request"}, validate, nil)
+	apply(t, ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "approve", Actor: "admin", Key: "approve", Admin: true}, validate, nil)
+
+	var rehearsalCalls atomic.Int32
+	submit := Input{ReviewID: "r", Digest: "d", Action: "submit", Actor: "requester", Key: "submit"}
+	original := apply(t, ctx, dir, submit, validate, func(context.Context) (string, error) {
+		rehearsalCalls.Add(1)
+		return "operation", nil
+	})
+
+	// Retrying through a new Apply call models a process that persisted the
+	// transition but lost its response before the caller received it.
+	replayed := apply(t, ctx, dir, submit, func(context.Context) error {
+		t.Fatal("submit replay called validation")
+		return nil
+	}, func(context.Context) (string, error) {
+		t.Fatal("submit replay ran another rehearsal")
+		return "", nil
+	})
+	if replayed != original {
+		t.Fatalf("replay = %#v, want original %#v", replayed, original)
+	}
+	if rehearsalCalls.Load() != 1 {
+		t.Fatalf("rehearsal calls = %d, want 1", rehearsalCalls.Load())
 	}
 }
 
@@ -195,6 +293,81 @@ func TestConcurrentReplayRunsCallbacksOnce(t *testing.T) {
 	}
 }
 
+func TestConcurrentCancelAndSubmitAreSerialized(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	validate := func(context.Context) error { return nil }
+	apply(t, ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "request", Actor: "requester", Key: "request"}, validate, nil)
+	apply(t, ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "approve", Actor: "admin", Key: "approve", Admin: true}, validate, nil)
+
+	rehearsalStarted := make(chan struct{})
+	releaseRehearsal := make(chan struct{})
+	submitResult := make(chan error, 1)
+	go func() {
+		_, err := Apply(ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "submit", Actor: "requester", Key: "submit"}, validate, func(context.Context) (string, error) {
+			close(rehearsalStarted)
+			<-releaseRehearsal
+			return "operation", nil
+		})
+		submitResult <- err
+	}()
+	<-rehearsalStarted
+
+	cancelResult := make(chan error, 1)
+	go func() {
+		_, err := Apply(ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "cancel", Actor: "requester", Key: "cancel"}, nil, nil)
+		cancelResult <- err
+	}()
+	close(releaseRehearsal)
+	if err := <-submitResult; err != nil {
+		t.Fatalf("submit error = %v", err)
+	}
+	if err := <-cancelResult; !errors.Is(err, ErrConflict) {
+		t.Fatalf("concurrent cancel error = %v, want conflict", err)
+	}
+	loaded, err := Load(dir, "r")
+	if err != nil || loaded.Status != "rehearsed" || loaded.OperationID != "operation" {
+		t.Fatalf("final receipt = %#v, %v", loaded, err)
+	}
+}
+
+func TestConcurrentConflictingDecisionsHaveOneWinner(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	validate := func(context.Context) error { return nil }
+	apply(t, ctx, dir, Input{ReviewID: "r", Digest: "d", Action: "request", Actor: "requester", Key: "request"}, validate, nil)
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, action := range []string{"approve", "reject"} {
+		action := action
+		go func() {
+			<-start
+			_, err := Apply(ctx, dir, Input{ReviewID: "r", Digest: "d", Action: action, Actor: action + "-admin", Key: action, Admin: true}, validate, nil)
+			results <- err
+		}()
+	}
+	close(start)
+	var successes, conflicts int
+	for range 2 {
+		switch err := <-results; {
+		case err == nil:
+			successes++
+		case errors.Is(err, ErrConflict):
+			conflicts++
+		default:
+			t.Fatalf("decision error = %v", err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("successes = %d, conflicts = %d", successes, conflicts)
+	}
+	loaded, err := Load(dir, "r")
+	if err != nil || loaded.Status != "approved" && loaded.Status != "rejected" {
+		t.Fatalf("final receipt = %#v, %v", loaded, err)
+	}
+}
+
 func TestStorageIsScopedAndTamperingIsRejected(t *testing.T) {
 	dir := t.TempDir()
 	validate := func(context.Context) error { return nil }
@@ -268,5 +441,34 @@ func assertReceipt(t *testing.T, receipt Receipt, status, requester, decider, op
 	t.Helper()
 	if receipt.ReviewID == "" || receipt.Digest == "" || receipt.Status != status || receipt.Requester != requester || receipt.Decider != decider || receipt.OperationID != operationID || receipt.UpdatedAt == "" {
 		t.Fatalf("unexpected receipt: %#v", receipt)
+	}
+}
+
+func TestStatusRemainsReadableAndContendingWriterTimesOut(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	in := Input{ReviewID: "r", Digest: "d", Action: "request", Actor: "operator", Key: "request"}
+	original, err := Apply(ctx, dir, in, func(context.Context) error { return nil }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, unlock, err := lockReview(ctx, dir, "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	defer unlock()
+	if got, e := Load(dir, "r"); e != nil || got != original {
+		t.Fatal(got, e)
+	}
+	wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	in.Key = "cancel"
+	in.Action = "cancel"
+	if _, err := Apply(wait, dir, in, nil, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if got, e := Load(dir, "r"); e != nil || got != original {
+		t.Fatal(got, e)
 	}
 }

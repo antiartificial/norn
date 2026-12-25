@@ -48,17 +48,29 @@ func (l Lab) result(s launchjournal.State, key string) (Result, error) {
 	}
 	return r, nil
 }
+
+var ErrNoRehearsal = errors.New("no saved rehearsal")
+
 func (l Lab) Latest() (Result, error) {
 	s, err := launchjournal.Read(l.Dir, l.scope())
+	if errors.Is(err, launchjournal.ErrNotFound) {
+		return Result{}, ErrNoRehearsal
+	}
 	if err != nil {
 		return Result{}, err
 	}
-	return l.result(s, s.Latest[l.Operation])
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, found, err := l.lookup(ctx, s, "")
+	if !found && err == nil {
+		return Result{}, ErrNoRehearsal
+	}
+	return result, err
 }
 func (l Lab) Run(ctx context.Context, key, mode string) (Result, error) {
 	var out Result
 	plan := l.Review.Scenario.Plan
-	if l.Owner == "" || l.Operation == "" || l.Review.ID == "" || plan.Intent.Environment != "local" || l.Review.Scenario.Readiness.Status != "ready" || len(key) == 0 || len(key) > 200 {
+	if ctx == nil || l.Owner == "" || l.Operation == "" || l.Review.ID == "" || plan.Intent.Environment != "local" || l.Review.Scenario.Readiness.Status != "ready" || len(key) == 0 || len(key) > 200 {
 		return out, errors.New("local rehearsal inputs required")
 	}
 	switch mode {
@@ -70,22 +82,31 @@ func (l Lab) Run(ctx context.Context, key, mode string) (Result, error) {
 	defer cancel()
 	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(l.Operation+"\x00"+key)))
 	err := launchjournal.Update(ctx, l.Dir, l.scope(), func(s *launchjournal.State) error {
-		if _, exists := s.Results[hash]; exists {
-			r, e := l.result(*s, hash)
-			if e != nil || r.Mode != mode {
+		r, found, err := l.lookup(ctx, *s, hash)
+		if err != nil {
+			return err
+		}
+		if found {
+			if r.Mode != mode {
 				return errors.New("rehearsal key conflict")
 			}
 			out = r
 			return nil
 		}
-		if len(s.Results) >= 256 {
-			return errors.New("local rehearsal journal full")
-		}
 		out = Result{ReviewID: l.Review.ID, OperationID: l.Operation, Revision: plan.Intent.Revision, Mode: mode, ActiveRevision: s.ActiveRevision, Observations: []c.Observation{}, Verification: c.Report{Status: "unknown", Findings: []c.Finding{}}, Events: []string{"Opened a local rehearsal of the pinned plan."}}
+
 		if s.Pending != "" {
-			out.Events = append(out.Events, "Recovered the previous checkpoint after interruption.")
-			s.Pending = ""
+			events, err := l.verifyPending(ctx, *s)
+			if err != nil {
+				return err
+			}
+			out.Events = append(out.Events, events...)
 		}
+		if err := l.rotate(ctx, s); err != nil {
+			return err
+		}
+
+		s.Pending = ""
 		if mode == "interrupted" {
 			s.Pending = l.Operation
 			out.Status = "interrupted"
@@ -108,23 +129,9 @@ func (l Lab) Run(ctx context.Context, key, mode string) (Result, error) {
 				s.ActiveRevision = plan.Intent.Revision
 				s.ActiveOperation = l.Operation
 			case "rolled-back":
-				if l.Load == nil || s.ActiveRevision == "" || s.ActiveOperation == "" {
-					return errors.New("previous checkpoint unavailable")
-				}
-				previous, e := l.Load(s.ActiveOperation)
+				restored, e := l.verifyActive(ctx, *s)
 				if e != nil {
 					return e
-				}
-				old := previous.Scenario.Plan
-				if old.Intent.Source != plan.Intent.Source || old.Intent.Name != plan.Intent.Name || old.Intent.Revision != s.ActiveRevision || old.Intent.Environment != "local" {
-					return errors.New("checkpoint mismatch")
-				}
-				restored, e := launchprobe.Observe(ctx, old, "healthy")
-				if e != nil {
-					return e
-				}
-				if launchrecovery.Decide("", old, restored, time.Now().UTC()).Status != "verified" {
-					return errors.New("previous checkpoint failed its recovery probe")
 				}
 				out.Observations = append(out.Observations, restored...)
 				out.Events = append(out.Events, "Rechecked the previous local workload with fresh probes.")
@@ -147,4 +154,95 @@ func (l Lab) Run(ctx context.Context, key, mode string) (Result, error) {
 		return ctx.Err()
 	})
 	return out, err
+}
+
+func (l Lab) verifyPending(ctx context.Context, s launchjournal.State) ([]string, error) {
+	key, ok := s.Latest[s.Pending]
+	if !ok || key == "" {
+		return nil, errors.New("interrupted checkpoint unavailable")
+	}
+	var interrupted Result
+	if err := json.Unmarshal(s.Results[key], &interrupted); err != nil || interrupted.OperationID != s.Pending || interrupted.ReviewID == "" || interrupted.Revision == "" || interrupted.Mode != "interrupted" || interrupted.Status != "interrupted" {
+		return nil, errors.New("interrupted checkpoint mismatch")
+	}
+	if interrupted.ActiveRevision != s.ActiveRevision || (s.ActiveRevision == "") != (s.ActiveOperation == "") {
+		return nil, errors.New("interrupted checkpoint state mismatch")
+	}
+	pendingReview := l.Review
+	if s.Pending != l.Operation {
+		if l.Load == nil {
+			return nil, errors.New("interrupted checkpoint review unavailable")
+		}
+		var err error
+		pendingReview, err = l.load(ctx, s.Pending)
+		if err != nil {
+			return nil, err
+		}
+	}
+	pendingPlan := pendingReview.Scenario.Plan
+	currentPlan := l.Review.Scenario.Plan
+	if pendingReview.ID != interrupted.ReviewID || pendingPlan.Intent.Revision != interrupted.Revision || pendingPlan.Intent.Source != currentPlan.Intent.Source || pendingPlan.Intent.Name != currentPlan.Intent.Name || pendingPlan.Intent.Environment != "local" {
+		return nil, errors.New("interrupted checkpoint review mismatch")
+	}
+	if s.ActiveRevision == "" {
+		return []string{"Confirmed the interrupted first attempt had no previous verified revision."}, nil
+	}
+	if _, err := l.verifyActive(ctx, s); err != nil {
+		return nil, err
+	}
+	return []string{"Verified the preserved local checkpoint after interruption."}, nil
+}
+
+func (l Lab) verifyActive(ctx context.Context, s launchjournal.State) ([]c.Observation, error) {
+	if s.ActiveRevision == "" || s.ActiveOperation == "" || l.Load == nil {
+		return nil, errors.New("previous checkpoint unavailable")
+	}
+	verified, ok := verifiedResult(s, s.ActiveOperation, s.ActiveRevision)
+	if !ok {
+		return nil, errors.New("previous verified checkpoint unavailable")
+	}
+	previous, err := l.load(ctx, s.ActiveOperation)
+	if err != nil {
+		return nil, err
+	}
+	old := previous.Scenario.Plan
+	if previous.ID != verified.ReviewID || old.Intent.Source != l.Review.Scenario.Plan.Intent.Source || old.Intent.Name != l.Review.Scenario.Plan.Intent.Name || old.Intent.Revision != s.ActiveRevision || old.Intent.Environment != "local" {
+		return nil, errors.New("checkpoint mismatch")
+	}
+	restored, err := launchprobe.Observe(ctx, old, "healthy")
+	if err != nil {
+		return nil, err
+	}
+	if launchrecovery.Decide("", old, restored, time.Now().UTC()).Status != "verified" {
+		return nil, errors.New("previous checkpoint failed its recovery probe")
+	}
+	return restored, nil
+}
+
+func verifiedResult(s launchjournal.State, operation, revision string) (Result, bool) {
+	for _, data := range s.Results {
+		var result Result
+		if json.Unmarshal(data, &result) == nil && result.OperationID == operation && result.Revision == revision && result.Status == "verified" && result.ActiveRevision == revision {
+			return result, true
+		}
+	}
+	return Result{}, false
+}
+
+func (l Lab) load(ctx context.Context, operation string) (launchreview.Review, error) {
+	type response struct {
+		review launchreview.Review
+		err    error
+	}
+	loaded := make(chan response, 1)
+	go func() {
+		review, err := l.Load(operation)
+		loaded <- response{review: review, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return launchreview.Review{}, ctx.Err()
+	case result := <-loaded:
+		return result.review, result.err
+	}
 }
