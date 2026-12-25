@@ -484,7 +484,7 @@ func printLifecycleReviewGuidance(w io.Writer, challenge *api.FleetLifecycleAppr
 		fmt.Fprintln(w, "Work-staging review guidance is unavailable for this target or source revision. Confirm the appropriate protected review path.")
 		return
 	}
-	fmt.Fprintf(w, "After the review workflow is published and configured, open https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-lifecycle-review.yml only if protected main currently points to reviewed source revision %s; this client has not verified main. Enter the challenge and use reviewer comment lifecycle:%s.\n", challenge.Binding.SourceCommit, challenge.BindingSHA256)
+	fmt.Fprintf(w, "When the existing enable variables allow it, use two separate workflow_dispatch runs at https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-lifecycle-review.yml in repository antiartificial/norn-fleet (ID 1344250967). Both runs must target protected main at the same SHA %s; this client has not verified main. First, norn-work-staging-fleet[bot] (ID 343804920) dispatches required lowercase hex64 binding_sha256=%s, decision=request, request_run_id=0. Require attempt 1, a successful validate job, actor and triggering_actor both matching that bot, and run name lifecycle-review-request-0-%s. Then antiartificial (ID 3674118) must independently and manually dispatch the same workflow with the same binding_sha256, decision=approve or deny, and request_run_id set to the positive decimal bot request run ID. Require attempt 1, a successful validate job, actor and triggering_actor both matching that human, the same main SHA, and run name lifecycle-review-<decision>-<bot-request-run-id>-%s. Submit only the human decision run ID to Norn as the review ID; never submit the bot request run. This is not an environment approval and does not execute anything.\n", challenge.Binding.SourceCommit, challenge.BindingSHA256, challenge.BindingSHA256, challenge.BindingSHA256)
 }
 
 var fleetLifecycleControllerPollCmd = &cobra.Command{
@@ -1004,10 +1004,10 @@ func renderFleetLifecycle(w io.Writer, operationID string) error {
 		if *approval.Expired {
 			status = "This observation has expired."
 		}
-		fmt.Fprintf(w, "Owner and GitHub review observed %s; observation valid until %s. %s\nGitHub review: %s\n", clean(approval.RecordedAt), clean(approval.ExpiresAt), status, clean(approval.GitHubRunURL))
+		fmt.Fprintf(w, "Independent human decision run observed %s; observation valid until %s. %s\nGitHub decision run: %s\n", clean(approval.RecordedAt), clean(approval.ExpiresAt), status, clean(approval.GitHubRunURL))
 	}
 	if request := op.ApprovalRequest; request != nil {
-		status := "No admission observation is recorded here. Owner signature and GitHub protected review are required before admission; if admission was attempted, inspect the backend journal before retrying."
+		status := "No admission observation is recorded here. An explicit independent human decision run from the two-dispatch protected workflow is required before admission; the bot request run is never approval. If admission was attempted, inspect the backend journal before retrying."
 		if op.ApprovalObservation != nil || op.AdmissionObservation != nil {
 			status = "Fresh verification is required before any new effect."
 		}
@@ -1026,7 +1026,7 @@ func renderFleetLifecycle(w io.Writer, operationID string) error {
 		if op.ApprovalObservation == nil && op.AdmissionObservation == nil && request.Binding.SpacesWriterKeySHA256 != "" && request.Binding.SourceManifestSHA256 != "" {
 			b := request.Binding
 			if op.Plan != nil && b.TargetID == op.TargetID && b.AccountID == "17f40050233d1cd4962b44050e82a0dd01f8dff7" && op.Plan.Account == b.AccountID && b.Backend == "norn-work-fleet-state/staging/nyc3/terraform.tfstate" && b.StateBackendURI == "s3://norn-work-fleet-state/staging/nyc3/terraform.tfstate" && b.SourceCommit == op.SourceCommit && fleetLifecycleSourceCommit.MatchString(op.SourceCommit) {
-				fmt.Fprintf(w, "When enabled, run https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-external-removal-review.yml only if protected main currently points to source revision %s; this client has not verified main. Set binding_sha256 to the review binding. The independent reviewer must use comment external-removal:%s.\n", op.SourceCommit, clean(request.ApprovalBindingSHA256))
+				fmt.Fprintf(w, "When the existing enable variables allow it, use two separate workflow_dispatch runs at https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-external-removal-review.yml in repository antiartificial/norn-fleet (ID 1344250967). Both runs must target protected main at the same SHA %s; this client has not verified main. First, norn-work-staging-fleet[bot] (ID 343804920) dispatches required lowercase hex64 binding_sha256=%s, decision=request, request_run_id=0. Require attempt 1, a successful validate job, actor and triggering_actor both matching that bot, and run name external-removal-review-request-0-%s. Then antiartificial (ID 3674118) must independently and manually dispatch the same workflow with the same binding_sha256, decision=approve or deny, and request_run_id set to the positive decimal bot request run ID. Require attempt 1, a successful validate job, actor and triggering_actor both matching that human, the same main SHA, and run name external-removal-review-<decision>-<bot-request-run-id>-%s. Submit only the human decision run ID to Norn as the review ID; never submit the bot request run. This is not an environment approval and does not execute anything.\n", op.SourceCommit, clean(request.ApprovalBindingSHA256), clean(request.ApprovalBindingSHA256), clean(request.ApprovalBindingSHA256))
 			} else {
 				fmt.Fprintln(w, "Work-staging reconciliation review guidance is unavailable for this target or source revision. Confirm the appropriate protected review path.")
 			}

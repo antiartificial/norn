@@ -57,7 +57,7 @@ func TestFleetMarkerReviewHandoffBindsExactChallengeAndRun(t *testing.T) {
 	selectionReads := 0
 	changeDuringRead := false
 	selection := map[string]any{"schemaVersion": "norn.external-removal-marker-review-selection/v1", "operationId": op, "candidateId": candidate, "targetId": request["targetId"], "challengeSha256": digest, "reviewRunId": 42, "replacesReviewRunId": 0, "requestedBy": "operator", "requestedAt": "2026-12-23T12:03:00Z", "authorizesApply": false, "releasesFence": false}
-	observation := map[string]any{"schemaVersion": "norn.external-removal-marker-approval-observation/v1", "operationId": op, "candidateId": candidate, "targetId": request["targetId"], "evidence": map[string]any{"challengeSha256": digest, "reviewRunId": 42, "repositoryId": 7, "environmentId": 10, "reviewerId": 9, "workflowSha256": "b65b3724ad468d0ab38d3fe83831d70278cff8d1e812663e05316482f4ac6af7", "workflowCommit": strings.Repeat("e", 40), "transcriptSha256": strings.Repeat("f", 64), "sourceCommit": request["sourceCommit"], "observedAt": "2026-12-23T12:04:00Z"}, "recordedAt": "2026-12-23T12:04:01Z", "requiresFreshStateVerification": true, "requiresFreshContainmentVerification": true, "authorizesApply": false, "releasesFence": false}
+	observation := map[string]any{"schemaVersion": "norn.external-removal-marker-approval-observation/v1", "operationId": op, "candidateId": candidate, "targetId": request["targetId"], "evidence": map[string]any{"challengeSha256": digest, "reviewRunId": 42, "repositoryId": 7, "environmentId": 10, "reviewerId": 9, "workflowSha256": "8aa9139dca1be24cf1b4993478675594b10d015cf2977fbb450f285b63600978", "workflowCommit": strings.Repeat("e", 40), "transcriptSha256": strings.Repeat("f", 64), "sourceCommit": request["sourceCommit"], "observedAt": "2026-12-23T12:04:00Z"}, "recordedAt": "2026-12-23T12:04:01Z", "requiresFreshStateVerification": true, "requiresFreshContainmentVerification": true, "authorizesApply": false, "releasesFence": false}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case base:
@@ -99,7 +99,7 @@ func TestFleetMarkerReviewHandoffBindsExactChallengeAndRun(t *testing.T) {
 	client = api.New(server.URL)
 	t.Cleanup(func() { client = previous })
 	out, _, err := frRun(t, fleetMarkerPrepareReviewCmd, op, candidate)
-	if err != nil || !strings.Contains(out, digest) || !strings.Contains(out, "does not approve an apply") {
+	if err != nil || !strings.Contains(out, digest) || !strings.Contains(out, "does not approve an apply") || !strings.Contains(out, "challenge_sha256="+digest+", decision=request, request_run_id=0") || !strings.Contains(out, "run name marker-review-request-0-"+digest) || !strings.Contains(out, "antiartificial (ID 3674118)") || !strings.Contains(out, "Submit only the human decision run ID") || !strings.Contains(out, "never submit the bot request run") {
 		t.Fatalf("prepare: %q %v", out, err)
 	}
 	out, _, err = frRun(t, fleetMarkerSelectReviewCmd, op, candidate, "42")

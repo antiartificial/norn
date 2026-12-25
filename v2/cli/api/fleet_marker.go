@@ -132,7 +132,7 @@ func (c *Client) FleetMarkerApproval(challenge *FleetMarkerChallenge, selection 
 	e := result.Evidence
 	if result.SchemaVersion != "norn.external-removal-marker-approval-observation/v1" || result.OperationID != selection.OperationID || result.CandidateID != selection.CandidateID || result.TargetID != selection.TargetID ||
 		e.ChallengeSHA256 != selection.ChallengeSHA256 || e.ReviewRunID != *selection.ReviewRunID || e.RepositoryID == 0 || e.RepositoryID > 1<<53-1 || e.EnvironmentID == 0 || e.EnvironmentID > 1<<53-1 || e.ReviewerID == 0 || e.ReviewerID > 1<<53-1 ||
-		e.WorkflowSHA256 != "b65b3724ad468d0ab38d3fe83831d70278cff8d1e812663e05316482f4ac6af7" || !markerSourcePattern.MatchString(e.WorkflowCommit) || !lifecycleDispatchSHA.MatchString(e.TranscriptSHA256) || e.SourceCommit != challenge.Binding.Review.SourceCommit ||
+		e.WorkflowSHA256 != "8aa9139dca1be24cf1b4993478675594b10d015cf2977fbb450f285b63600978" || !markerSourcePattern.MatchString(e.WorkflowCommit) || !lifecycleDispatchSHA.MatchString(e.TranscriptSHA256) || e.SourceCommit != challenge.Binding.Review.SourceCommit ||
 		result.RequiresFreshStateVerification == nil || !*result.RequiresFreshStateVerification || result.RequiresFreshContainmentVerification == nil || !*result.RequiresFreshContainmentVerification || result.AuthorizesApply == nil || *result.AuthorizesApply || result.ReleasesFence == nil || *result.ReleasesFence {
 		return nil, fmt.Errorf("invalid marker review observation")
 	}

@@ -740,6 +740,23 @@ func TestFleetLifecycleReviewGuidanceRequiresWorkStagingBinding(t *testing.T) {
 	if !isWorkStagingLifecycleReview(&challenge) {
 		t.Fatal("exact staging binding rejected")
 	}
+	var guidance bytes.Buffer
+	printLifecycleReviewGuidance(&guidance, &challenge)
+	for _, required := range []string{
+		"repository antiartificial/norn-fleet (ID 1344250967)",
+		"norn-work-staging-fleet[bot] (ID 343804920)",
+		"binding_sha256=" + challenge.BindingSHA256 + ", decision=request, request_run_id=0",
+		"run name lifecycle-review-request-0-" + challenge.BindingSHA256,
+		"antiartificial (ID 3674118)",
+		"decision=approve or deny",
+		"Submit only the human decision run ID",
+		"never submit the bot request run",
+		"not an environment approval and does not execute anything",
+	} {
+		if !strings.Contains(guidance.String(), required) {
+			t.Fatalf("missing %q in guidance: %s", required, guidance.String())
+		}
+	}
 	for _, mutate := range []func(*api.FleetLifecycleApprovalChallenge){
 		func(c *api.FleetLifecycleApprovalChallenge) { c.Binding.Target.Provider = "other" },
 		func(c *api.FleetLifecycleApprovalChallenge) { c.Binding.Target.ProviderAccount = "other" },
@@ -781,6 +798,13 @@ func TestExternalRemovalReviewGuidanceRequiresWorkStagingBinding(t *testing.T) {
 			}
 			if strings.Contains(out, "work-staging-external-removal-review.yml") != test.want {
 				t.Fatalf("unexpected guidance: %s", out)
+			}
+			if test.want {
+				for _, required := range []string{"binding_sha256=" + strings.Repeat("d", 64) + ", decision=request, request_run_id=0", "external-removal-review-request-0-" + strings.Repeat("d", 64), "antiartificial (ID 3674118)", "Submit only the human decision run ID", "never submit the bot request run"} {
+					if !strings.Contains(out, required) {
+						t.Fatalf("missing %q in guidance: %s", required, out)
+					}
+				}
 			}
 			if !test.want && !strings.Contains(out, "reconciliation review guidance is unavailable") {
 				t.Fatalf("missing unavailable state: %s", out)

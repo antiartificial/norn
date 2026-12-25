@@ -989,6 +989,11 @@ describe('lifecycle lookup', () => {
     expect(await screen.findByText(/challenge itself is not approval/)).toBeInTheDocument()
     expect(screen.getByRole('link',{name:'protected GitHub review'})).toHaveAttribute('href','https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-lifecycle-review.yml')
     expect(screen.getByText(/this client has not verified main/)).toHaveTextContent(source)
+    expect(screen.getByText(/use two separate/)).toHaveTextContent('norn-work-staging-fleet[bot]')
+    expect(screen.getByText(/use two separate/)).toHaveTextContent('binding_sha256='+challenge.bindingSha256)
+    expect(screen.getByText(/use two separate/)).toHaveTextContent('lifecycle-review-request-0-'+challenge.bindingSha256)
+    expect(screen.getByText(/use two separate/)).toHaveTextContent('Submit only the human decision run ID')
+    expect(screen.getByText(/use two separate/)).toHaveTextContent('never submit the bot request run')
     const foreignPlan={...plan,account:'other'}
     const foreignBinding={...binding,target:{...binding.target,providerAccount:'other'},plan:foreignPlan}
     const foreignJSON=JSON.stringify(foreignBinding)
@@ -1340,7 +1345,7 @@ describe('lifecycle lookup', () => {
     fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:'op-1'}})
     fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
     expect(await screen.findByText(/This observation has expired/)).toBeInTheDocument()
-    expect(screen.getByRole('link',{name:'Open GitHub review'})).toHaveAttribute('href','https://github.com/antiartificial/norn-fleet/actions/runs/123')
+    expect(screen.getByRole('link',{name:'Open GitHub decision run'})).toHaveAttribute('href','https://github.com/antiartificial/norn-fleet/actions/runs/123')
   })
   it('shows the retained review binding as awaiting approval', async () => {
     const hash='a'.repeat(64)
@@ -1350,7 +1355,7 @@ describe('lifecycle lookup', () => {
     fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
     expect(await screen.findByText(hash)).toBeInTheDocument()
     expect(screen.getByText('b'.repeat(64))).toBeInTheDocument()
-    expect(screen.getByText(/Owner signature and GitHub protected review are required/)).toBeInTheDocument()
+    expect(screen.getByText(/explicit independent human decision run/)).toHaveTextContent('bot request run is never approval')
     expect(screen.getByText(/This record does not establish current containment readiness/)).toBeInTheDocument()
   })
   it('shows an expired backend admission as historical fence evidence', async () => {
@@ -1359,7 +1364,7 @@ describe('lifecycle lookup', () => {
     fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:'op-1'}})
     fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
     expect(await screen.findByText(/admission expired/)).toHaveTextContent('current fence state is not established')
-    expect(screen.queryByText(/Owner signature and GitHub protected review are required/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/explicit independent human decision run/)).not.toBeInTheDocument()
   })
   it('does not offer admission for an older approval without a writer-key binding', async () => {
     mocked.mockResolvedValue({schemaVersion:'norn.fleet-lifecycle-operation/v1',id:'op-1',targetId:'target',action:'reconcile_external_removal',phase:'planned',revision:2,sourceCommit:'source',plan:{digest:'plan',account:'account',resourceReviewSha256:'review',state:{lineage:'lineage',serial:1,backendVersion:'v1'}},planReview:{schemaVersion:'norn.external-removal-plan-review/v1',reviewSha256:'review',resources:[{address:'droplet.a',type:'digitalocean_droplet',id:'1',change:'state_forget_external_absence'}],outputs:[],databaseAddresses:[]},reservationObservation:{status:'held',observedAt:'now',fenceGeneration:1,authorityEpoch:1,authorizesApply:false},approvalRequest:{schemaVersion:'norn.external-removal-approval-request/v1',operationId:'op-1',binding:{operationId:'op-1',targetId:'target',planBinarySHA256:'plan',hostId:'host',invocationId:'run'},approvalBindingSHA256:'a'.repeat(64),recordedAt:'now',authorizesApply:false,requiresFreshVerification:true}})
@@ -1368,7 +1373,7 @@ describe('lifecycle lookup', () => {
     fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
     expect(await screen.findByText(/create a new reconciliation operation/)).toBeInTheDocument()
     expect(screen.queryByRole('button',{name:'Request admission check'})).not.toBeInTheDocument()
-    expect(screen.queryByRole('link',{name:'Open protected review workflow'})).not.toBeInTheDocument()
+    expect(screen.queryByRole('link',{name:'protected external-removal review'})).not.toBeInTheDocument()
   })
   it('keeps an older writer-bound review without a source manifest read-only', async () => {
     mocked.mockResolvedValue({schemaVersion:'norn.fleet-lifecycle-operation/v1',id:'op-1',targetId:'target',action:'reconcile_external_removal',phase:'planned',revision:2,sourceCommit:'source',plan:{digest:'plan',account:'account',resourceReviewSha256:'review',state:{lineage:'lineage',serial:1,backendVersion:'v1'}},planReview:{schemaVersion:'norn.external-removal-plan-review/v1',reviewSha256:'review',resources:[{address:'droplet.a',type:'digitalocean_droplet',id:'1',change:'state_forget_external_absence'}],outputs:[],databaseAddresses:[]},reservationObservation:{status:'held',observedAt:'now',fenceGeneration:1,authorityEpoch:1,authorizesApply:false},approvalRequest:{schemaVersion:'norn.external-removal-approval-request/v1',operationId:'op-1',binding:{operationId:'op-1',targetId:'target',planBinarySHA256:'plan',hostId:'host',invocationId:'run',spacesWriterKeySHA256:'b'.repeat(64)},approvalBindingSHA256:'a'.repeat(64),recordedAt:'now',authorizesApply:false,requiresFreshVerification:true}})
@@ -1376,7 +1381,7 @@ describe('lifecycle lookup', () => {
     fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:'op-1'}});fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
     expect(await screen.findByText(/inspect any held fences before creating a new reconciliation/)).toBeInTheDocument()
     expect(screen.queryByRole('button',{name:'Request admission check'})).not.toBeInTheDocument()
-    expect(screen.queryByRole('link',{name:'Open protected review workflow'})).not.toBeInTheDocument()
+    expect(screen.queryByRole('link',{name:'protected external-removal review'})).not.toBeInTheDocument()
   })
   it.each(['exact','account','backend','source'])('shows reconciliation review handoff only for exact staging binding: %s', async scope=>{
     const account='17f40050233d1cd4962b44050e82a0dd01f8dff7', source='a'.repeat(40), backend='norn-work-fleet-state/staging/nyc3/terraform.tfstate'
@@ -1390,11 +1395,15 @@ describe('lifecycle lookup', () => {
     render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><FleetLifecycleLookup /></QueryClientProvider>)
     fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:'op-1'}});fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
     if(scope==='exact') {
-      expect(await screen.findByRole('link',{name:'Open protected review workflow'})).toBeInTheDocument()
+      expect(await screen.findByRole('link',{name:'protected external-removal review'})).toBeInTheDocument()
       expect(screen.getByText(/this client has not verified main/)).toHaveTextContent(source)
+      expect(screen.getByText(/use two separate/)).toHaveTextContent('binding_sha256='+'d'.repeat(64))
+      expect(screen.getByText(/use two separate/)).toHaveTextContent('external-removal-review-request-0-'+'d'.repeat(64))
+      expect(screen.getByText(/use two separate/)).toHaveTextContent('Submit only the human decision run ID')
+      expect(screen.getByText(/use two separate/)).toHaveTextContent('never submit the bot request run')
     } else {
       expect(await screen.findByText(/reconciliation review guidance is unavailable/)).toBeInTheDocument()
-      expect(screen.queryByRole('link',{name:'Open protected review workflow'})).not.toBeInTheDocument()
+      expect(screen.queryByRole('link',{name:'protected external-removal review'})).not.toBeInTheDocument()
     }
   })
   it('shows a recorded start as an unknown outcome even while the retained phase is planned', async () => {

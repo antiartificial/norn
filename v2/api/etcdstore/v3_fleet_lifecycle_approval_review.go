@@ -16,7 +16,7 @@ import (
 	"norn/v2/api/store"
 )
 
-const lifecycleApprovalReviewWorkflowSHA256 = "e8e51b2785cae6d47cb466012331d62d064098aa2a884a3265d2489a71eb6112"
+const lifecycleApprovalReviewWorkflowSHA256 = "95971883e5e1904ae6ed00077b279d4e8c08a881a0fbfb785f9242fe45748ad7"
 
 type LifecycleApprovalReviewSelection struct {
 	SchemaVersion       string    `json:"schemaVersion"`

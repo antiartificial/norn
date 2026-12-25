@@ -11,7 +11,7 @@ const binding={schemaVersion:'norn.external-removal-marker-approval-binding/v1',
 const bindingJson=JSON.stringify(binding),digest='d6f4ac70cba782fb0bddb5c085a85de9ec2657cb60d37c4590593292da2119cd'
 const challenge={schemaVersion:'norn.external-removal-marker-challenge/v1',binding,bindingJson,bindingSha256:digest,requestedBy:'operator',requestedAt:'2026-12-23T12:02:00Z',requiresFreshStateVerification:true,requiresFreshContainmentVerification:true,approved:false,authorizesApply:false,releasesFence:false}
 const selection={schemaVersion:'norn.external-removal-marker-review-selection/v1',operationId:op,candidateId:candidate,targetId:review.targetId,challengeSha256:digest,reviewRunId:42,replacesReviewRunId:0,requestedBy:'operator',requestedAt:'2026-12-23T12:03:00Z',authorizesApply:false,releasesFence:false}
-const observation={schemaVersion:'norn.external-removal-marker-approval-observation/v1',operationId:op,candidateId:candidate,targetId:review.targetId,evidence:{challengeSha256:digest,reviewRunId:42,repositoryId:7,environmentId:10,reviewerId:9,workflowSha256:'b65b3724ad468d0ab38d3fe83831d70278cff8d1e812663e05316482f4ac6af7',workflowCommit:'e'.repeat(40),transcriptSha256:'f'.repeat(64),sourceCommit:review.sourceCommit,observedAt:'2026-12-23T12:04:00Z'},recordedAt:'2026-12-23T12:04:01Z',requiresFreshStateVerification:true,requiresFreshContainmentVerification:true,authorizesApply:false,releasesFence:false}
+const observation={schemaVersion:'norn.external-removal-marker-approval-observation/v1',operationId:op,candidateId:candidate,targetId:review.targetId,evidence:{challengeSha256:digest,reviewRunId:42,repositoryId:7,environmentId:10,reviewerId:9,workflowSha256:'8aa9139dca1be24cf1b4993478675594b10d015cf2977fbb450f285b63600978',workflowCommit:'e'.repeat(40),transcriptSha256:'f'.repeat(64),sourceCommit:review.sourceCommit,observedAt:'2026-12-23T12:04:00Z'},recordedAt:'2026-12-23T12:04:01Z',requiresFreshStateVerification:true,requiresFreshContainmentVerification:true,authorizesApply:false,releasesFence:false}
 beforeEach(()=>{vi.stubGlobal('crypto',{subtle:{digest:async (_algorithm:string,bytes:Uint8Array)=>{
   if (new TextDecoder().decode(bytes)!==bindingJson) throw new Error('unexpected challenge bytes')
   return Uint8Array.from(digest.match(/../g)!,part=>parseInt(part,16)).buffer
@@ -31,6 +31,11 @@ describe('protected marker review handoff',()=>{
     const page=render(<FleetMarkerApproval review={review} canOperate selectionAvailable />)
     fireEvent.click(screen.getByRole('button',{name:'Prepare review challenge'}))
     expect(await screen.findByText(/Challenge SHA-256/)).toHaveTextContent(digest)
+    expect(screen.getByRole('link',{name:'the protected marker workflow'})).toHaveAttribute('href','https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-marker-review.yml')
+    expect(screen.getByText(/use two separate/)).toHaveTextContent('challenge_sha256='+digest)
+    expect(screen.getByText(/use two separate/)).toHaveTextContent('marker-review-request-0-'+digest)
+    expect(screen.getByText(/use two separate/)).toHaveTextContent('Enter only the human decision run ID')
+    expect(screen.getByText(/use two separate/)).toHaveTextContent('never enter the bot request run')
     fireEvent.change(screen.getByLabelText('Review run ID'),{target:{value:'42'}})
     fireEvent.click(screen.getByRole('button',{name:'Select review run'}))
     expect(await screen.findByText(/Selection may have been recorded/)).toBeInTheDocument()

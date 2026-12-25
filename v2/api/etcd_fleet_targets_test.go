@@ -1911,7 +1911,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 				if r := call(http.MethodPost, base+"/approval-review-selection", "", token(handler.ScopePlatformOperate), map[string]interface{}{"reviewRunId": 200, "replacesReviewRunId": 0}); r.Code != http.StatusCreated {
 					t.Fatalf("review select: %d %s", r.Code, r.Body)
 				}
-				evidence := etcdstore.LifecycleApprovalReviewEvidence{ChallengeSHA256: challenge.BindingSHA256, ReviewRunID: 200, RepositoryID: 7, EnvironmentID: 10, ReviewerID: 9, WorkflowSHA256: "e8e51b2785cae6d47cb466012331d62d064098aa2a884a3265d2489a71eb6112", TranscriptSHA256: strings.Repeat("d", 64), SourceCommit: actionPlan.SourceCommit, ObservedAt: time.Now().UTC()}
+				evidence := etcdstore.LifecycleApprovalReviewEvidence{ChallengeSHA256: challenge.BindingSHA256, ReviewRunID: 200, RepositoryID: 7, EnvironmentID: 10, ReviewerID: 9, WorkflowSHA256: "95971883e5e1904ae6ed00077b279d4e8c08a881a0fbfb785f9242fe45748ad7", TranscriptSHA256: strings.Repeat("d", 64), SourceCommit: actionPlan.SourceCommit, ObservedAt: time.Now().UTC()}
 				if r := call(http.MethodPost, base+"/approval-review", "", approvalToken, evidence); r.Code != http.StatusCreated {
 					t.Fatalf("review observation: %d %s", r.Code, r.Body)
 				}
@@ -3106,7 +3106,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 			t.Fatalf("marker queue: %d %s", queue.Code, queue.Body)
 		}
 		evidence := etcdstore.ExternalRemovalMarkerApprovalEvidence{ChallengeSHA256: selection.ChallengeSHA256, ReviewRunID: 123, RepositoryID: 7, EnvironmentID: 10, ReviewerID: 9,
-			WorkflowSHA256: "b65b3724ad468d0ab38d3fe83831d70278cff8d1e812663e05316482f4ac6af7", WorkflowCommit: strings.Repeat("a", 40), TranscriptSHA256: strings.Repeat("b", 64),
+			WorkflowSHA256: "8aa9139dca1be24cf1b4993478675594b10d015cf2977fbb450f285b63600978", WorkflowCommit: strings.Repeat("a", 40), TranscriptSHA256: strings.Repeat("b", 64),
 			SourceCommit: challenge.Binding.Review.SourceCommit, ObservedAt: time.Now().UTC().Truncate(time.Microsecond)}
 		if denied := call(http.MethodPost, observationPath, "", token(handler.ScopePlatformOperate), evidence); denied.Code != http.StatusForbidden {
 			t.Fatalf("operator observation: %d", denied.Code)
