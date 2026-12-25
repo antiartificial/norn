@@ -16,15 +16,16 @@ import (
 )
 
 type fakeRuntime struct {
-	mu      sync.Mutex
-	live    map[string]string
-	failing map[string]bool
-	imports int
-	starts  int
+	mu            sync.Mutex
+	live          map[string]string
+	failing       map[string]bool
+	failingRemove map[string]bool
+	imports       int
+	starts        int
 }
 
 func newFakeRuntime() *fakeRuntime {
-	return &fakeRuntime{live: map[string]string{}, failing: map[string]bool{}}
+	return &fakeRuntime{live: map[string]string{}, failing: map[string]bool{}, failingRemove: map[string]bool{}}
 }
 
 func (f *fakeRuntime) Import(context.Context, string, string, string) error {
@@ -57,6 +58,9 @@ func (f *fakeRuntime) ProbeWorker(_ context.Context, name string) (string, error
 func (f *fakeRuntime) Remove(_ context.Context, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failingRemove[name] {
+		return errors.New("removal failed")
+	}
 	delete(f.live, name)
 	delete(f.failing, name)
 	return nil
@@ -208,6 +212,85 @@ func TestRestartReconcilesVerifiedRouteAndWorker(t *testing.T) {
 	want := targetFor(input)
 	if port != want.Port || revision != input.Revision {
 		t.Fatalf("reconciled route port=%d revision=%q", port, revision)
+	}
+}
+
+func TestRestartPreservesInterruptedAttemptForExplicitRecovery(t *testing.T) {
+	dir := t.TempDir()
+	runtime := newFakeRuntime()
+	first := newDaemon(dir, runtime, newFakeRoute(t), "")
+	baseline := runRequest{
+		Action: "deploy", OperationID: "29ddc7dc-7095-4ae9-9671-e679d3330389",
+		Revision: strings.Repeat("a", 40), Artifact: "sha256:" + strings.Repeat("1", 64), Attempt: "0000000000000001",
+	}
+	candidate := runRequest{
+		Action: "deploy", OperationID: "fef10b9d-dbc9-4870-bb0e-cae09cd6f71c",
+		Revision: strings.Repeat("b", 40), Artifact: "sha256:" + strings.Repeat("2", 64), Attempt: "0000000000000002",
+	}
+	for _, input := range []runRequest{baseline, candidate} {
+		if err := os.WriteFile(filepath.Join(dir, input.Revision+".tar"), []byte("trusted"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if response := requestRun(t, first.handler(), requestJSON(baseline)); response.Code != http.StatusOK {
+		t.Fatal(response.Body.String())
+	}
+	runtime.failing[targetFor(candidate).Worker] = true
+	runtime.failingRemove[targetFor(candidate).Endpoint] = true
+	response := requestRun(t, first.handler(), requestJSON(candidate))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"Stage":"attention"`) {
+		t.Fatalf("interrupted response %d %s", response.Code, response.Body.String())
+	}
+
+	restarted := newDaemon(dir, runtime, newFakeRoute(t), "")
+	if err := reconcileOnStart(t.Context(), restarted); err != nil {
+		t.Fatal(err)
+	}
+	if _, revision := restarted.route.Active(); revision != baseline.Revision {
+		t.Fatal("last verified route was not restored")
+	}
+	response = requestRun(t, restarted.handler(), `{"Action":"status"}`)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"Stage":"attention"`) || !strings.Contains(response.Body.String(), candidate.OperationID) {
+		t.Fatalf("status response %d %s", response.Code, response.Body.String())
+	}
+	delete(runtime.failingRemove, targetFor(candidate).Endpoint)
+	candidate.Action = "recover"
+	response = requestRun(t, restarted.handler(), requestJSON(candidate))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"Stage":"rolled-back"`) {
+		t.Fatalf("recover response %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestEventsAreNewestFirstAndCorruptionFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	daemon := newDaemon(dir, newFakeRuntime(), newFakeRoute(t), "")
+	input := runRequest{
+		Action: "deploy", OperationID: "29ddc7dc-7095-4ae9-9671-e679d3330389",
+		Revision: strings.Repeat("a", 40), Artifact: "sha256:" + strings.Repeat("1", 64), Attempt: "0000000000000001",
+	}
+	if err := os.WriteFile(filepath.Join(dir, input.Revision+".tar"), []byte("trusted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if response := requestRun(t, daemon.handler(), requestJSON(input)); response.Code != http.StatusOK {
+		t.Fatal(response.Body.String())
+	}
+	request := httptest.NewRequest(http.MethodGet, "/events", nil)
+	response := httptest.NewRecorder()
+	daemon.handler().ServeHTTP(response, request)
+	var events []struct {
+		Operation string `json:"operation"`
+		Stage     string `json:"stage"`
+	}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &events) != nil || len(events) != 4 || events[0].Stage != "verified" || events[3].Stage != "starting" || events[0].Operation != input.OperationID {
+		t.Fatalf("events response %d %s", response.Code, response.Body.String())
+	}
+	if err := os.WriteFile(filepath.Join(dir, checkpointApp+".events.jsonl"), []byte("not-json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	response = httptest.NewRecorder()
+	daemon.handler().ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable || response.Body.String() != "{\"Error\":\"events_unavailable\"}\n" {
+		t.Fatalf("corrupt events response %d %s", response.Code, response.Body.String())
 	}
 }
 

@@ -97,6 +97,35 @@ describe('LocalDeployment', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/conflict or hold/i)
     expect(screen.queryByRole('button', { name: 'Retry same attempt' })).not.toBeInTheDocument()
   })
+
+  it('renders validated history newest first and discards unsafe entries', async () => {
+    mockFetch(json({ ...deploymentReceipt(), timeline: [
+      { operationId: 'operation:older', stage: 'starting', observedAt: '2026-12-25T12:00:00Z', reason: '' },
+      { operationId: '<unsafe>', stage: 'verified', observedAt: '2026-12-25T12:30:00Z', reason: '' },
+      { operationId: 'operation:newer', stage: 'interrupted', observedAt: '2026-12-25T12:20:00Z', reason: 'transport_lost' },
+    ] }))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    const history = await screen.findByRole('heading', { name: 'Execution history' })
+    const items = within(history.parentElement!).getAllByRole('listitem')
+    expect(items).toHaveLength(2)
+    expect(items[0]).toHaveTextContent('operation:newer')
+    expect(items[1]).toHaveTextContent('operation:older')
+    expect(screen.queryByText('<unsafe>')).not.toBeInTheDocument()
+    expect(screen.getByText(/Review the revision and artifact/i)).toBeInTheDocument()
+  })
+
+  it('refreshes on visibility without posting or retaining stale confirmation', async () => {
+    const fetch = mockFetch(json(deploymentReceipt()), json(deploymentReceipt({ canDeploy: false, status: 'blocked' })))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Deploy to local guest' }))
+
+    fireEvent(document, new Event('visibilitychange'))
+
+    expect(await screen.findByText('blocked')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
+  })
 })
 
 function deploymentReceipt(overrides: Partial<LocalDeploymentReceipt> = {}): LocalDeploymentReceipt {
@@ -117,6 +146,7 @@ function baseDeploymentReceipt(): LocalDeploymentReceipt {
     reason: '',
     canDeploy: true,
     canRecover: false,
+    timeline: [],
   }
 }
 

@@ -23,24 +23,33 @@ var (
 	errDeploymentNotFound = errors.New("launch deployment grant not found")
 	errDeploymentConflict = errors.New("launch deployment conflict")
 
-	deploymentDigestPattern   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-	deploymentRevisionPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	deploymentReasonPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	deploymentDigestPattern    = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	deploymentRevisionPattern  = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	deploymentReasonPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	deploymentOperationPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 )
 
+type deploymentEvent struct {
+	OperationID string `json:"operationId"`
+	Stage       string `json:"stage"`
+	ObservedAt  string `json:"observedAt"`
+	Reason      string `json:"reason"`
+}
+
 type deploymentResult struct {
-	ReviewID       string `json:"reviewId"`
-	Digest         string `json:"digest"`
-	Revision       string `json:"revision"`
-	Artifact       string `json:"artifact"`
-	Target         string `json:"target"`
-	Status         string `json:"status"`
-	OperationID    string `json:"operationId"`
-	ActiveRevision string `json:"activeRevision"`
-	ObservedAt     string `json:"observedAt"`
-	Reason         string `json:"reason"`
-	CanDeploy      bool   `json:"canDeploy"`
-	CanRecover     bool   `json:"canRecover"`
+	ReviewID       string            `json:"reviewId"`
+	Digest         string            `json:"digest"`
+	Revision       string            `json:"revision"`
+	Artifact       string            `json:"artifact"`
+	Target         string            `json:"target"`
+	Status         string            `json:"status"`
+	OperationID    string            `json:"operationId"`
+	ActiveRevision string            `json:"activeRevision"`
+	ObservedAt     string            `json:"observedAt"`
+	Reason         string            `json:"reason"`
+	CanDeploy      bool              `json:"canDeploy"`
+	CanRecover     bool              `json:"canRecover"`
+	Timeline       []deploymentEvent `json:"timeline,omitempty"`
 }
 
 type deploymentRequest struct {
@@ -207,6 +216,42 @@ func validateDeploymentResult(result deploymentResult, review launchreview.Revie
 	}
 	if result.Reason != "" && !deploymentReasonPattern.MatchString(result.Reason) {
 		return errors.New("invalid deployment reason")
+	}
+	if err := validateDeploymentTimeline(result.Timeline); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateDeploymentTimeline(timeline []deploymentEvent) error {
+	if len(timeline) > 32 {
+		return errors.New("deployment timeline is too long")
+	}
+	var previous time.Time
+	for index, event := range timeline {
+		if !deploymentOperationPattern.MatchString(event.OperationID) {
+			return errors.New("invalid deployment timeline operation ID")
+		}
+		switch event.Stage {
+		case "starting", "verifying", "promoting", "verified", "rolled-back", "blocked", "attention", "interrupted":
+		default:
+			return errors.New("invalid deployment timeline stage")
+		}
+		observed, err := time.Parse(time.RFC3339, event.ObservedAt)
+		if err != nil || !strings.HasSuffix(event.ObservedAt, "Z") {
+			return errors.New("invalid deployment timeline observation time")
+		}
+		_, offset := observed.Zone()
+		if offset != 0 {
+			return errors.New("deployment timeline observation time is not UTC")
+		}
+		if index > 0 && observed.After(previous) {
+			return errors.New("deployment timeline is not newest first")
+		}
+		if event.Reason != "" && !deploymentReasonPattern.MatchString(event.Reason) {
+			return errors.New("invalid deployment timeline reason")
+		}
+		previous = observed
 	}
 	return nil
 }

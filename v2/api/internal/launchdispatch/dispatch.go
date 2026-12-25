@@ -122,14 +122,21 @@ func execute(ctx context.Context, dir, key, binding, kind string, recovery bool,
 		if prior.Binding != binding || prior.Kind != kind {
 			return launchcheckpoint.State{}, fmt.Errorf("%w: idempotency key was used for another attempt", ErrConflict)
 		}
+		if prior.Status == "interrupted" {
+			return launchcheckpoint.State{}, fmt.Errorf("%w: recovery attempt was superseded", ErrConflict)
+		}
 		if prior.Status == "complete" || prior.Error != "" {
 			return replay(prior)
+		}
+		if prior.Status != "pending" || state.Pending != key {
+			return launchcheckpoint.State{}, fmt.Errorf("%w: invalid pending entry", ErrCorrupt)
 		}
 		if !recovery {
 			return launchcheckpoint.State{}, fmt.Errorf("%w: dispatch outcome requires explicit recovery", ErrConflict)
 		}
 		// A recovery callback is reconciliation by contract. If the process
-		// stopped before recording its result, repeating it is the safe path.
+		// stopped before recording its result, repeating this still-current
+		// attempt is the safe path. Superseded recovery keys never run again.
 	} else {
 		if state.Pending != "" && !recovery {
 			return launchcheckpoint.State{}, fmt.Errorf("%w: another attempt requires explicit recovery", ErrConflict)
@@ -262,6 +269,7 @@ func validateLedger(state ledger) error {
 			return fmt.Errorf("%w: invalid pending entry", ErrCorrupt)
 		}
 	}
+	pendingEntries := 0
 	for key, record := range state.Entries {
 		if !validKey(key) || !bindingPattern.MatchString(record.Binding) {
 			return fmt.Errorf("%w: invalid entry identity", ErrCorrupt)
@@ -272,9 +280,18 @@ func validateLedger(state ledger) error {
 		if record.Status != "pending" && record.Status != "complete" && record.Status != "interrupted" {
 			return fmt.Errorf("%w: invalid entry status", ErrCorrupt)
 		}
+		if record.Status == "pending" {
+			pendingEntries++
+			if state.Pending != key {
+				return fmt.Errorf("%w: unreferenced pending entry", ErrCorrupt)
+			}
+		}
 		if record.Status == "complete" && record.Error != "" {
 			return fmt.Errorf("%w: completed entry contains an error", ErrCorrupt)
 		}
+	}
+	if (state.Pending == "") != (pendingEntries == 0) || pendingEntries > 1 {
+		return fmt.Errorf("%w: invalid pending entries", ErrCorrupt)
 	}
 	return nil
 }

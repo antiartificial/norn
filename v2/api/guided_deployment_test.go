@@ -44,6 +44,9 @@ func TestDeploymentHandlerStatusAndExplicitDeploy(t *testing.T) {
 	if err := json.Unmarshal(get.Body.Bytes(), &result); err != nil || result.ReviewID != review.ID || !result.CanDeploy {
 		t.Fatalf("invalid GET result: %#v, %v", result, err)
 	}
+	if len(result.Timeline) != 2 || result.Timeline[0].Stage != "verified" {
+		t.Fatalf("invalid GET timeline: %#v", result.Timeline)
+	}
 
 	body := `{"action":"deploy","digest":"` + review.Digest + `","revision":"` + review.Scenario.Plan.Intent.Revision + `","artifact":"` + deploymentArtifact + `","target":"local-guest"}`
 	post := deploymentCall(router, review.ID, http.MethodPost, "operator", handler.ScopeAPIWrite, "deploy-1", body)
@@ -128,6 +131,38 @@ func TestDeploymentHandlerRejectsInvalidRequestsAndCallbackState(t *testing.T) {
 	})
 	if response := deploymentCall(invalid, review.ID, http.MethodGet, "operator", handler.ScopeAPIRead, "", ""); response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("invalid callback result returned %d", response.Code)
+	}
+}
+
+func TestDeploymentHandlerRejectsInvalidTimeline(t *testing.T) {
+	api, review, _, _ := deploymentFixture(t)
+	tests := map[string][]deploymentEvent{
+		"unsafe operation id": {{OperationID: "operation id", Stage: "verified", ObservedAt: "2026-12-25T18:00:00Z"}},
+		"unknown stage":       {{OperationID: "operation-1", Stage: "complete", ObservedAt: "2026-12-25T18:00:00Z"}},
+		"non utc time":        {{OperationID: "operation-1", Stage: "verified", ObservedAt: "2026-12-25T12:00:00-06:00"}},
+		"unsafe reason":       {{OperationID: "operation-1", Stage: "blocked", ObservedAt: "2026-12-25T18:00:00Z", Reason: "secret detail"}},
+		"oldest first": {
+			{OperationID: "operation-1", Stage: "starting", ObservedAt: "2026-12-25T17:00:00Z"},
+			{OperationID: "operation-1", Stage: "verified", ObservedAt: "2026-12-25T18:00:00Z"},
+		},
+	}
+	tooLong := make([]deploymentEvent, 33)
+	for index := range tooLong {
+		tooLong[index] = deploymentEvent{OperationID: "operation-1", Stage: "verified", ObservedAt: "2026-12-25T18:00:00Z"}
+	}
+	tests["more than 32"] = tooLong
+
+	for name, timeline := range tests {
+		t.Run(name, func(t *testing.T) {
+			router := deploymentRouter(api, func(context.Context, string, launchreview.Review, launchapproval.Receipt, string, string, string) (deploymentResult, error) {
+				result := validDeploymentResult(review, deploymentArtifact)
+				result.Timeline = timeline
+				return result, nil
+			})
+			if response := deploymentCall(router, review.ID, http.MethodGet, "operator", handler.ScopeAPIRead, "", ""); response.Code != http.StatusServiceUnavailable {
+				t.Fatalf("invalid timeline returned %d: %s", response.Code, response.Body)
+			}
+		})
 	}
 }
 
@@ -222,5 +257,9 @@ func validDeploymentResult(review launchreview.Review, artifact string) deployme
 		Reason:         "",
 		CanDeploy:      true,
 		CanRecover:     false,
+		Timeline: []deploymentEvent{
+			{OperationID: "local-operation-1", Stage: "verified", ObservedAt: "2026-12-25T18:00:00Z", Reason: ""},
+			{OperationID: "local-operation-1", Stage: "starting", ObservedAt: "2026-12-25T17:59:00Z", Reason: ""},
+		},
 	}
 }

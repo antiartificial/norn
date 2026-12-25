@@ -614,7 +614,7 @@ function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, 
         onConfirm={() => { setConfirmCancel(false); void operatorAction('cancel') }}
       />
     </section>
-    {executorEnabled && !adminTarget && review && receiptMatches && receipt?.status === 'rehearsed' && <LocalDeployment reviewId={review.id} digest={review.digest} revision={review.scenario.plan.intent.revision} />}
+    {executorEnabled && !adminTarget && review && receiptMatches && receipt?.status === 'rehearsed' && <LocalDeployment key={review.id + review.digest} reviewId={review.id} digest={review.digest} revision={review.scenario.plan.intent.revision} />}
   </>)
 }
 

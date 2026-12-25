@@ -21,6 +21,7 @@ import (
 	"norn/v2/api/internal/launchapproval"
 	cp "norn/v2/api/internal/launchcheckpoint"
 	"norn/v2/api/internal/launchdispatch"
+	"norn/v2/api/internal/launchexec"
 	"norn/v2/api/internal/launchqueue"
 	"norn/v2/api/internal/launchreview"
 	"norn/v2/api/internal/launchservice"
@@ -117,8 +118,12 @@ func (x *localExecutor) call(ctx context.Context, path string, in, out any) erro
 	if resp.StatusCode != 200 {
 		return errors.New("local executor unavailable")
 	}
-	b, e := io.ReadAll(io.LimitReader(resp.Body, 65537))
-	if e != nil || len(b) > 65536 {
+	limit := 65536
+	if path == "/events" {
+		limit = 1 << 20
+	}
+	b, e := io.ReadAll(io.LimitReader(resp.Body, int64(limit+1)))
+	if e != nil || len(b) > limit {
 		return errors.New("invalid executor response")
 	}
 	return json.Unmarshal(b, out)
@@ -269,7 +274,30 @@ func (x *localExecutor) execute(ctx context.Context, actor string, v launchrevie
 			result.Reason = state.Reason
 		}
 	}
+	// Read history only for the authorized revision. A missing audit trail
+	// must never prompt a fresh mutation after a transport failure.
+	if !busy && !state.UpdatedAt.IsZero() {
+		var events []launchexec.Event
+		if err := x.call(ctx, "/events", nil, &events); err != nil {
+			return zero, err
+		}
+		result.Timeline = deploymentTimeline(events, grant.Revision)
+	}
 	return result, nil
+}
+
+func deploymentTimeline(events []launchexec.Event, revision string) []deploymentEvent {
+	var history []deploymentEvent
+	for _, event := range events {
+		if event.PendingRevision != revision && !(event.PendingRevision == "" && event.ResultingRevision == revision) {
+			continue
+		}
+		history = append(history, deploymentEvent{OperationID: event.Operation, Stage: event.Stage, ObservedAt: event.Timestamp.UTC().Format(time.RFC3339Nano), Reason: event.ReasonCode})
+		if len(history) == 32 {
+			break
+		}
+	}
+	return history
 }
 
 // Display subjects and token IDs are not the operator aliases on receipts.

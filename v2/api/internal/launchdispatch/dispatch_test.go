@@ -116,6 +116,73 @@ func TestInterruptedProcessLeavesStalePendingForExplicitRecovery(t *testing.T) {
 	}
 }
 
+func TestInterruptedRecoveryCallbackResumesAndReplays(t *testing.T) {
+	if os.Getenv("NORN_LAUNCHDISPATCH_RECOVERY_HELPER") == "1" {
+		dir := os.Getenv("NORN_LAUNCHDISPATCH_DIR")
+		_, _ = Recover(context.Background(), dir, "recovery", binding('d'), func() (launchcheckpoint.State, error) {
+			os.Exit(23)
+			return launchcheckpoint.State{}, nil
+		})
+		os.Exit(24)
+	}
+
+	dir := t.TempDir()
+	if _, err := Do(context.Background(), dir, "dispatch", testBinding, func() (launchcheckpoint.State, error) {
+		return launchcheckpoint.State{Stage: "attention"}, errors.New("outcome uncertain")
+	}); err == nil {
+		t.Fatal("Do error = nil; want uncertain outcome")
+	}
+
+	command := exec.Command(os.Args[0], "-test.run=^TestInterruptedRecoveryCallbackResumesAndReplays$")
+	command.Env = append(os.Environ(), "NORN_LAUNCHDISPATCH_RECOVERY_HELPER=1", "NORN_LAUNCHDISPATCH_DIR="+dir)
+	if output, err := command.CombinedOutput(); err == nil {
+		t.Fatalf("helper unexpectedly succeeded: %s", output)
+	} else if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 23 {
+		t.Fatalf("helper exit = %v: %s; want 23", err, output)
+	}
+
+	pending, err := Pending(dir)
+	if err != nil || !pending {
+		t.Fatalf("Pending after interrupted recovery = %t, %v; want true, nil", pending, err)
+	}
+	want := launchcheckpoint.State{Stage: "verified", Reason: "recovered_after_restart"}
+	var calls atomic.Int32
+	for range 2 {
+		got, err := Recover(context.Background(), dir, "recovery", binding('d'), func() (launchcheckpoint.State, error) {
+			calls.Add(1)
+			return want, nil
+		})
+		if err != nil || got != want {
+			t.Fatalf("Recover = %#v, %v; want %#v, nil", got, err, want)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("resumed callback calls = %d; want 1", calls.Load())
+	}
+}
+
+func TestSupersededRecoveryCannotRunAgain(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Recover(context.Background(), dir, "old-recovery", binding('e'), func() (launchcheckpoint.State, error) {
+		return launchcheckpoint.State{}, errors.New("uncertain")
+	}); err == nil {
+		t.Fatal("first Recover error = nil; want uncertain outcome")
+	}
+	if _, err := Recover(context.Background(), dir, "new-recovery", binding('f'), func() (launchcheckpoint.State, error) {
+		return launchcheckpoint.State{Stage: "verified"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	if _, err := Recover(context.Background(), dir, "old-recovery", binding('e'), func() (launchcheckpoint.State, error) {
+		called = true
+		return launchcheckpoint.State{}, nil
+	}); !errors.Is(err, ErrConflict) || called {
+		t.Fatalf("superseded Recover = %v, called=%t; want ErrConflict, false", err, called)
+	}
+}
+
 func TestConcurrentAttemptReturnsBusy(t *testing.T) {
 	dir := t.TempDir()
 	entered := make(chan struct{})

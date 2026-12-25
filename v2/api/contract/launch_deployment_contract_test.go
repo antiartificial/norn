@@ -56,6 +56,12 @@ func TestLaunchDeploymentPathIsExplicitLocalExecution(t *testing.T) {
 			t.Errorf("POST description must state %q", required)
 		}
 	}
+	getDescription := strings.ToLower(get["description"].(string))
+	for _, required := range []string{"timeline", "historical", "newest first", "this revision", "candeploy", "canrecover", "never post automatically"} {
+		if !strings.Contains(getDescription, required) {
+			t.Errorf("GET description must state %q", required)
+		}
+	}
 }
 
 func TestLaunchDeploymentAttemptKeyContract(t *testing.T) {
@@ -104,6 +110,25 @@ func TestLaunchDeploymentSchemasAreExactAndLocalOnly(t *testing.T) {
 		if properties[field].(map[string]interface{})["type"] != "boolean" {
 			t.Errorf("LaunchDeploymentResult.%s must be a boolean", field)
 		}
+	}
+	timeline := properties["timeline"].(map[string]interface{})
+	if timeline["type"] != "array" || timeline["maxItems"] != 32 || timeline["items"].(map[string]interface{})["$ref"] != "#/components/schemas/LaunchDeploymentEvent" {
+		t.Errorf("LaunchDeploymentResult.timeline = %v", timeline)
+	}
+
+	event := schemas["LaunchDeploymentEvent"].(map[string]interface{})
+	assertStrictLaunchSchema(t, "LaunchDeploymentEvent", event, []string{"operationId", "stage", "observedAt", "reason"})
+	eventProperties := event["properties"].(map[string]interface{})
+	operationID := eventProperties["operationId"].(map[string]interface{})
+	if operationID["pattern"] != "^[A-Za-z0-9._:-]+$" || operationID["minLength"] != 1 || operationID["maxLength"] != 128 {
+		t.Errorf("LaunchDeploymentEvent.operationId = %v", operationID)
+	}
+	assertLaunchEnum(t, "LaunchDeploymentEvent.stage", eventProperties["stage"].(map[string]interface{})["enum"], []string{"starting", "verifying", "promoting", "verified", "rolled-back", "blocked", "attention", "interrupted"})
+	if eventProperties["reason"].(map[string]interface{})["pattern"] != "^(?:|[a-z0-9][a-z0-9_-]{0,62})$" {
+		t.Errorf("LaunchDeploymentEvent.reason = %v", eventProperties["reason"])
+	}
+	if pattern := eventProperties["observedAt"].(map[string]interface{})["pattern"].(string); !strings.HasSuffix(pattern, "Z$") {
+		t.Errorf("LaunchDeploymentEvent.observedAt must be RFC3339 UTC, got %q", pattern)
 	}
 	for field, pattern := range map[string]string{
 		"reviewId":       "^[0-9a-f]{32}$",

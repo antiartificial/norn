@@ -119,6 +119,7 @@ func newDaemon(dir string, rt containerRuntime, route router, failCanaryOnce str
 func (d *daemon) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/run", d.serveRun)
+	mux.HandleFunc("/events", d.serveEvents)
 	mux.HandleFunc("/inventory", d.serveInventory)
 	mux.HandleFunc("/healthz", d.serveHealth)
 	return mux
@@ -317,6 +318,19 @@ func (d *daemon) consumeCanaryFault(revision string) (string, error) {
 		return "", fmt.Errorf("sync canary marker directory: %w", err)
 	}
 	return "canary", nil
+}
+
+func (d *daemon) serveEvents(w http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	events, err := launchexec.Events(d.dir, checkpointApp)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "events_unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, events)
 }
 
 func (d *daemon) serveInventory(w http.ResponseWriter, request *http.Request) {
@@ -522,19 +536,21 @@ func reconcileOnStart(ctx context.Context, d *daemon) error {
 	if state.Stage == "blocked" && state.Pending == (launchcheckpoint.Target{}) && state.Active == (launchcheckpoint.Target{}) {
 		return nil
 	}
-	interrupted := state.Pending != (launchcheckpoint.Target{})
-	err = d.runner.Recover(ctx)
-	if err == nil {
+	// Preserve incomplete work for an explicit, checkpoint-bound recovery.
+	// Starting the private daemon must not hide the durable failure or mutate
+	// pending/cleanup state before the operator can inspect it.
+	if state.Pending != (launchcheckpoint.Target{}) || state.Retiring != (launchcheckpoint.Target{}) || state.Stage == "attention" {
+		// Restore only a freshly probed baseline. Even if it is unavailable,
+		// keep the private status and recovery routes reachable.
+		a := state.Active
+		if a.Worker != "" && a.Endpoint != "" {
+			if rev, err := d.runtime.ProbeWorker(ctx, a.Worker); err == nil && rev == a.Revision {
+				_ = d.route.Promote(ctx, a.Port, a.Revision)
+			}
+		}
 		return nil
 	}
-	state, readErr := launchcheckpoint.Read(d.dir, checkpointApp)
-	if readErr != nil {
-		return errors.Join(err, readErr)
-	}
-	if interrupted && (state.Stage == "rolled-back" || state.Stage == "blocked") && state.Pending == (launchcheckpoint.Target{}) {
-		return nil
-	}
-	return err
+	return d.runner.Recover(ctx)
 }
 
 func run(ctx context.Context, dir, failCanaryOnce string) error {

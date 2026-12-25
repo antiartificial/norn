@@ -2,9 +2,11 @@ package main
 
 import (
 	"norn/v2/api/config"
+	"norn/v2/api/internal/launchexec"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLocalExecutorIsolation(t *testing.T) {
@@ -39,5 +41,20 @@ func TestLocalExecutorIsolation(t *testing.T) {
 	}
 	if _, err := newLocalExecutor(root); err == nil {
 		t.Fatal("accepted shared directory")
+	}
+}
+
+func TestDeploymentTimelineScope(t *testing.T) {
+	now := time.Now().UTC()
+	events := []launchexec.Event{
+		{PendingRevision: "other", ResultingRevision: "a", Stage: "rolled-back"},
+		{PendingRevision: "a", ResultingRevision: "other", Stage: "rolled-back", Operation: "attempt", ReasonCode: "interrupted_attempt", Timestamp: now},
+	}
+	for i := 0; i < 40; i++ {
+		events = append(events, launchexec.Event{PendingRevision: "a", Stage: "starting", Timestamp: now})
+	}
+	got := deploymentTimeline(events, "a")
+	if len(got) != 32 || got[0].OperationID != "attempt" || got[0].Reason != "interrupted_attempt" || got[0].ObservedAt != now.Format(time.RFC3339Nano) {
+		t.Fatalf("invalid revision history %+v", got)
 	}
 }

@@ -8,7 +8,9 @@ import { GuidedLaunch } from '../src/features/workload-launch/GuidedLaunch.tsx'
 const file = process.env.NORN_LAB_SESSION
 it.runIf(file)('deploys the baseline or retries the rolled-back local candidate', async () => {
   const info = JSON.parse(readFileSync(file, 'utf8'))
-  const candidate = process.env.NORN_LAB_RETRY === '1'
+  const mode = process.env.NORN_LAB_RETRY
+  const candidate = mode !== '0'
+  const recovery = mode === 'recover'
   const review = candidate ? info.candidate : info.combined
   const revision = candidate ? info.candidateRevision : info.combinedRevision
   expect(info.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
@@ -18,18 +20,39 @@ it.runIf(file)('deploys the baseline or retries the rolled-back local candidate'
     const caps = await apiFetch('/api/v1/capabilities')
     expect(caps.features).toContain('launch-executor-local-v1')
     render(<GuidedLaunch initialReviewId={review} executorEnabled />)
-    const button = await screen.findByRole('button', { name: 'Deploy to local guest' }, { timeout: 10000 })
+    if (mode === 'reopen') {
+      const history = await screen.findByRole('heading', { name: 'Execution history' }, { timeout: 10000 })
+      expect(history.parentElement.textContent).toContain('interrupted_attempt')
+      expect(history.parentElement.textContent).toContain('worker_canary_failed')
+      expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).toBeNull()
+      expect(screen.getByText(/Deployment verified. No further action/i)).toBeTruthy()
+      return
+    }
+    const button = await screen.findByRole('button', { name: recovery ? 'Recover local guest' : 'Deploy to local guest' }, { timeout: 10000 })
     const panel = within(button.closest('article'))
-    expect(panel.getByText(candidate ? 'rolled-back' : 'ready')).toBeTruthy()
+    expect(panel.getByText(recovery ? 'attention' : candidate ? 'rolled-back' : 'ready', { selector: 'header span' })).toBeTruthy()
     if (candidate) {
-      expect(panel.getByText('worker_canary_failed')).toBeTruthy()
+      expect(panel.getByText('Execution history')).toBeTruthy()
       expect(panel.getByText(info.combinedRevision)).toBeTruthy()
     }
     fireEvent.click(button)
-    const dialog = screen.getByRole('dialog', { name: 'Deploy to local guest?' })
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm local deployment' }))
-    await panel.findByText('verified', {}, { timeout: 45000 })
+    const dialog = screen.getByRole('dialog', { name: recovery ? 'Recover local guest?' : 'Deploy to local guest?' })
+    fireEvent.click(within(dialog).getByRole('button', { name: recovery ? 'Confirm recovery' : 'Confirm local deployment' }))
+    if (mode === 'crash') {
+      await screen.findByRole('button', { name: 'Retry same attempt' }, { timeout: 45000 })
+      return
+    }
+    await panel.findByText(recovery ? 'rolled-back' : 'verified', { selector: 'header span' }, { timeout: 45000 })
+    if (mode === 'lost') await screen.findByText(/reply was lost/i)
     const saved = await apiFetch('/api/v1/launch/reviews/' + review + '/deployment')
+    expect(saved.timeline[0].stage).toBe(saved.status)
+    if (recovery) {
+      expect(saved.activeRevision).toBe(info.combinedRevision)
+      expect(saved.canRecover).toBe(false)
+      expect(saved.canDeploy).toBe(true)
+      expect(saved.reason).toBe('interrupted_attempt')
+      return
+    }
     expect(saved.status).toBe('verified')
     expect(saved.activeRevision).toBe(revision)
     expect(saved.canDeploy).toBe(false)

@@ -98,6 +98,14 @@ func TestSharedLocalLab(t *testing.T) {
 			return
 		}
 		req := handler.WithAccessPrincipal(r, &handler.AccessPrincipal{Source: handler.AccessPrincipalSourceManagedToken, Subject: "operator", TokenID: "operator", Scopes: []string{handler.ScopeAPIRead, handler.ScopeAPIWrite}})
+		// A lab-only one-shot fault closes the connection after the real
+		// handler durably finishes. No client can enable this through HTTP.
+		if r.Method == http.MethodPost && filepath.Base(r.URL.Path) == "deployment" && os.Remove(filepath.Join(root, "drop-next-reply")) == nil {
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, req)
+			t.Logf("dropped %s response after HTTP %d", r.Method, recorder.Code)
+			panic(http.ErrAbortHandler)
+		}
 		router.ServeHTTP(w, req)
 		t.Logf("%s %s", r.Method, r.URL.Path)
 	}))

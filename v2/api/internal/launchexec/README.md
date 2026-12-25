@@ -103,3 +103,36 @@ a newline. Never reuse this directory across users or guests.
    Replay an uncertain request with its original key.
 5. Create an empty done file in the host controller directory, close the
    forward, and destroy the disposable guest.
+
+## Interrupt a candidate during verification
+
+For the interruption variant, pause after step 2. Run the same opt-in web
+test with NORN_LAB_RETRY=crash. In the disposable guest only, watch new
+orders.events.jsonl records. Terminate the dedicated executor process with
+SIGKILL when the new candidate reaches verifying. Restart it in the same
+directory with the same fault configuration. A previously consumed canary
+fault must stay consumed.
+
+The saved review should show attention and offer only recovery. A fresh
+/healthz probe must return the baseline revision. The pending pair may
+still be running until explicit recovery. This fixture has no external
+effects. Real workers would need fencing before processing shared work.
+
+* Run the Mac test with TEST_RUNNER_NORN_LAB_VERIFY=interrupted. Check
+  that reopening reads the incomplete history without deploying.
+* Run the web test with NORN_LAB_RETRY=recover. Confirm the baseline
+  remains active and only its two containers remain. The newest event
+  should be rolled-back with reason interrupted_attempt.
+* Create an empty drop-next-reply file in the private controller directory.
+  The launchlab test server consumes it once, after accepting the next
+  deployment request, and closes the connection before replying. Run the
+  web test with NORN_LAB_RETRY=lost and check the server recorded HTTP 200.
+* Restart the executor. Use TEST_RUNNER_NORN_LAB_VERIFY=1 together with
+  TEST_RUNNER_NORN_LAB_INTERRUPTED=1, then NORN_LAB_RETRY=reopen on web.
+  Check for three candidate starts in total, two separate rollbacks and
+  one verified candidate. Neither refresh nor reopening should add starts.
+  Finish with steps 4 and 5 above.
+
+The latest 32 revision events are historical. Use current action flags to
+decide what can be confirmed. A past verifying event can remain visible
+while the executor waits for recovery.

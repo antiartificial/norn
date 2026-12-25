@@ -106,7 +106,7 @@ func (r Runner) reconcileAudit(ctx context.Context, state cp.State) (int, error)
 // Run holds the lease through rollback verification. A lost response after a
 // verified write can be replayed without creating another container.
 func (r Runner) Run(ctx context.Context, p cp.Target, fault string) error {
-	if !eventOperationPattern.MatchString(p.OperationID) || (p.Worker == "" && p.Endpoint == "") || (fault != "" && fault != "canary" && fault != "route") {
+	if !eventOperationPattern.MatchString(p.OperationID) || (p.Worker == "" && p.Endpoint == "") || (p.Worker != "" && p.Worker == p.Endpoint) || (fault != "" && fault != "canary" && fault != "route") {
 		return errors.New("invalid candidate")
 	}
 	return cp.WithLease(ctx, r.Dir, r.App, func() error {
@@ -130,7 +130,7 @@ func (r Runner) Run(ctx context.Context, p cp.Target, fault string) error {
 		if a == p {
 			return r.verify(ctx, a)
 		}
-		if a != (cp.Target{}) && ((a.Endpoint == "") != (p.Endpoint == "") || (a.Worker == "") != (p.Worker == "") || a.Endpoint != "" && (a.Endpoint == p.Endpoint || a.Port == p.Port) || a.Worker != "" && a.Worker == p.Worker) {
+		if a != (cp.Target{}) && ((a.Endpoint == "") != (p.Endpoint == "") || (a.Worker == "") != (p.Worker == "") || a.Endpoint != "" && (a.Endpoint == p.Endpoint || a.Endpoint == p.Worker || a.Port == p.Port) || a.Worker != "" && (a.Worker == p.Worker || a.Worker == p.Endpoint)) {
 			return errors.New("candidate collides with active workload or changes roles")
 		}
 		if e = r.transition(ctx, a, p, a, p, "starting", "", 0); e != nil {

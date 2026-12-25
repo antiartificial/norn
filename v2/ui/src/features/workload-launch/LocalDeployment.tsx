@@ -24,15 +24,35 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const requestSequence = useRef(0)
+  const pendingRef = useRef(false)
 
   useEffect(() => {
+    pendingRef.current = false
     void refresh()
     return () => { requestSequence.current++ }
   }, [reviewId, digest, revision])
 
+  useEffect(() => {
+    if (receipt?.status !== 'running') return
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refresh()
+    }, 5000)
+    return () => window.clearInterval(interval)
+  }, [receipt?.status, reviewId, digest, revision])
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void refresh()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [reviewId, digest, revision])
+
   async function refresh() {
-    if (pending) return
+    if (pendingRef.current) return
     const token = ++requestSequence.current
+    pendingRef.current = true
+    setConfirming(null)
     setPending('refresh')
     setLoading(true)
     setFailure(null)
@@ -43,6 +63,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
       if (token === requestSequence.current) {
         setReceipt(next)
         setMissing(false)
+        setConfirming(null)
       }
     } catch (caught) {
       if (token !== requestSequence.current) return
@@ -54,6 +75,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
       }
     } finally {
       if (token === requestSequence.current) {
+        pendingRef.current = false
         setPending(null)
         setLoading(false)
       }
@@ -61,7 +83,8 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
   }
 
   async function execute(action: LocalDeploymentAction, retryIntent?: DurableIntent) {
-    if (!receipt || pending || error || (failure && !retryIntent)) return
+    if (!receipt || pendingRef.current || error || (failure && !retryIntent)) return
+    if (!retryIntent && ((action === 'deploy' && !receipt.canDeploy) || (action === 'recover' && !receipt.canRecover))) return
     const before = receipt
     const intent = retryIntent ?? durableIntent(`launch-review:${reviewId}:local-execution:${action}`, {
       reviewId,
@@ -73,6 +96,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
       attempt: crypto.randomUUID(),
     })
     setConfirming(null)
+    pendingRef.current = true
     setPending(action)
     setFailure(null)
     setNotice(null)
@@ -104,6 +128,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
       } catch { /* preserve the original failure and retry key */ }
       setFailure({ kind: 'retryable', action, intent, message: deploymentError(caught) })
     } finally {
+      pendingRef.current = false
       setPending(null)
       setLoading(false)
     }
@@ -134,7 +159,17 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
         {canRecover && <Button type="button" size="sm" variant="danger" disabled={pending !== null} onClick={() => setConfirming('recover')}>Recover local guest</Button>}
         <Button type="button" size="sm" loading={pending === 'refresh'} disabled={pending !== null} onClick={() => void refresh()}>Refresh execution status</Button>
       </div>
-      {!canDeploy && !canRecover && <div className="guided-launch-notice" role="note">This grant currently permits no execution action. Refresh after the operator resolves its hold or running operation.</div>}
+      <div className="guided-launch-notice" role="note">{nextRecoveryAction(receipt)}</div>
+      {receipt.timeline.length > 0 && <section aria-labelledby="guided-local-history-title">
+        <h4 id="guided-local-history-title">Execution history</h4>
+        <p>Historical observations for this revision. History never starts an operation.</p>
+        <ol>
+          {receipt.timeline.map((item, index) => <li key={`${item.operationId}:${item.observedAt}:${index}`}>
+            <strong>{item.stage}</strong> · <time dateTime={item.observedAt}>{item.observedAt}</time><br />
+            <code>{item.operationId}</code>{item.reason ? ` · ${item.reason}` : ''}
+          </li>)}
+        </ol>
+      </section>}
     </article>}
     {notice && <div className="guided-launch-notice" role="status">{notice}</div>}
     {failure && <div className="guided-launch-error" role="alert"><span>{failure.message}</span>{failure.kind === 'retryable' && <Button type="button" size="sm" disabled={pending !== null} onClick={() => void execute(failure.action, failure.intent)}>Retry same attempt</Button>}</div>}
@@ -150,6 +185,16 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
       onConfirm={() => { if (confirming) void execute(confirming) }}
     />
   </section>
+}
+
+function nextRecoveryAction(receipt: LocalDeploymentReceipt): string {
+  if (receipt.canRecover) return 'Review the last attempt, then confirm recovery to reconcile the guest with its saved state.'
+  if (receipt.status === 'running') return 'Verification is in progress. This view refreshes automatically.'
+  if (receipt.status === 'verified') return 'Deployment verified. No further action is needed.'
+  if (receipt.canDeploy) return receipt.status === 'rolled-back'
+    ? 'The previous revision is active. Review the failure before trying again.'
+    : 'Review the revision and artifact before confirming deployment.'
+  return 'Refresh status after the operator resolves the hold.'
 }
 
 function changedAfterAttempt(before: LocalDeploymentReceipt, after: LocalDeploymentReceipt): boolean {
