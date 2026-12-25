@@ -7,7 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"norn/v2/api/internal/launchcheckpoint"
 )
@@ -247,6 +249,158 @@ func TestRecoverCanRunWithoutPendingAndReplays(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("callback calls = %d; want 1", calls.Load())
 	}
+}
+
+func TestResolveCompletesExactPendingDispatchAndReplays(t *testing.T) {
+	dir := t.TempDir()
+	wantErr := errors.New("response was lost")
+	if _, err := Do(context.Background(), dir, "dispatch", testBinding, func() (launchcheckpoint.State, error) {
+		return launchcheckpoint.State{Stage: "attention"}, wantErr
+	}); !errors.Is(err, wantErr) {
+		t.Fatalf("Do error = %v; want %v", err, wantErr)
+	}
+	terminal := terminalState("verified")
+	for range 2 {
+		if err := Resolve(dir, "dispatch", testBinding, terminal); err != nil {
+			t.Fatalf("Resolve = %v; want nil", err)
+		}
+	}
+	state, err := readLedger(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := state.Entries["dispatch"]
+	if state.Pending != "" || record.Status != "complete" || record.Error != "" || record.State != terminal {
+		t.Fatalf("resolved ledger = %#v", state)
+	}
+}
+
+func TestResolveRejectsConflictsAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Do(context.Background(), dir, "dispatch", testBinding, func() (launchcheckpoint.State, error) {
+		return launchcheckpoint.State{}, errors.New("uncertain")
+	}); err == nil {
+		t.Fatal("Do error = nil; want failure")
+	}
+	terminal := terminalState("verified")
+	for name, args := range map[string][2]string{
+		"wrong key":     {"other", testBinding},
+		"wrong binding": {"dispatch", binding('a')},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := Resolve(dir, args[0], args[1], terminal); !errors.Is(err, ErrConflict) {
+				t.Fatalf("Resolve = %v; want ErrConflict", err)
+			}
+		})
+	}
+
+	if _, err := Recover(context.Background(), dir, "recovery", binding('b'), func() (launchcheckpoint.State, error) {
+		return launchcheckpoint.State{}, errors.New("still uncertain")
+	}); err == nil {
+		t.Fatal("Recover error = nil; want failure")
+	}
+	if err := Resolve(dir, "dispatch", testBinding, terminal); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Resolve stale dispatch = %v; want ErrConflict", err)
+	}
+	if err := Resolve(dir, "recovery", binding('b'), terminal); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Resolve recovery = %v; want ErrConflict", err)
+	}
+}
+
+func TestResolveRejectsMalformedTerminalWithoutChangingLedger(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Do(context.Background(), dir, "dispatch", testBinding, func() (launchcheckpoint.State, error) {
+		return launchcheckpoint.State{}, errors.New("uncertain")
+	}); err == nil {
+		t.Fatal("Do error = nil; want failure")
+	}
+	before, err := os.ReadFile(filepath.Join(dir, "ledger.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	valid := terminalState("verified")
+	cases := map[string]launchcheckpoint.State{
+		"nonterminal":        func() launchcheckpoint.State { s := valid; s.Stage = "attention"; return s }(),
+		"missing attempt":    func() launchcheckpoint.State { s := valid; s.AttemptID = ""; return s }(),
+		"bad revision":       func() launchcheckpoint.State { s := valid; s.AttemptRevision = "bad"; return s }(),
+		"pending remains":    func() launchcheckpoint.State { s := valid; s.Pending = s.Active; return s }(),
+		"retiring remains":   func() launchcheckpoint.State { s := valid; s.Retiring = s.Active; return s }(),
+		"verified no active": func() launchcheckpoint.State { s := valid; s.Active = launchcheckpoint.Target{}; return s }(),
+		"blocked baseline":   func() launchcheckpoint.State { s := valid; s.Stage = "blocked"; return s }(),
+	}
+	for name, state := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := Resolve(dir, "dispatch", testBinding, state); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Resolve = %v; want ErrInvalid", err)
+			}
+		})
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "ledger.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("failed Resolve changed ledger")
+	}
+}
+
+func TestResolveUsesLedgerLock(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Do(context.Background(), dir, "dispatch", testBinding, func() (launchcheckpoint.State, error) {
+		return launchcheckpoint.State{}, errors.New("uncertain")
+	}); err == nil {
+		t.Fatal("Do error = nil; want failure")
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "ledger.lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	if err := Resolve(dir, "dispatch", testBinding, terminalState("verified")); !errors.Is(err, ErrBusy) {
+		t.Fatalf("Resolve = %v; want ErrBusy", err)
+	}
+}
+
+func TestResolveAcceptsRollbackAndBlockedWithoutBaseline(t *testing.T) {
+	for _, stage := range []string{"rolled-back", "blocked"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			if _, err := Do(context.Background(), dir, "dispatch", testBinding, func() (launchcheckpoint.State, error) {
+				return launchcheckpoint.State{}, errors.New("uncertain")
+			}); err == nil {
+				t.Fatal("Do error = nil; want failure")
+			}
+			if err := Resolve(dir, "dispatch", testBinding, terminalState(stage)); err != nil {
+				t.Fatalf("Resolve = %v; want nil", err)
+			}
+		})
+	}
+}
+
+func terminalState(stage string) launchcheckpoint.State {
+	revision := "0123456789abcdef0123456789abcdef01234567"
+	state := launchcheckpoint.State{
+		AttemptID:       "operation-1",
+		AttemptRevision: revision,
+		Stage:           stage,
+		UpdatedAt:       time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC),
+	}
+	if stage != "blocked" {
+		state.Active = launchcheckpoint.Target{
+			OperationID: "baseline-operation",
+			Revision:    revision,
+			Digest:      testBinding,
+			Endpoint:    "orders-api",
+			Worker:      "orders-worker",
+			Port:        23456,
+		}
+	}
+	return state
 }
 
 func binding(fill byte) string {

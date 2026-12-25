@@ -183,6 +183,7 @@ func (x *localExecutor) execute(ctx context.Context, actor string, v launchrevie
 		if action == "recover" {
 			run = launchdispatch.Recover
 		}
+		var dispatched string
 		state, e = run(ctx, ledger, key, binding, func() (cp.State, error) {
 			var current cp.State
 			if err := x.call(ctx, "/run", command, &current); err != nil {
@@ -201,6 +202,7 @@ func (x *localExecutor) execute(ctx context.Context, actor string, v launchrevie
 					return cp.State{}, err
 				}
 				command.OperationID = accepted.Operation.ID
+				dispatched = command.OperationID
 			} else if action == "recover" {
 				if !pending && !needsRecovery(current) {
 					return current, nil
@@ -235,6 +237,9 @@ func (x *localExecutor) execute(ctx context.Context, actor string, v launchrevie
 			}
 			return result, nil
 		})
+		if e != nil && dispatched != "" && os.Getenv("NORN_LOCAL_AUTO_REPAIR") == "1" {
+			go x.observeDispatch(actor, v, grant, ledger, key, binding, dispatched)
+		}
 		if errors.Is(e, launchdispatch.ErrConflict) || errors.Is(e, launchdispatch.ErrBusy) {
 			return zero, errDeploymentConflict
 		}
@@ -316,4 +321,59 @@ func localLaunchOperator(r *http.Request) string {
 		return ""
 	}
 	return cfg.Operators[id]
+}
+
+// observeDispatch only reconciles a lost acknowledgement. It never sends
+// deploy or recovery commands. A stale grant, a different operation, or an
+// exhausted observation window leaves explicit recovery available.
+func (x *localExecutor) observeDispatch(actor string, v launchreview.Review, g localGrant, ledger, key, binding, operation string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		pending, err := launchdispatch.Pending(ledger)
+		if errors.Is(err, launchdispatch.ErrBusy) {
+			continue
+		}
+		if err != nil || !pending {
+			return
+		}
+		fresh, err := x.grant(actor, v)
+		if err != nil || fresh != g {
+			return
+		}
+		var state cp.State
+		req := guestCommand{Action: "status", Revision: g.Revision, Artifact: g.Artifact}
+		if err := x.call(ctx, "/run", req, &state); err != nil || !resolvedAttempt(state, g, operation) {
+			continue
+		}
+		fresh, err = x.grant(actor, v)
+		if err != nil || fresh != g {
+			return
+		}
+		if err := launchdispatch.Resolve(ledger, key, binding, state); !errors.Is(err, launchdispatch.ErrBusy) {
+			return
+		}
+	}
+}
+
+func resolvedAttempt(s cp.State, g localGrant, operation string) bool {
+	if operation == "" || s.AttemptID != operation || s.AttemptRevision != g.Revision || s.Pending != (cp.Target{}) || s.Retiring != (cp.Target{}) {
+		return false
+	}
+	switch s.Stage {
+	case "verified":
+		return s.Active.OperationID == operation && s.Active.Revision == g.Revision && s.Active.Digest == g.Artifact
+	case "rolled-back":
+		return g.Baseline != "" && s.Active.Revision == g.Baseline
+	case "blocked":
+		return g.Baseline == "" && s.Active == (cp.Target{})
+	}
+	return false
 }

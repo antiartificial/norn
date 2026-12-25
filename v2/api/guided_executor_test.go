@@ -2,6 +2,7 @@ package main
 
 import (
 	"norn/v2/api/config"
+	cp "norn/v2/api/internal/launchcheckpoint"
 	"norn/v2/api/internal/launchexec"
 	"os"
 	"path/filepath"
@@ -56,5 +57,35 @@ func TestDeploymentTimelineScope(t *testing.T) {
 	got := deploymentTimeline(events, "a")
 	if len(got) != 32 || got[0].OperationID != "attempt" || got[0].Reason != "interrupted_attempt" || got[0].ObservedAt != now.Format(time.RFC3339Nano) {
 		t.Fatalf("invalid revision history %+v", got)
+	}
+}
+
+func TestResolvedAttemptRequiresMatchingOperationAndTerminalCheckpoint(t *testing.T) {
+	g := localGrant{Revision: "new", Artifact: "digest", Baseline: "previous"}
+	done := cp.State{AttemptID: "accepted", AttemptRevision: g.Revision, Stage: "verified", Active: cp.Target{Revision: g.Revision, Digest: g.Artifact, OperationID: "accepted"}}
+	if !resolvedAttempt(done, g, "accepted") {
+		t.Fatal("verified attempt not recognized")
+	}
+	for _, mutate := range []func(*cp.State){
+		func(s *cp.State) { s.AttemptID = "superseded" },
+		func(s *cp.State) { s.AttemptRevision = "different" },
+		func(s *cp.State) { s.Active.Digest = "different" },
+		func(s *cp.State) { s.Stage = "attention" },
+		func(s *cp.State) { s.Pending = done.Active },
+		func(s *cp.State) { s.Retiring = done.Active },
+	} {
+		stale := done
+		mutate(&stale)
+		if resolvedAttempt(stale, g, "accepted") {
+			t.Fatalf("unsafe dispatch acknowledgement: %+v", stale)
+		}
+	}
+	done.Stage = "rolled-back"
+	if resolvedAttempt(done, g, "accepted") {
+		t.Fatal("accepted wrong baseline")
+	}
+	done.Active = cp.Target{Revision: g.Baseline}
+	if !resolvedAttempt(done, g, "accepted") {
+		t.Fatal("valid rollback not recognized")
 	}
 }

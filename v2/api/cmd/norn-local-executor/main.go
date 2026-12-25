@@ -29,6 +29,7 @@ import (
 	"norn/v2/api/internal/launchcontainer"
 	"norn/v2/api/internal/launchexec"
 	"norn/v2/api/internal/launchfence"
+	"norn/v2/api/internal/launchrepair"
 	"norn/v2/api/internal/launchroute"
 )
 
@@ -578,7 +579,7 @@ func reconcileOnStart(ctx context.Context, d *daemon) error {
 	return d.runner.Recover(ctx)
 }
 
-func run(ctx context.Context, dir, failCanaryOnce string) error {
+func run(ctx context.Context, dir, failCanaryOnce string, autoRepair bool) error {
 	if runtime.GOOS != "linux" || runtime.GOARCH != "arm64" {
 		return errors.New("norn-local-executor requires linux/arm64")
 	}
@@ -632,6 +633,17 @@ func run(ctx context.Context, dir, failCanaryOnce string) error {
 		_ = listener.Close()
 		_ = os.Remove(socketPath)
 	}()
+	if autoRepair {
+		repairCtx, stop := context.WithCancel(ctx)
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			if err := launchrepair.Run(repairCtx, 5*time.Second, requestTimeout, d.repairOnce); err != nil && repairCtx.Err() == nil {
+				fmt.Fprintln(os.Stderr, "automatic local repair paused after repeated failures; inspect status and recover explicitly")
+			}
+		}()
+		defer func() { stop(); <-stopped }()
+	}
 	server := &http.Server{
 		Handler:           d.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -661,11 +673,29 @@ func run(ctx context.Context, dir, failCanaryOnce string) error {
 func main() {
 	dir := flag.String("dir", "", "absolute private executor directory")
 	failCanaryOnce := flag.String("fail-canary-once", "", "test-only revision whose first canary fails")
+	autoRepair := flag.Bool("auto-repair", false, "reconcile interrupted local checkpoints without starting new work")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := run(ctx, *dir, *failCanaryOnce); err != nil {
+	if err := run(ctx, *dir, *failCanaryOnce, *autoRepair); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// A crash after the verified checkpoint but before the exclusive handoff
+// leaves the previous worker as the sole valid owner. Recovery must re-probe
+// the committed candidate before it can transfer authority and retire it.
+func (d *daemon) canRepairOwner(s launchcheckpoint.State) bool {
+	if d.runner.Authorize == nil {
+		return true
+	}
+	owner, err := launchfence.Owner(d.dir)
+	if err != nil {
+		return false
+	}
+	if owner == s.Active.Worker {
+		return true
+	}
+	return s.Stage == "verified" && s.Retiring.Worker != "" && owner == s.Retiring.Worker && s.Pending == (launchcheckpoint.Target{})
 }

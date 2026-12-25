@@ -118,7 +118,10 @@ func Owner(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read launch fence owner: %w", err)
 	}
-	lock, err := acquire(context.Background(), filepath.Join(fence, lockFilename), syscall.LOCK_SH)
+	// A stuck writer must not hold status inspection indefinitely.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	lock, err := acquire(ctx, filepath.Join(fence, lockFilename), syscall.LOCK_SH)
 	if err != nil {
 		return "", fmt.Errorf("read launch fence owner: %w", err)
 	}

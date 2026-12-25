@@ -32,7 +32,9 @@ var (
 	ErrInvalid  = errors.New("invalid launch dispatch input")
 	ErrCorrupt  = errors.New("corrupt launch dispatch ledger")
 
-	bindingPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	bindingPattern  = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	revisionPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	digestPattern   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 type ledger struct {
@@ -65,6 +67,56 @@ func Do(ctx context.Context, dir, key, binding string, run func() (launchcheckpo
 // observed checkpoint requires attention.
 func Recover(ctx context.Context, dir, key, binding string, run func() (launchcheckpoint.State, error)) (launchcheckpoint.State, error) {
 	return execute(ctx, dir, key, binding, "recover", true, run)
+}
+
+// Resolve records an authoritative terminal result for an exact pending
+// dispatch. The caller is responsible for matching the result to trusted queue
+// state before calling Resolve; this function only closes the local dispatch
+// durability boundary and never invokes execution or recovery work.
+func Resolve(dir, key, binding string, terminal launchcheckpoint.State) error {
+	if !validDir(dir) || !validKey(key) || !bindingPattern.MatchString(binding) || !validTerminal(terminal) {
+		return ErrInvalid
+	}
+	if _, err := os.Stat(dir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: dispatch is not pending", ErrConflict)
+		}
+		return fmt.Errorf("inspect launch dispatch directory: %w", err)
+	}
+
+	lock, err := acquire(dir)
+	if err != nil {
+		return err
+	}
+	defer release(lock)
+
+	state, err := readLedger(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: dispatch is not pending", ErrConflict)
+	}
+	if err != nil {
+		return err
+	}
+	record, ok := state.Entries[key]
+	if !ok || record.Binding != binding || record.Kind != "dispatch" {
+		return fmt.Errorf("%w: dispatch identity does not match", ErrConflict)
+	}
+	if record.Status == "complete" {
+		if record.Error == "" && record.State == terminal {
+			return nil
+		}
+		return fmt.Errorf("%w: dispatch was already resolved", ErrConflict)
+	}
+	if record.Status != "pending" || state.Pending != key {
+		return fmt.Errorf("%w: dispatch is no longer pending", ErrConflict)
+	}
+
+	record.Status = "complete"
+	record.State = terminal
+	record.Error = ""
+	state.Entries[key] = record
+	state.Pending = ""
+	return publish(dir, state)
 }
 
 // Pending reports whether an attempt needs explicit recovery.
@@ -349,4 +401,34 @@ func validDir(dir string) bool {
 
 func validKey(key string) bool {
 	return len(key) > 0 && len(key) <= maxKeyLength && utf8.ValidString(key)
+}
+
+func validTerminal(state launchcheckpoint.State) bool {
+	if state.AttemptID == "" || !revisionPattern.MatchString(state.AttemptRevision) || state.UpdatedAt.IsZero() ||
+		state.Pending != (launchcheckpoint.Target{}) || state.Retiring != (launchcheckpoint.Target{}) ||
+		!validTarget(state.Active) {
+		return false
+	}
+	switch state.Stage {
+	case "verified", "rolled-back":
+		return state.Active != (launchcheckpoint.Target{})
+	case "blocked":
+		return state.Active == (launchcheckpoint.Target{})
+	default:
+		return false
+	}
+}
+
+func validTarget(target launchcheckpoint.Target) bool {
+	if target == (launchcheckpoint.Target{}) {
+		return true
+	}
+	if !revisionPattern.MatchString(target.Revision) || !digestPattern.MatchString(target.Digest) ||
+		(target.Endpoint == "" && target.Worker == "") {
+		return false
+	}
+	if target.Endpoint == "" {
+		return target.Port == 0
+	}
+	return target.Port >= 20000 && target.Port <= 49999
 }

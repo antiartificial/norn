@@ -160,3 +160,31 @@ attempt on hold. Release the lock, reconcile and check only one start.
 This fence covers the cooperative fixture on a single guest. External
 queues, databases and multiple hosts need their own enforcement at the
 point of work. A successful container health check cannot prove that.
+
+## Opt-in recovery in the disposable guest
+
+Manual recovery remains the default. To enable automatic cleanup for this
+lab only, launch the guest executor with -auto-repair and start the
+development controller with NORN_LOCAL_AUTO_REPAIR=1. Use both settings
+for the automatic acknowledgement drill.
+
+On startup and every five seconds, the guest inspects the durable checkpoint.
+It may roll back a pending candidate or finish retiring a previous pair.
+It never launches a replacement. Three consecutive failures pause the
+loop until restart. Inspect the guest log and reconcile explicitly if
+the checkpoint remains on hold.
+
+After an uncertain deployment response, the controller checks the saved
+guest result for up to 90 seconds. Only the original operation, matching
+revision and still-valid grant can resolve its dispatch. If the controller
+itself stops or that window closes, reopen the review and check the
+current status. Manual acknowledgement may still be needed.
+
+Repeat the interruption drill with the flags above. Before restarting,
+verify that the baseline alone can perform work. After restart, wait for
+rolled-back status without submitting recovery. Confirm one remaining
+pair and two candidate starts including the failed canary. Only then
+confirm retry. In a separate fresh run, kill the executor just after the
+candidate verified event. On restart, check that the committed candidate
+retains the route, owns work, and the old pair is retired. In both cases
+compare container inventory and /healthz with the reported revision.
