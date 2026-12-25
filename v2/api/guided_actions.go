@@ -69,6 +69,10 @@ func (a launchAPI) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	receipt, err := launchapproval.Load(a.approvals, id)
+	if err != nil && !errors.Is(err, launchapproval.ErrNotFound) {
+		http.Error(w, "approval state unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil || (!admin && receipt.Requester != actor) {
 		http.NotFound(w, r)
 		return
@@ -104,7 +108,7 @@ func (a launchAPI) action(w http.ResponseWriter, r *http.Request) {
 	}
 	owner := actor
 	switch body.Action {
-	case "request", "submit":
+	case "request", "submit", "cancel":
 	case "approve", "reject":
 		if !admin {
 			http.Error(w, "admin required", 403)

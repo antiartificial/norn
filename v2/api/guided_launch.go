@@ -48,6 +48,7 @@ func registerLaunch(r chi.Router, path string) error {
 	}
 	a := launchAPI{cfg: cfg, reviews: filepath.Join(cfg.StateDir, "reviews"), approvals: filepath.Join(cfg.StateDir, "approvals"), operations: filepath.Join(cfg.StateDir, "preflight")}
 	h := launchreview.Handler(a.reviews, a.reviewScope, cfg.Plan)
+	r.Get("/v1/launch/reviews", a.history)
 	r.Method("POST", "/v1/launch/reviews", h)
 	r.Method("GET", "/v1/launch/reviews/{id}", h)
 	r.Get("/v1/launch/reviews/{id}/status", a.status)

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GuidedLaunch } from './GuidedLaunch.tsx'
 import type { Workload } from './types.ts'
@@ -55,15 +55,19 @@ describe('GuidedLaunch', () => {
   })
 
   it('resumes a saved review by encoded ID', async () => {
-    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(reviewResponse(discovered)))
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json({ error: 'not found' }, 404))
     render(<GuidedLaunch />)
     fireEvent.change(screen.getByLabelText('Review ID'), { target: { value: 'review/42' } })
     fireEvent.click(screen.getByRole('button', { name: 'Resume' }))
 
     await screen.findByText('review-1')
     expect(fetch.mock.calls[0][0]).toBe('/api/v1/launch/reviews/review%2F42')
+    expect(fetch.mock.calls[1][0]).toBe('/api/v1/launch/reviews/review%2F42/status')
     expect(screen.getByText(revision)).toBeInTheDocument()
     expect(screen.getByText('clear')).toBeInTheDocument()
+    expect(screen.getByText('This review has no approval status yet.')).toBeInTheDocument()
   })
 
   it('rejects a response without a full resolved revision', async () => {
@@ -80,6 +84,7 @@ describe('GuidedLaunch', () => {
   it('requests, refreshes, and submits only an approved local dry run with durable receipts', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json({ error: 'not found' }, 404))
       .mockResolvedValueOnce(json(receipt('pending')))
       .mockResolvedValueOnce(json(receipt('approved', { decider: 'admin-2' })))
       .mockResolvedValueOnce(json(receipt('rehearsed', { decider: 'admin-2', operationId: 'dry-run-7' })))
@@ -91,18 +96,18 @@ describe('GuidedLaunch', () => {
 
     await screen.findByText('pending')
     expect(screen.queryByRole('button', { name: 'Run local simulation' })).not.toBeInTheDocument()
-    expect(fetch.mock.calls[1][0]).toBe('/api/v1/launch/reviews/review-1/actions')
-    expect(requestBody(fetch.mock.calls[1][1])).toEqual({ action: 'request', digest: 'sha256:review' })
-    expect(new Headers(fetch.mock.calls[1][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
+    expect(fetch.mock.calls[2][0]).toBe('/api/v1/launch/reviews/review-1/actions')
+    expect(requestBody(fetch.mock.calls[2][1])).toEqual({ action: 'request', digest: 'sha256:review' })
+    expect(new Headers(fetch.mock.calls[2][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
     expect(screen.getByRole('button', { name: 'Submit local dry run' })).toBeDisabled()
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
     await screen.findByText('approved')
-    expect(fetch.mock.calls[2][0]).toBe('/api/v1/launch/reviews/review-1/status')
+    expect(fetch.mock.calls[3][0]).toBe('/api/v1/launch/reviews/review-1/status')
 
     fireEvent.click(screen.getByRole('button', { name: 'Submit local dry run' }))
     await screen.findByText('rehearsed')
-    expect(requestBody(fetch.mock.calls[3][1])).toEqual({ action: 'submit', digest: 'sha256:review' })
+    expect(requestBody(fetch.mock.calls[4][1])).toEqual({ action: 'submit', digest: 'sha256:review' })
     expect(await screen.findByText('dry-run-7')).toBeInTheDocument()
     expect(screen.getByText(/never deploys or starts a real runner/i)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Run local simulation' })).toBeInTheDocument()
@@ -112,6 +117,7 @@ describe('GuidedLaunch', () => {
     const qualification = rehearsalResult('failed-route')
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(json(reviewResponse([discovered[0]])))
+      .mockResolvedValueOnce(json({ error: 'not found' }, 404))
       .mockResolvedValueOnce(json(receipt('rehearsed', { decider: 'admin-2', operationId: 'dry-run-7' })))
       .mockResolvedValueOnce(json(qualification))
     render(<GuidedLaunch />)
@@ -121,19 +127,19 @@ describe('GuidedLaunch', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
 
     await screen.findByText('M3 local recovery qualification')
-    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenCalledTimes(3)
     expect(screen.getByText('Local simulation only')).toBeInTheDocument()
     expect(screen.getByRole('option', { name: 'Failed route (endpoint)' })).toBeEnabled()
     expect(screen.getByRole('option', { name: 'Failed canary (worker)' })).toBeDisabled()
 
     fireEvent.change(screen.getByLabelText('Simulation mode'), { target: { value: 'failed-route' } })
-    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenCalledTimes(3)
     fireEvent.click(screen.getByRole('button', { name: 'Run local simulation' }))
 
     await screen.findByText('Local simulation result')
-    expect(fetch.mock.calls[2][0]).toBe('/api/v1/launch/reviews/review-1/rehearsals')
-    expect(requestBody(fetch.mock.calls[2][1])).toEqual({ operationId: 'dry-run-7', mode: 'failed-route' })
-    expect(new Headers(fetch.mock.calls[2][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
+    expect(fetch.mock.calls[3][0]).toBe('/api/v1/launch/reviews/review-1/rehearsals')
+    expect(requestBody(fetch.mock.calls[3][1])).toEqual({ operationId: 'dry-run-7', mode: 'failed-route' })
+    expect(new Headers(fetch.mock.calls[3][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
     expect(screen.getByText('Attempted revision')).toBeInTheDocument()
     expect(screen.getByText('Active revision')).toBeInTheDocument()
     expect(screen.getByText('route failed')).toBeInTheDocument()
@@ -143,6 +149,7 @@ describe('GuidedLaunch', () => {
   it('loads the previous qualification only on request and handles an absent result', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json({ error: 'not found' }, 404))
       .mockResolvedValueOnce(json(receipt('rehearsed', { decider: 'admin-2', operationId: 'dry-run-7' })))
       .mockResolvedValueOnce(json({ error: 'not found' }, 404))
     render(<GuidedLaunch />)
@@ -151,13 +158,13 @@ describe('GuidedLaunch', () => {
     fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
     fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
     await screen.findByText('M3 local recovery qualification')
-    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenCalledTimes(3)
 
     fireEvent.click(screen.getByRole('button', { name: 'Load previous result' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('No previous local qualification exists')
-    expect(fetch.mock.calls[2][0]).toBe('/api/v1/launch/reviews/review-1/rehearsals')
-    expect(fetch.mock.calls[2][1]?.method).toBeUndefined()
-    expect(fetch.mock.calls[2][1]?.body).toBeUndefined()
+    expect(fetch.mock.calls[3][0]).toBe('/api/v1/launch/reviews/review-1/rehearsals')
+    expect(fetch.mock.calls[3][1]?.method).toBeUndefined()
+    expect(fetch.mock.calls[3][1]?.body).toBeUndefined()
   })
 
   it('loads a review for an independent administrator and requires exact-digest review before deciding', async () => {
@@ -190,6 +197,7 @@ describe('GuidedLaunch', () => {
   it('reports a conflict and retries the identical operator action with the same idempotency key', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json({ error: 'not found' }, 404))
       .mockResolvedValueOnce(json({ error: 'digest changed' }, 409))
       .mockResolvedValueOnce(json(receipt('pending')))
     render(<GuidedLaunch />)
@@ -202,10 +210,64 @@ describe('GuidedLaunch', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry same request' }))
     await screen.findByText('pending')
 
-    const firstHeaders = new Headers(fetch.mock.calls[1][1]?.headers)
-    const retryHeaders = new Headers(fetch.mock.calls[2][1]?.headers)
+    const firstHeaders = new Headers(fetch.mock.calls[2][1]?.headers)
+    const retryHeaders = new Headers(fetch.mock.calls[3][1]?.headers)
     expect(retryHeaders.get('Idempotency-Key')).toBe(firstHeaders.get('Idempotency-Key'))
-    expect(requestBody(fetch.mock.calls[2][1])).toEqual(requestBody(fetch.mock.calls[1][1]))
+    expect(requestBody(fetch.mock.calls[3][1])).toEqual(requestBody(fetch.mock.calls[2][1]))
+  })
+
+  it('recovers the latest durable status and rehearsal after loading a review by ID', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json(receipt('rehearsed', { decider: 'admin-2', operationId: 'dry-run-7' })))
+      .mockResolvedValueOnce(json(rehearsalResult('interrupted')))
+    render(<GuidedLaunch />)
+
+    await resumeReview()
+
+    expect(await screen.findByText('Durable operator receipt')).toBeInTheDocument()
+    expect(await screen.findByText('Local simulation result')).toBeInTheDocument()
+    expect(fetch.mock.calls[1][0]).toBe('/api/v1/launch/reviews/review-1/status')
+    expect(fetch.mock.calls[2][0]).toBe('/api/v1/launch/reviews/review-1/rehearsals')
+    expect(fetch.mock.calls[2][1]?.method).toBeUndefined()
+  })
+
+  it('keeps a recovered review usable when status recovery fails', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json({ error: 'status temporarily unavailable' }, 503))
+    render(<GuidedLaunch />)
+
+    await resumeReview()
+
+    expect(screen.getByText(revision)).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('status temporarily unavailable')
+    expect(screen.queryByText('This review has no approval status yet.')).not.toBeInTheDocument()
+  })
+
+  it('confirms requester cancellation and safely replays an uncertain response to terminal cancelled', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(reviewResponse(discovered)))
+      .mockResolvedValueOnce(json(receipt('approved', { decider: 'admin-2' })))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(json(receipt('cancelled', { decider: 'admin-2' })))
+    render(<GuidedLaunch />)
+
+    await resumeReview()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel request' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Cancel approval request?' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel request' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Retry with the same idempotency key')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry same request' }))
+    expect(await screen.findByText('cancelled')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Cancel request' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Submit local dry run' })).toBeDisabled()
+
+    expect(requestBody(fetch.mock.calls[2][1])).toEqual({ action: 'cancel', digest: 'sha256:review' })
+    expect(requestBody(fetch.mock.calls[3][1])).toEqual(requestBody(fetch.mock.calls[2][1]))
+    expect(new Headers(fetch.mock.calls[3][1]?.headers).get('Idempotency-Key'))
+      .toBe(new Headers(fetch.mock.calls[2][1]?.headers).get('Idempotency-Key'))
   })
 })
 
@@ -226,7 +288,7 @@ function reviewResponse(workloads: Workload[]) {
   }
 }
 
-function receipt(status: 'pending' | 'approved' | 'rejected' | 'rehearsed', optional: { decider?: string; operationId?: string } = {}) {
+function receipt(status: 'pending' | 'approved' | 'rejected' | 'rehearsed' | 'cancelled', optional: { decider?: string; operationId?: string } = {}) {
   return {
     reviewId: 'review-1', digest: 'sha256:review', status, requester: 'operator-1',
     ...optional, updatedAt: '2026-12-24T12:30:00Z',

@@ -87,3 +87,20 @@ authenticated test requests through a fresh router for each transition,
 checks isolation and retries, verifies a mixed service and worker, interrupts
 the candidate, exercises failure and recovery, then verifies the candidate.
 Use a new private lab directory for each independent rehearsal series.
+
+## Recover an interrupted review
+
+Use GET /api/v1/launch/reviews to find up to 100 recent reviews for the
+current operator, newest first. This index never grants another operator's
+access, including when the caller is an administrator. Resume older reviews
+directly by ID. A draft has no approval receipt. An unavailable record needs
+investigation before any retry.
+
+Read the pinned plan and current status before sending a new action. If a
+reply was lost, reuse the exact request and original idempotency key. Compare
+the returned review ID and digest to the open plan. An earlier replay can
+return the original receipt, so reload current status before continuing.
+The original requester can cancel pending or approved work by posting the
+cancel action with the review digest and a new key. Cancellation is final
+for that review and does not roll back an existing operation. Once rehearsed,
+inspect the operation ID and latest rehearsal before considering a new run.

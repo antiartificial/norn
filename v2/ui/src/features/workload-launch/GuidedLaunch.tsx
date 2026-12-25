@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react'
-import { Button } from '../../components/ui/index.ts'
+import { useEffect, useRef, useState } from 'react'
+import { Button, ConfirmDialog } from '../../components/ui/index.ts'
 import { ApiError } from '../../lib/api.ts'
 import { clearDurableIntent, durableIntent, type DurableIntent } from '../../lib/durableIntent.ts'
 import { orderedFindings, orderedWorkloads, requiredChecks } from './model.ts'
@@ -25,6 +25,10 @@ export function GuidedLaunch() {
   const [selected, setSelected] = useState<string[]>([])
   const [mappings, setMappings] = useState<Record<string, string>>({})
   const [reviewed, setReviewed] = useState(false)
+  const [recoveredReceipt, setRecoveredReceipt] = useState<LaunchReviewReceipt | null>(null)
+  const [statusRecovery, setStatusRecovery] = useState<'idle' | 'missing' | 'failed'>('idle')
+  const [statusRecoveryError, setStatusRecoveryError] = useState<string | null>(null)
+  const [recoveryVersion, setRecoveryVersion] = useState(0)
   const [pending, setPending] = useState<PendingAction | null>(null)
   const [error, setError] = useState<string | null>(null)
   const requestSequence = useRef(0)
@@ -46,6 +50,9 @@ export function GuidedLaunch() {
     setSelected([])
     setMappings({})
     setReviewed(false)
+    setRecoveredReceipt(null)
+    setStatusRecovery('idle')
+    setStatusRecoveryError(null)
     setPending(null)
     setError(null)
   }
@@ -77,7 +84,27 @@ export function GuidedLaunch() {
     try {
       let next: LaunchReview
       if (action === 'resume') {
-        next = await getLaunchReview(reviewID.trim())
+        const id = reviewID.trim()
+        next = await getLaunchReview(id)
+        let nextReceipt: LaunchReviewReceipt | null = null
+        let nextRecovery: 'idle' | 'missing' | 'failed' = 'idle'
+        let nextRecoveryError: string | null = null
+        try {
+          nextReceipt = await getLaunchReviewStatus(id)
+        } catch (caught) {
+          if (caught instanceof ApiError && caught.status === 404) {
+            nextRecovery = 'missing'
+          } else {
+            nextRecovery = 'failed'
+            nextRecoveryError = caught instanceof Error ? caught.message : 'The latest approval status could not be recovered.'
+          }
+        }
+        if (token === requestSequence.current) {
+          setRecoveredReceipt(nextReceipt)
+          setStatusRecovery(nextRecovery)
+          setStatusRecoveryError(nextRecoveryError)
+          setRecoveryVersion((current) => current + 1)
+        }
       } else {
         const intent: LaunchReviewRequest['intent'] = action === 'analyze'
           ? { name: source.name.trim(), source: source.source.trim(), environment: source.environment.trim(), workloads: [] }
@@ -126,7 +153,7 @@ export function GuidedLaunch() {
         <div><strong>Resume a saved review</strong><span>Load the exact server-held review by ID.</span></div>
         <div className="guided-launch-inline">
           <label className="sr-only" htmlFor="guided-review-id">Review ID</label>
-          <input id="guided-review-id" value={reviewID} onChange={(event) => setReviewID(event.target.value)} placeholder="Review ID" autoComplete="off" />
+          <input id="guided-review-id" value={reviewID} onChange={(event) => { requestSequence.current++; setReviewID(event.target.value); setPending(null) }} placeholder="Review ID" autoComplete="off" />
           <Button type="button" size="sm" loading={pending === 'resume'} disabled={!reviewID.trim() || pending !== null} onClick={() => void run('resume')}>Resume</Button>
         </div>
       </div>
@@ -180,7 +207,15 @@ export function GuidedLaunch() {
         )}
       </section>
 
-      <ApprovalControls key={reviewed && result ? result.digest : 'unreviewed'} review={reviewed ? result : null} blockers={blockers.length} />
+      <ApprovalControls
+        key={reviewed && result ? result.digest : 'unreviewed'}
+        review={reviewed ? result : null}
+        blockers={blockers.length}
+        recoveredReceipt={recoveredReceipt}
+        statusRecovery={statusRecovery}
+        statusRecoveryError={statusRecoveryError}
+        recoveryVersion={recoveryVersion}
+      />
     </div>
   )
 }
@@ -197,27 +232,44 @@ interface FailedApprovalAction {
   message: string
 }
 
-function ApprovalControls({ review, blockers }: { review: LaunchReview | null; blockers: number }) {
-  const [enabled, setEnabled] = useState(false)
-  const [receipt, setReceipt] = useState<LaunchReviewReceipt | null>(null)
+function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, statusRecoveryError, recoveryVersion }: {
+  review: LaunchReview | null
+  blockers: number
+  recoveredReceipt: LaunchReviewReceipt | null
+  statusRecovery: 'idle' | 'missing' | 'failed'
+  statusRecoveryError: string | null
+  recoveryVersion: number
+}) {
+  const [enabled, setEnabled] = useState(Boolean(recoveredReceipt))
+  const [receipt, setReceipt] = useState<LaunchReviewReceipt | null>(recoveredReceipt)
   const [pending, setPending] = useState<ApprovalPending | null>(null)
   const [failure, setFailure] = useState<FailedApprovalAction | null>(null)
-  const [statusError, setStatusError] = useState<string | null>(null)
+  const [statusError, setStatusError] = useState<string | null>(statusRecovery === 'failed' ? statusRecoveryError : null)
+  const [statusMissing, setStatusMissing] = useState(statusRecovery === 'missing')
   const [adminID, setAdminID] = useState('')
   const [adminReview, setAdminReview] = useState<LaunchReview | null>(null)
   const [adminDigest, setAdminDigest] = useState('')
   const [adminReviewed, setAdminReviewed] = useState(false)
   const [adminReceipt, setAdminReceipt] = useState<LaunchReviewReceipt | null>(null)
   const [adminFailure, setAdminFailure] = useState<FailedApprovalAction | null>(null)
+  const [confirmCancel, setConfirmCancel] = useState(false)
 
   const eligible = isLocalReadyReview(review, blockers)
   const receiptMatches = Boolean(review && receipt && receipt.reviewId === review.id && receipt.digest === review.digest)
   const canSubmit = eligible && receiptMatches && receipt?.status === 'approved'
+  const canCancel = receiptMatches && (receipt?.status === 'pending' || receipt?.status === 'approved')
   const adminEligible = isLocalReadyReview(adminReview, blockingFindings(adminReview))
   const canDecide = adminEligible && adminReviewed && adminDigest.trim() === adminReview?.digest
 
-  async function operatorAction(action: 'request' | 'submit', retryIntent?: DurableIntent) {
-    if (!review || !eligible || pending) return
+  useEffect(() => {
+    setReceipt(recoveredReceipt)
+    if (recoveredReceipt) setEnabled(true)
+    setStatusMissing(statusRecovery === 'missing')
+    setStatusError(statusRecovery === 'failed' ? statusRecoveryError : null)
+  }, [recoveredReceipt, recoveryVersion, statusRecovery, statusRecoveryError])
+
+  async function operatorAction(action: 'request' | 'submit' | 'cancel', retryIntent?: DurableIntent) {
+    if (!review || (action !== 'cancel' && !eligible) || pending) return
     const intent = retryIntent ?? durableIntent(`launch-review:${review.id}:${action}`, { reviewId: review.id, digest: review.digest, action })
     setPending(action)
     setFailure(null)
@@ -226,6 +278,8 @@ function ApprovalControls({ review, blockers }: { review: LaunchReview | null; b
       const next = await actOnLaunchReview(review.id, action, review.digest, intent.key)
       clearDurableIntent(intent)
       setReceipt(next)
+      setStatusMissing(false)
+      setConfirmCancel(false)
     } catch (caught) {
       setFailure({ action, intent, message: approvalError(caught) })
     } finally {
@@ -239,8 +293,15 @@ function ApprovalControls({ review, blockers }: { review: LaunchReview | null; b
     setStatusError(null)
     try {
       setReceipt(await getLaunchReviewStatus(review.id))
+      setStatusMissing(false)
     } catch (caught) {
-      setStatusError(caught instanceof Error ? caught.message : 'The durable approval status could not be refreshed.')
+      if (caught instanceof ApiError && caught.status === 404) {
+        setReceipt(null)
+        setStatusMissing(true)
+      } else {
+        setStatusMissing(false)
+        setStatusError(caught instanceof Error ? caught.message : 'The durable approval status could not be refreshed.')
+      }
     } finally {
       setPending(null)
     }
@@ -287,6 +348,7 @@ function ApprovalControls({ review, blockers }: { review: LaunchReview | null; b
       <div className="guided-launch-step"><span>4</span><div><strong id="guided-approval-title">Local approval rehearsal</strong><p>Opt in to approval and dry-run controls. This only rehearses the reviewed local plan; it never deploys or starts a real runner.</p></div></div>
       <label className="guided-launch-opt-in"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> Enable M2 local rehearsal controls</label>
       {!eligible && <div className="guided-launch-notice" role="note">A reviewed, ready, blocker-free plan with environment <code>local</code> is required.</div>}
+      {statusMissing && !receipt && <div className="guided-launch-notice" role="status">This review has no approval status yet.</div>}
       {enabled && <div className="guided-launch-approval-grid">
         <article className="guided-launch-approval-card">
           <header><strong>Operator</strong><span>Request and rehearse</span></header>
@@ -295,9 +357,10 @@ function ApprovalControls({ review, blockers }: { review: LaunchReview | null; b
             <Button type="button" size="sm" variant="primary" loading={pending === 'request'} disabled={!eligible || pending !== null || receiptMatches && receipt?.status !== 'rejected'} onClick={() => void operatorAction('request')}>Request approval</Button>
             <Button type="button" size="sm" loading={pending === 'refresh'} disabled={!review || pending !== null} onClick={() => void refreshStatus()}>Refresh status</Button>
             <Button type="button" size="sm" loading={pending === 'submit'} disabled={!canSubmit || pending !== null} onClick={() => void operatorAction('submit')}>Submit local dry run</Button>
+            <Button type="button" size="sm" variant="danger" disabled={!canCancel || pending !== null} onClick={() => setConfirmCancel(true)}>Cancel request</Button>
           </div>
-          {failure && <RetryNotice failure={failure} pending={pending} onRetry={() => void operatorAction(failure.action === 'submit' ? 'submit' : 'request', failure.intent)} />}
-          {receipt && <ReceiptView title="Durable operator receipt" receipt={receipt} review={review} />}
+          {failure && <RetryNotice failure={failure} pending={pending} onRetry={() => void operatorAction(operatorActionName(failure.action), failure.intent)} />}
+          {receipt && <ReceiptView title="Durable operator receipt" receipt={receipt} review={review} recoverRehearsal={receipt === recoveredReceipt} />}
         </article>
 
         <article className="guided-launch-approval-card">
@@ -329,8 +392,24 @@ function ApprovalControls({ review, blockers }: { review: LaunchReview | null; b
         </article>
       </div>}
       {statusError && <div className="guided-launch-error" role="alert">{statusError}</div>}
+      <ConfirmDialog
+        open={confirmCancel}
+        title="Cancel approval request?"
+        message="Cancel this pending or approved local launch request?"
+        consequence="Cancellation is terminal. This review cannot be submitted for a local dry run afterward."
+        confirmLabel="Cancel request"
+        confirmIcon="fa-ban"
+        danger
+        onClose={() => setConfirmCancel(false)}
+        onConfirm={() => { setConfirmCancel(false); void operatorAction('cancel') }}
+      />
     </section>
   )
+}
+
+function operatorActionName(action: LaunchReviewAction): 'request' | 'submit' | 'cancel' {
+  if (action === 'submit' || action === 'cancel') return action
+  return 'request'
 }
 
 function blockingFindings(review: LaunchReview | null): number {
@@ -352,7 +431,7 @@ function RetryNotice({ failure, pending, onRetry }: { failure: FailedApprovalAct
   return <div className="guided-launch-error" role="alert"><span>{failure.message}</span><Button type="button" size="sm" disabled={pending !== null} onClick={onRetry}>Retry same request</Button></div>
 }
 
-function ReceiptView({ title, receipt, review }: { title: string; receipt: LaunchReviewReceipt; review: LaunchReview | null }) {
+function ReceiptView({ title, receipt, review, recoverRehearsal = false }: { title: string; receipt: LaunchReviewReceipt; review: LaunchReview | null; recoverRehearsal?: boolean }) {
   const mismatched = Boolean(review && receipt.digest !== review.digest)
   return <div className="guided-launch-receipt" role="status">
     <strong>{title}</strong>
@@ -366,7 +445,7 @@ function ReceiptView({ title, receipt, review }: { title: string; receipt: Launc
       {receipt.operationId && <div><dt>Dry-run operation</dt><dd>{receipt.operationId}</dd></div>}
       <div><dt>Updated</dt><dd><time dateTime={receipt.updatedAt}>{receipt.updatedAt}</time></dd></div>
     </dl>
-    {receipt.status === 'rehearsed' && receipt.operationId && review && <RecoveryQualification review={review} operationId={receipt.operationId} />}
+    {!mismatched && receipt.status === 'rehearsed' && receipt.operationId && review && <RecoveryQualification review={review} operationId={receipt.operationId} recoverOnMount={recoverRehearsal} />}
   </div>
 }
 
@@ -378,12 +457,19 @@ const rehearsalModes: { value: RehearsalMode; label: string; workloadKind?: Work
   { value: 'interrupted', label: 'Interrupted run' },
 ]
 
-function RecoveryQualification({ review, operationId }: { review: LaunchReview; operationId: string }) {
+function RecoveryQualification({ review, operationId, recoverOnMount = false }: { review: LaunchReview; operationId: string; recoverOnMount?: boolean }) {
   const [mode, setMode] = useState<RehearsalMode>('healthy')
   const [result, setResult] = useState<RehearsalResult | null>(null)
   const [pending, setPending] = useState<'run' | 'load' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const workloadKinds = new Set(review.scenario.plan.intent.workloads.map((workload) => workload.kind))
+  const recovered = useRef(false)
+
+  useEffect(() => {
+    if (!recoverOnMount || recovered.current) return
+    recovered.current = true
+    void loadPrevious()
+  }, [recoverOnMount])
 
   async function submit() {
     if (pending) return

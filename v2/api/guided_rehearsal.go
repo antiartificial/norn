@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -41,6 +42,10 @@ func (a launchAPI) rehearsal(w http.ResponseWriter, r *http.Request) {
 	var result launchrun.Result
 	if r.Method == http.MethodGet {
 		result, err = lab.Latest()
+		if err != nil && !errors.Is(err, launchrun.ErrNoRehearsal) {
+			http.Error(w, "rehearsal state unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
 			http.NotFound(w, r)
 			return

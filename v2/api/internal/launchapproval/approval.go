@@ -21,6 +21,7 @@ const (
 	statusPending   = "pending"
 	statusApproved  = "approved"
 	statusRejected  = "rejected"
+	statusCancelled = "cancelled"
 	statusRehearsed = "rehearsed"
 
 	maxFieldLength = 4096
@@ -69,10 +70,11 @@ type idempotencyEntry struct {
 
 // Apply validates and durably applies one approval action. The validate
 // callback is invoked before request, approve, and submit transitions and is
-// responsible for enforcing that the review still targets the local lab. The
-// rehearse callback is invoked only for a valid submit transition and must be
-// an idempotent local rehearsal for the review ID so a process-crash retry is
-// safe. Apply itself never enqueues or deploys anything.
+// responsible for enforcing that the review still targets the local lab.
+// Cancellation deliberately does not revalidate because it only closes an
+// existing request. The rehearse callback is invoked only for a valid submit
+// transition and must be an idempotent local rehearsal for the review ID so a
+// process-crash retry is safe. Apply itself never enqueues or deploys anything.
 func Apply(ctx context.Context, dir string, in Input, validate func(context.Context) error, rehearse func(context.Context) (string, error)) (Receipt, error) {
 	if err := validateInput(dir, in); err != nil {
 		return Receipt{}, err
@@ -81,7 +83,7 @@ func Apply(ctx context.Context, dir string, in Input, validate func(context.Cont
 		return Receipt{}, err
 	}
 
-	lock, unlock, err := lockReview(dir, in.ReviewID, syscall.LOCK_EX)
+	lock, unlock, err := lockReview(ctx, dir, in.ReviewID)
 	if err != nil {
 		return Receipt{}, err
 	}
@@ -161,6 +163,23 @@ func Apply(ctx context.Context, dir string, in Input, validate func(context.Cont
 			next.Status = statusRejected
 		}
 
+	case "cancel":
+		if err != nil {
+			return Receipt{}, ErrNotFound
+		}
+		if state.Receipt.Digest != in.Digest {
+			return Receipt{}, fmt.Errorf("%w: digest does not match requested review", ErrConflict)
+		}
+		if in.Actor != state.Receipt.Requester {
+			return Receipt{}, fmt.Errorf("%w: only the requester may cancel", ErrForbidden)
+		}
+		if state.Receipt.Status != statusPending && state.Receipt.Status != statusApproved {
+			return Receipt{}, fmt.Errorf("%w: review cannot be cancelled", ErrConflict)
+		}
+		next = state.Receipt
+		next.Status = statusCancelled
+		next.UpdatedAt = now()
+
 	case "submit":
 		if err != nil {
 			return Receipt{}, ErrNotFound
@@ -215,14 +234,8 @@ func Load(dir, id string) (Receipt, error) {
 	if err := validateIdentity(dir, id); err != nil {
 		return Receipt{}, err
 	}
-	lock, unlock, err := lockReview(dir, id, syscall.LOCK_SH)
-	if err != nil {
-		return Receipt{}, err
-	}
-	defer func() {
-		unlock()
-		_ = lock.Close()
-	}()
+	// writeState publishes via atomic rename. Readers can observe the last
+	// committed receipt during a slow validation without taking the writer lock.
 	state, err := readState(dir, id)
 	if err != nil {
 		return Receipt{}, err
@@ -238,7 +251,7 @@ func validateInput(dir string, in Input) error {
 		return ErrInvalid
 	}
 	switch in.Action {
-	case "request", "approve", "reject", "submit":
+	case "request", "approve", "reject", "cancel", "submit":
 		return nil
 	default:
 		return fmt.Errorf("%w: unknown action", ErrInvalid)
@@ -272,7 +285,7 @@ func storageName(id string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func lockReview(dir, id string, how int) (*os.File, func(), error) {
+func lockReview(ctx context.Context, dir, id string) (*os.File, func(), error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, nil, fmt.Errorf("create launch approval directory: %w", err)
 	}
@@ -280,9 +293,23 @@ func lockReview(dir, id string, how int) (*os.File, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("open launch approval lock: %w", err)
 	}
-	if err := syscall.Flock(int(lock.Fd()), how); err != nil {
-		_ = lock.Close()
-		return nil, nil, fmt.Errorf("lock launch approval: %w", err)
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for {
+		err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			_ = lock.Close()
+			return nil, nil, fmt.Errorf("lock launch approval: %w", err)
+		}
+		select {
+		case <-wait.Done():
+			_ = lock.Close()
+			return nil, nil, wait.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	return lock, func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }, nil
 }
@@ -330,6 +357,8 @@ func validReceipt(id string, receipt Receipt) bool {
 		return receipt.Decider == "" && receipt.OperationID == ""
 	case statusApproved, statusRejected:
 		return bounded(receipt.Decider, maxFieldLength) && receipt.Decider != receipt.Requester && receipt.OperationID == ""
+	case statusCancelled:
+		return receipt.OperationID == "" && (receipt.Decider == "" || bounded(receipt.Decider, maxFieldLength) && receipt.Decider != receipt.Requester)
 	case statusRehearsed:
 		return bounded(receipt.Decider, maxFieldLength) && receipt.Decider != receipt.Requester && bounded(receipt.OperationID, maxFieldLength)
 	default:

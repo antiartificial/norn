@@ -2,12 +2,15 @@ package launchpreflight
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"norn/v2/api/internal/launchcontract"
 	"norn/v2/api/internal/launchreview"
@@ -126,6 +129,148 @@ func TestRehearseHonorsCanceledContext(t *testing.T) {
 	_, err := Rehearse(ctx, t.TempDir(), readyReview(t), "operator")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestRehearseRepairsCrashBetweenReceiptWrites(t *testing.T) {
+	dir := t.TempDir()
+	review := readyReview(t)
+	operationID, err := Rehearse(context.Background(), dir, review, "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewPath := filepath.Join(dir, "reviews", review.ID+".json")
+	operationPath := filepath.Join(dir, "operations", operationID+".json")
+
+	if err := os.Remove(operationPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(dir, operationID); err == nil {
+		t.Fatal("Load accepted a missing operation receipt")
+	}
+	if _, err := Rehearse(context.Background(), dir, review, "operator"); err != nil {
+		t.Fatalf("repair operation receipt: %v", err)
+	}
+	assertSameFile(t, reviewPath, operationPath)
+
+	if err := os.Remove(reviewPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(dir, operationID); err == nil {
+		t.Fatal("Load accepted a missing review receipt")
+	}
+	if _, err := Rehearse(context.Background(), dir, review, "operator"); err != nil {
+		t.Fatalf("repair review receipt: %v", err)
+	}
+	assertSameFile(t, reviewPath, operationPath)
+}
+
+func TestRehearseConcurrentRetriesConverge(t *testing.T) {
+	dir := t.TempDir()
+	review := readyReview(t)
+	const attempts = 24
+	start := make(chan struct{})
+	results := make(chan string, attempts)
+	errs := make(chan error, attempts)
+	var workers sync.WaitGroup
+	for range attempts {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			operationID, err := Rehearse(context.Background(), dir, review, "operator")
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- operationID
+		}()
+	}
+	close(start)
+	workers.Wait()
+	close(results)
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent rehearsal: %v", err)
+	}
+	want := operationID(review.ID, review.Digest)
+	count := 0
+	for got := range results {
+		count++
+		if got != want {
+			t.Errorf("operation ID = %q, want %q", got, want)
+		}
+	}
+	if count != attempts {
+		t.Fatalf("successful rehearsals = %d, want %d", count, attempts)
+	}
+	assertSameFile(t, filepath.Join(dir, "reviews", review.ID+".json"), filepath.Join(dir, "operations", want+".json"))
+}
+
+func TestLoadAndRetryFailClosedForInconsistentReceipts(t *testing.T) {
+	dir := t.TempDir()
+	review := readyReview(t)
+	operationID, err := Rehearse(context.Background(), dir, review, "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operationPath := filepath.Join(dir, "operations", operationID+".json")
+	record, err := readRecord(operationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(operationPath); err != nil {
+		t.Fatal(err)
+	}
+	record.UpdatedAt = time.Now().UTC().Add(time.Second).Format(time.RFC3339Nano)
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(operationPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Load(dir, operationID); err == nil || !strings.Contains(err.Error(), "inconsistent") {
+		t.Fatalf("Load error = %v", err)
+	}
+	if _, err := Rehearse(context.Background(), dir, review, "operator"); err == nil || !strings.Contains(err.Error(), "inconsistent") {
+		t.Fatalf("Rehearse error = %v", err)
+	}
+}
+
+func TestRetryFailsClosedForPartialReceipt(t *testing.T) {
+	dir := t.TempDir()
+	review := readyReview(t)
+	operationID, err := Rehearse(context.Background(), dir, review, "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operationPath := filepath.Join(dir, "operations", operationID+".json")
+	if err := os.Remove(operationPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(operationPath, []byte(`{"version":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Rehearse(context.Background(), dir, review, "operator"); err == nil {
+		t.Fatal("Rehearse accepted a partial operation receipt")
+	}
+}
+
+func assertSameFile(t *testing.T, left, right string) {
+	t.Helper()
+	leftInfo, err := os.Stat(left)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rightInfo, err := os.Stat(right)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(leftInfo, rightInfo) {
+		t.Fatalf("%s and %s are not links to the same receipt", left, right)
 	}
 }
 

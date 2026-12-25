@@ -9,6 +9,34 @@ security:
   - bearerAuth: []
 paths:
   /api/v1/launch/reviews:
+    get:
+      operationId: listLaunchReviews
+      description: Up to 100 recent local review summaries for the requesting operator only, newest reviews first.
+      responses:
+        '200':
+          description: Owner-scoped review history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reviews]
+                properties:
+                  reviews:
+                    type: array
+                    maxItems: 100
+                    items:
+                      type: object
+                      required: [reviewId, app, environment, revision, status]
+                      properties:
+                        reviewId: {type: string}
+                        app: {type: string}
+                        environment: {type: string}
+                        revision: {type: string}
+                        status: {type: string, enum: [draft, pending, approved, rejected, cancelled, rehearsed, unavailable]}
+                        updatedAt: {type: string, format: date-time}
+                        operationId: {type: string}
+        '403': {description: Operator required}
+        '503': {description: Review history unavailable}
     post:
       operationId: createLaunchReview
       description: Resolve an authorized Git revision and store a disabled, operator-scoped plan. Requires configured launch support.
@@ -63,7 +91,7 @@ paths:
   /api/v1/launch/reviews/{id}/actions:
     post:
       operationId: actOnLaunchReview
-      description: API-write operators may request or submit their own review, while an independent admin may approve or reject it; self-approval is forbidden. Request, approval, and submit revalidate the digest-bound review. Submit performs only a dry-run rehearsal and is allowed only when the review environment is local; it never enqueues work, starts a runner, or deploys anything.
+      description: API-write operators may request or submit their own review. Only the original requester may cancel a pending or approved review. Cancellation is terminal. An independent admin may approve or reject it and self-approval is forbidden. Request, approval, and submit revalidate the digest-bound review. Submit performs only a dry-run rehearsal and is allowed only when the review environment is local; it never enqueues work, starts a runner, or deploys anything.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
@@ -2534,7 +2562,7 @@ components:
       additionalProperties: false
       required: [action, digest]
       properties:
-        action: { type: string, enum: [request, approve, reject, submit] }
+        action: { type: string, enum: [request, approve, reject, submit, cancel] }
         digest: { type: string }
     LaunchReviewReceipt:
       type: object
@@ -2543,7 +2571,7 @@ components:
       properties:
         reviewId: { type: string }
         digest: { type: string }
-        status: { type: string, enum: [pending, approved, rejected, rehearsed] }
+        status: { type: string, enum: [pending, approved, rejected, rehearsed, cancelled] }
         requester: { type: string }
         decider: { type: string }
         operationId: { type: string }

@@ -14,8 +14,8 @@ export interface LaunchReview {
   candidates: string[]
 }
 
-export type LaunchReviewAction = 'request' | 'approve' | 'reject' | 'submit'
-export type LaunchReviewStatus = 'pending' | 'approved' | 'rejected' | 'rehearsed'
+export type LaunchReviewAction = 'request' | 'approve' | 'reject' | 'submit' | 'cancel'
+export type LaunchReviewStatus = 'pending' | 'approved' | 'rejected' | 'rehearsed' | 'cancelled'
 
 export interface LaunchReviewReceipt {
   reviewId: string
@@ -124,7 +124,7 @@ function parseLaunchReview(value: unknown): LaunchReview {
 function parseLaunchReviewReceipt(value: unknown): LaunchReviewReceipt {
   const record = expectRecord(value, 'approval receipt')
   const status = expectString(record.status, 'approval status')
-  if (status !== 'pending' && status !== 'approved' && status !== 'rejected' && status !== 'rehearsed') {
+  if (status !== 'pending' && status !== 'approved' && status !== 'rejected' && status !== 'rehearsed' && status !== 'cancelled') {
     throw new Error('The launch review returned an invalid approval status.')
   }
   const updatedAt = expectString(record.updatedAt, 'approval update time')

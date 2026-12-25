@@ -98,6 +98,16 @@ func Load(dir, operationID string) (launchreview.Review, error) {
 	if err := validateRecord(record); err != nil {
 		return launchreview.Review{}, err
 	}
+	reviewRecord, err := readRecord(filepath.Join(dir, "reviews", record.ReviewID+".json"))
+	if err != nil {
+		return launchreview.Review{}, fmt.Errorf("read launch rehearsal review receipt: %w", err)
+	}
+	if err := validateRecord(reviewRecord); err != nil {
+		return launchreview.Review{}, fmt.Errorf("stored launch rehearsal review receipt is invalid: %w", err)
+	}
+	if !recordsEqual(record, reviewRecord) {
+		return launchreview.Review{}, errors.New("launch rehearsal receipts are inconsistent")
+	}
 	return record.Review, nil
 }
 
@@ -200,13 +210,39 @@ func persist(ctx context.Context, dir string, record operationRecord) error {
 		return err
 	}
 	indexPath := filepath.Join(reviewsDir, record.ReviewID+".json")
-	if existing, err := readRecord(indexPath); err == nil {
-		if err := sameRequest(existing, record); err != nil {
+	operationPath := filepath.Join(operationsDir, record.OperationID+".json")
+	reviewRecord, reviewExists, err := readExistingRecord(indexPath)
+	if err != nil {
+		return err
+	}
+	storedOperation, operationExists, err := readExistingRecord(operationPath)
+	if err != nil {
+		return err
+	}
+	if reviewExists {
+		if err := sameRequest(reviewRecord, record); err != nil {
 			return err
 		}
-		return ensureOperationLink(operationsDir, indexPath, existing.OperationID)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	}
+	if operationExists {
+		if err := sameRequest(storedOperation, record); err != nil {
+			return err
+		}
+	}
+	if reviewExists && operationExists {
+		if !recordsEqual(reviewRecord, storedOperation) {
+			return errors.New("launch rehearsal receipts are inconsistent")
+		}
+		if err := syncDir(reviewsDir); err != nil {
+			return err
+		}
+		return syncDir(operationsDir)
+	}
+	if reviewExists {
+		return ensureRecordLink(operationsDir, operationPath, indexPath, reviewRecord)
+	}
+	if operationExists {
+		return ensureRecordLink(reviewsDir, indexPath, operationPath, storedOperation)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -251,15 +287,26 @@ func persist(ctx context.Context, dir string, record operationRecord) error {
 		if err := sameRequest(existing, record); err != nil {
 			return err
 		}
-		return ensureOperationLink(operationsDir, indexPath, existing.OperationID)
+		return ensureRecordLink(operationsDir, operationPath, indexPath, existing)
 	}
 	if err := syncDir(reviewsDir); err != nil {
 		return err
 	}
-	if err := ensureOperationLink(operationsDir, indexPath, record.OperationID); err != nil {
+	if err := ensureRecordLink(operationsDir, operationPath, indexPath, record); err != nil {
 		return err
 	}
 	return nil
+}
+
+func readExistingRecord(path string) (operationRecord, bool, error) {
+	record, err := readRecord(path)
+	if err == nil {
+		return record, true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return operationRecord{}, false, nil
+	}
+	return operationRecord{}, false, err
 }
 
 func sameRequest(existing, requested operationRecord) error {
@@ -272,8 +319,7 @@ func sameRequest(existing, requested operationRecord) error {
 	return nil
 }
 
-func ensureOperationLink(dir, source, operationID string) error {
-	path := filepath.Join(dir, operationID+".json")
+func ensureRecordLink(dir, path, source string, sourceRecord operationRecord) error {
 	if err := os.Link(source, path); err != nil {
 		if !errors.Is(err, os.ErrExist) {
 			return err
@@ -282,19 +328,17 @@ func ensureOperationLink(dir, source, operationID string) error {
 		if readErr != nil {
 			return readErr
 		}
-		sourceRecord, readErr := readRecord(source)
-		if readErr != nil {
-			return readErr
+		if !recordsEqual(existing, sourceRecord) {
+			return errors.New("launch rehearsal receipts are inconsistent")
 		}
-		if existing.OperationID != operationID {
-			return errors.New("launch rehearsal operation conflict")
-		}
-		if err := sameRequest(existing, sourceRecord); err != nil {
-			return errors.New("launch rehearsal operation conflict")
-		}
-		return nil
 	}
 	return syncDir(dir)
+}
+
+func recordsEqual(left, right operationRecord) bool {
+	leftJSON, leftErr := json.Marshal(left)
+	rightJSON, rightErr := json.Marshal(right)
+	return leftErr == nil && rightErr == nil && string(leftJSON) == string(rightJSON)
 }
 
 func validateRecord(record operationRecord) error {
