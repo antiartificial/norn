@@ -134,3 +134,5 @@ inspection before a new mutation.
 
 A simulation cannot establish current service health. For the separate
 container qualification procedure, see [disposable workload qualification](../launchexec/README.md).
+
+See [qualification and recovery decisions](QUALIFICATION.md) for operator guidance and outstanding release gates.
