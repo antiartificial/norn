@@ -19,7 +19,7 @@ func Classify(status, health, repair string) string {
 		return "blocked"
 	case status == "rolled-back":
 		return "rollback"
-	case health == "unknown":
+	case health == "unknown" || repair == "unknown":
 		return "unavailable"
 	case status == "verified" && health == "healthy":
 		return "verified"

@@ -18,8 +18,9 @@ func TestClassify(t *testing.T) {
 		{name: "rolled back", status: "rolled-back", health: "healthy", repair: "manual", want: "rollback"},
 		{name: "unknown health", status: "ready", health: "unknown", repair: "manual", want: "unavailable"},
 		{name: "verified healthy", status: "verified", health: "healthy", repair: "manual", want: "verified"},
+		{name: "verified with unknown repair", status: "verified", health: "healthy", repair: "unknown", want: "unavailable"},
 		{name: "ready healthy", status: "ready", health: "healthy", repair: "enabled", want: "none"},
-		{name: "running idle", status: "running", health: "idle", repair: "unknown", want: "none"},
+		{name: "running idle", status: "running", health: "idle", repair: "unknown", want: "unavailable"},
 		{name: "verified idle", status: "verified", health: "idle", repair: "manual", want: "none"},
 	}
 

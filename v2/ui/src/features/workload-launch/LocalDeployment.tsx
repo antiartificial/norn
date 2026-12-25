@@ -232,9 +232,12 @@ function nextRecoveryAction(receipt: LocalDeploymentReceipt): string {
   if (receipt.reason === 'inventory_clock_skew') return 'The guest clock is ahead. Sync the guest clock, then refresh execution status.'
   if (receipt.reason === 'inventory_unavailable') return 'Guest inventory is unavailable. Restore inventory reporting, then refresh execution status.'
   if (receipt.reason === 'admission_hold') return 'An admission hold blocks deployment. Resolve the hold, then refresh execution status.'
-  if (receipt.canRecover) return 'Review the last attempt, then confirm recovery to reconcile the guest with its saved state.'
   if (receipt.status === 'running') return 'Verification is in progress. This view refreshes automatically.'
   if (healthHold(receipt)) return 'Check the active worker, then refresh status before continuing.'
+  if (repairHold(receipt)) return receipt.diagnostics?.repair === 'paused'
+    ? 'Repair is paused. Review the last attempt and resolve the repair failure before deploying.'
+    : 'Confirm repair is enabled or manual, then refresh execution status.'
+  if (receipt.canRecover) return 'Review the last attempt, then confirm recovery to reconcile the guest with its saved state.'
   if (receipt.status === 'verified') return 'Deployment verified. No further action is needed.'
   if (receipt.canDeploy) return receipt.status === 'rolled-back'
     ? 'The previous revision is active. Review the failure before trying again.'
@@ -245,20 +248,25 @@ function nextRecoveryAction(receipt: LocalDeploymentReceipt): string {
 const deployBlockingReasons = new Set(['inventory_clock_skew', 'inventory_unavailable', 'admission_hold'])
 
 function healthHold(receipt: LocalDeploymentReceipt): boolean {
-  return receipt.diagnostics?.health === 'unhealthy' || receipt.diagnostics?.health === 'unknown'
+  return Boolean(receipt.diagnostics && receipt.diagnostics.health !== 'healthy' && receipt.diagnostics.health !== 'idle')
+}
+
+function repairHold(receipt: LocalDeploymentReceipt): boolean {
+  return Boolean(receipt.diagnostics && receipt.diagnostics.repair !== 'enabled' && receipt.diagnostics.repair !== 'manual')
 }
 
 function isDeployBlocked(receipt: LocalDeploymentReceipt): boolean {
-  return healthHold(receipt) || deployBlockingReasons.has(receipt.reason)
+  return healthHold(receipt) || repairHold(receipt) || deployBlockingReasons.has(receipt.reason)
 }
 
 function guidanceTitle(receipt: LocalDeploymentReceipt): string {
   if (receipt.reason === 'inventory_clock_skew') return 'Guest clock needs attention'
   if (receipt.reason === 'inventory_unavailable') return 'Inventory is unavailable'
   if (receipt.reason === 'admission_hold') return 'Deployment is on hold'
-  if (receipt.canRecover) return 'Recovery is available'
   if (receipt.status === 'running') return 'Deployment is running'
   if (healthHold(receipt)) return 'Check active revision health'
+  if (repairHold(receipt)) return receipt.diagnostics?.repair === 'paused' ? 'Repair is paused' : 'Check repair mode'
+  if (receipt.canRecover) return 'Recovery is available'
   if (receipt.status === 'verified') return 'Active revision verified'
   if (receipt.canDeploy) return 'Ready for confirmation'
   return 'Operator action required'

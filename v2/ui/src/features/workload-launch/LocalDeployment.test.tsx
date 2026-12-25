@@ -162,6 +162,43 @@ describe('LocalDeployment', () => {
     expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).not.toBeInTheDocument()
   })
 
+  it.each([
+    ['paused', 'Repair is paused'],
+    ['unknown', 'Check repair mode'],
+  ] as const)('blocks stale deploy eligibility while repair is %s and restores controls on refresh', async (repair, warning) => {
+    const fetch = mockFetch(
+      json(deploymentReceipt({
+        status: 'verified', canDeploy: true, activeRevision: revision,
+        diagnostics: { health: 'healthy', checkedAt: '2026-12-25T12:30:00Z', repair, alert: 'verified' },
+      })),
+      json(deploymentReceipt({
+        diagnostics: { health: 'idle', checkedAt: '2026-12-25T12:31:00Z', repair: 'manual', alert: 'none' },
+      })),
+    )
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    expect(await screen.findByText(warning)).toBeInTheDocument()
+    expect(screen.queryByText(/No further action/i)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh execution status' }))
+
+    expect(await screen.findByRole('button', { name: 'Deploy to local guest' })).toBeInTheDocument()
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
+  })
+
+  it('keeps explicit recovery available while repair diagnostics block deploy', async () => {
+    mockFetch(json(deploymentReceipt({
+      canDeploy: true,
+      canRecover: true,
+      diagnostics: { health: 'healthy', checkedAt: '2026-12-25T12:30:00Z', repair: 'paused', alert: 'repair-paused' },
+    })))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    expect(await screen.findByText('Repair is paused')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Recover local guest' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).not.toBeInTheDocument()
+  })
+
   it('rejects invalid optional diagnostics', async () => {
     mockFetch(json({ ...deploymentReceipt(), diagnostics: { health: 'mostly-fine' } }))
     render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
@@ -191,7 +228,7 @@ describe('LocalDeployment', () => {
     render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
 
     await screen.findByText('Shared local executor')
-    expect(screen.getByRole('status')).toHaveTextContent('Execution status: Ready. Active revision 33333333.')
+    expect(await screen.findByRole('status')).toHaveTextContent('Execution status: Ready. Active revision 33333333.')
     fireEvent.click(screen.getByRole('button', { name: 'Refresh execution status' }))
     expect(await within(screen.getByRole('region', { name: 'Active revision' })).findByText(/Dec 25.*12:31.*UTC/i)).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('Execution status: Ready. Active revision 33333333.')
