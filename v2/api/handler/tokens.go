@@ -79,26 +79,50 @@ const (
 	// ScopeFleetCreateVerify is exclusive to the independent work-staging
 	// verifier that records create intent and exact GitHub dispatch readback.
 	ScopeFleetCreateVerify = "fleet:create-verify"
+	// ScopeFleetExternalRemovalVerify is exclusive to the independent
+	// work-staging state-reconciliation verifier.
+	ScopeFleetExternalRemovalVerify         = "fleet:external-removal-verify"
+	ScopeFleetExternalRemovalTerminalVerify = "fleet:external-removal-terminal-verify"
+	ScopeFleetExternalRemovalInspect        = "fleet:external-removal-inspect"
+	ScopeFleetLifecyclePlanVerify           = "fleet:lifecycle-plan-verify"
+	ScopeFleetLifecycleTopologyDraftVerify  = "fleet:lifecycle-topology-draft-verify"
+	ScopeFleetLifecycleDraftRevisionVerify  = "fleet:lifecycle-draft-revision-verify"
+	ScopeFleetLifecyclePlanLaunch           = "fleet:lifecycle-plan-launch"
+	ScopeFleetLifecycleApprovalReviewVerify = "fleet:lifecycle-approval-review-verify"
+	ScopeFleetLifecycleExecutionVerify      = "fleet:lifecycle-execution-verify"
+	ScopeFleetLifecycleTerminalVerify       = "fleet:lifecycle-terminal-verify"
+	ScopeFleetLifecycleInterruptionInspect  = "fleet:lifecycle-interruption-inspect"
 )
 
 var accessTokenScopes = map[string]struct{}{
 	ScopeAPIRead: {}, ScopeAPIWrite: {}, ScopeEventsRead: {}, ScopeAppsExec: {},
 	ScopePlatformOperate: {}, ScopeCatalogActivate: {}, ScopeHostOperate: {}, ScopeAdmin: {},
-	ScopeFleetOperate:                 {},
-	ScopeFleetExternalAdmission:       {},
-	ScopeFleetExecute:                 {},
-	ScopeFleetDeploymentRecover:       {},
-	ScopeFleetOfflineAttempt:          {},
-	ScopeFleetOfflineVerify:           {},
-	ScopeFleetAppDeleteVerify:         {},
-	ScopeFleetSavedPlanEffectVerify:   {},
-	ScopeFleetProtectedTerminalVerify: {},
-	ScopeFleetCreateVerify:            {},
-	ScopeReleaseAttest:                {}, ScopeReleaseStage: {}, ScopeReleaseQualify: {}, ScopeReleasePromote: {}, ScopeReleaseRollback: {},
+	ScopeFleetOperate:                       {},
+	ScopeFleetExternalAdmission:             {},
+	ScopeFleetExecute:                       {},
+	ScopeFleetDeploymentRecover:             {},
+	ScopeFleetOfflineAttempt:                {},
+	ScopeFleetOfflineVerify:                 {},
+	ScopeFleetAppDeleteVerify:               {},
+	ScopeFleetSavedPlanEffectVerify:         {},
+	ScopeFleetProtectedTerminalVerify:       {},
+	ScopeFleetCreateVerify:                  {},
+	ScopeFleetExternalRemovalVerify:         {},
+	ScopeFleetExternalRemovalTerminalVerify: {},
+	ScopeFleetExternalRemovalInspect:        {},
+	ScopeFleetLifecyclePlanVerify:           {},
+	ScopeFleetLifecycleTopologyDraftVerify:  {},
+	ScopeFleetLifecycleDraftRevisionVerify:  {},
+	ScopeFleetLifecyclePlanLaunch:           {},
+	ScopeFleetLifecycleApprovalReviewVerify: {},
+	ScopeFleetLifecycleExecutionVerify:      {},
+	ScopeFleetLifecycleTerminalVerify:       {},
+	ScopeFleetLifecycleInterruptionInspect:  {},
+	ScopeReleaseAttest:                      {}, ScopeReleaseStage: {}, ScopeReleaseQualify: {}, ScopeReleasePromote: {}, ScopeReleaseRollback: {},
 }
 
 func AccessTokenScopeNames() []string {
-	return []string{ScopeAPIRead, ScopeAPIWrite, ScopeEventsRead, ScopeAppsExec, ScopePlatformOperate, ScopeCatalogActivate, ScopeHostOperate, ScopeReleaseAttest, ScopeReleaseStage, ScopeReleaseQualify, ScopeReleasePromote, ScopeReleaseRollback, ScopeFleetOperate, ScopeFleetExternalAdmission, ScopeFleetExecute, ScopeFleetDeploymentRecover, ScopeFleetOfflineAttempt, ScopeFleetOfflineVerify, ScopeFleetAppDeleteVerify, ScopeFleetSavedPlanEffectVerify, ScopeFleetProtectedTerminalVerify, ScopeFleetCreateVerify, ScopeAdmin}
+	return []string{ScopeAPIRead, ScopeAPIWrite, ScopeEventsRead, ScopeAppsExec, ScopePlatformOperate, ScopeCatalogActivate, ScopeHostOperate, ScopeReleaseAttest, ScopeReleaseStage, ScopeReleaseQualify, ScopeReleasePromote, ScopeReleaseRollback, ScopeFleetOperate, ScopeFleetExternalAdmission, ScopeFleetExecute, ScopeFleetDeploymentRecover, ScopeFleetOfflineAttempt, ScopeFleetOfflineVerify, ScopeFleetAppDeleteVerify, ScopeFleetSavedPlanEffectVerify, ScopeFleetProtectedTerminalVerify, ScopeFleetCreateVerify, ScopeFleetExternalRemovalVerify, ScopeFleetExternalRemovalTerminalVerify, ScopeFleetExternalRemovalInspect, ScopeFleetLifecyclePlanVerify, ScopeFleetLifecycleTopologyDraftVerify, ScopeFleetLifecycleDraftRevisionVerify, ScopeFleetLifecyclePlanLaunch, ScopeFleetLifecycleApprovalReviewVerify, ScopeFleetLifecycleExecutionVerify, ScopeFleetLifecycleTerminalVerify, ScopeFleetLifecycleInterruptionInspect, ScopeAdmin}
 }
 
 // CIIdentity is copied from a verified GitHub OIDC assertion into Norn's own
@@ -314,6 +338,39 @@ func NewManagedAccessTokenRecord(subject string, scopes []string, ttl time.Durat
 	if containsScope(normalized, ScopeFleetCreateVerify) && (len(normalized) != 1 || subject != "fleet-create-verifier:work-staging") {
 		return nil, fmt.Errorf("Fleet create verifier scope requires its dedicated work-staging identity alone")
 	}
+	if containsScope(normalized, ScopeFleetExternalRemovalVerify) && (len(normalized) != 1 || subject != "fleet-external-removal-verifier:work-staging") {
+		return nil, fmt.Errorf("external removal verifier scope requires its dedicated work-staging identity alone")
+	}
+	if containsScope(normalized, ScopeFleetExternalRemovalTerminalVerify) && (len(normalized) != 1 || subject != "fleet-external-removal-terminal-verifier:work-staging") {
+		return nil, fmt.Errorf("external removal terminal verifier scope requires its dedicated work-staging identity alone")
+	}
+	if containsScope(normalized, ScopeFleetExternalRemovalInspect) && (len(normalized) != 1 || subject != "fleet-external-removal-inspector:work-staging") {
+		return nil, fmt.Errorf("external removal inspector scope requires its dedicated work-staging identity alone")
+	}
+	if containsScope(normalized, ScopeFleetLifecycleInterruptionInspect) && (len(normalized) != 1 || subject != "fleet-lifecycle-interruption-inspector:work-staging") {
+		return nil, fmt.Errorf("lifecycle interruption inspector scope requires its dedicated work-staging identity alone")
+	}
+	if containsScope(normalized, ScopeFleetLifecycleApprovalReviewVerify) && (len(normalized) != 1 || subject != "fleet-lifecycle-approval-review-verifier:work-staging") {
+		return nil, fmt.Errorf("lifecycle approval review verifier scope requires its dedicated work-staging identity alone")
+	}
+	if containsScope(normalized, ScopeFleetLifecycleExecutionVerify) && (len(normalized) != 1 || subject != "fleet-lifecycle-execution-verifier:work-staging") {
+		return nil, fmt.Errorf("lifecycle execution verifier scope requires its dedicated work-staging identity alone")
+	}
+	if containsScope(normalized, ScopeFleetLifecycleTerminalVerify) && (len(normalized) != 1 || subject != "fleet-lifecycle-terminal-verifier:work-staging") {
+		return nil, fmt.Errorf("lifecycle terminal verifier scope requires its dedicated work-staging identity alone")
+	}
+	if containsScope(normalized, ScopeFleetLifecycleTopologyDraftVerify) && (len(normalized) != 1 || subject != "fleet-lifecycle-topology-draft-verifier:work-staging") {
+		return nil, fmt.Errorf("lifecycle topology draft verifier scope requires its dedicated work-staging identity alone")
+	}
+	if containsScope(normalized, ScopeFleetLifecycleDraftRevisionVerify) && (len(normalized) != 1 || subject != "fleet-lifecycle-draft-revision-verifier:work-staging") {
+		return nil, fmt.Errorf("lifecycle draft revision verifier scope requires its dedicated work-staging identity alone")
+	}
+	if containsScope(normalized, ScopeFleetLifecyclePlanVerify) && (len(normalized) != 1 || subject != "fleet-lifecycle-plan-verifier:work-staging") {
+		return nil, fmt.Errorf("lifecycle plan verifier scope requires its dedicated work-staging identity alone")
+	}
+	if containsScope(normalized, ScopeFleetLifecyclePlanLaunch) && (len(normalized) != 1 || subject != "fleet-lifecycle-plan-launcher:work-staging") {
+		return nil, fmt.Errorf("lifecycle plan launcher scope requires its dedicated work-staging identity alone")
+	}
 	issuedAt = issuedAt.UTC()
 	return &store.AccessToken{JTI: "norn_" + uuid.NewString(), Subject: subject, Scopes: normalized, IssuedAt: issuedAt, ExpiresAt: issuedAt.Add(ttl)}, nil
 }
@@ -395,6 +452,50 @@ func (h *Handler) CreateAccessToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if containsScope(scopes, ScopeFleetProtectedTerminalVerify) && (len(scopes) != 1 || req.Note != "fleet-protected-terminal-verifier:work-staging") {
 		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "protected terminal verifier scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetExternalRemovalVerify) && (len(scopes) != 1 || req.Note != "fleet-external-removal-verifier:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "external removal verifier scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetExternalRemovalTerminalVerify) && (len(scopes) != 1 || req.Note != "fleet-external-removal-terminal-verifier:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "external removal terminal verifier scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetExternalRemovalInspect) && (len(scopes) != 1 || req.Note != "fleet-external-removal-inspector:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "external removal inspector scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetLifecycleInterruptionInspect) && (len(scopes) != 1 || req.Note != "fleet-lifecycle-interruption-inspector:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "lifecycle interruption inspector scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetLifecycleApprovalReviewVerify) && (len(scopes) != 1 || req.Note != "fleet-lifecycle-approval-review-verifier:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "lifecycle approval review verifier scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetLifecycleExecutionVerify) && (len(scopes) != 1 || req.Note != "fleet-lifecycle-execution-verifier:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "lifecycle execution verifier scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetLifecycleTerminalVerify) && (len(scopes) != 1 || req.Note != "fleet-lifecycle-terminal-verifier:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "lifecycle terminal verifier scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetLifecycleTopologyDraftVerify) && (len(scopes) != 1 || req.Note != "fleet-lifecycle-topology-draft-verifier:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "lifecycle topology draft verifier scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetLifecycleDraftRevisionVerify) && (len(scopes) != 1 || req.Note != "fleet-lifecycle-draft-revision-verifier:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "lifecycle draft revision verifier scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetLifecyclePlanVerify) && (len(scopes) != 1 || req.Note != "fleet-lifecycle-plan-verifier:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "lifecycle plan verifier scope requires its dedicated work-staging identity alone")
+		return
+	}
+	if containsScope(scopes, ScopeFleetLifecyclePlanLaunch) && (len(scopes) != 1 || req.Note != "fleet-lifecycle-plan-launcher:work-staging") {
+		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scope", "lifecycle plan launcher scope requires its dedicated work-staging identity alone")
 		return
 	}
 	token, record, err := IssueManagedAccessToken(r.Context(), h.cfg.APIToken, h.db, req.Note, scopes, ttl)

@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { createHash } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -7,6 +8,10 @@ const LOOPBACK = '127.0.0.1'
 const FIXTURE_VERSION = 'norn.ui-retry-fixture/v1'
 const DEFAULT_DIST = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'dist')
 const BODY_LIMIT = 64 * 1024
+const LIFECYCLE_ID = '01234567-89ab-4cde-8123-456789abcdef'
+const LIFECYCLE_TARGET = `tgt_${'b'.repeat(64)}`
+const LIFECYCLE_SOURCE = 'a'.repeat(40)
+const MARKER_CANDIDATE = '11234567-89ab-4cde-8123-456789abcdef'
 
 const contentTypes = new Map([
   ['.css', 'text/css; charset=utf-8'],
@@ -24,6 +29,15 @@ function freshState() {
     preflight: { attempts: 0, keys: [], keyMismatch: false },
     deploy: { attempts: 0, keys: [] },
     operationPolls: 0,
+    lifecyclePolls: 0,
+    lifecycleLaunchAttempts: 0,
+    lifecycleLaunchAccepted: 0,
+    lifecycleLaunchVisible: false,
+    markerAttempts: 0,
+    markerAccepted: false,
+    markerChallenge: false,
+    markerSelectionAttempts: 0,
+    markerSelection: null,
     deployGroup: { attempts: 0, keys: [], keyMismatch: false },
     unexpectedApi: [],
   }
@@ -84,8 +98,111 @@ function platformSummary() {
   }
 }
 
-function routeAPI(request, response, pathname, state) {
+function routeAPI(request, response, pathname, state, scenario) {
   const method = request.method ?? 'GET'
+
+  if (scenario === 'marker') {
+    const base=`/api/v1/fleet/lifecycle/operations/${LIFECYCLE_ID}/external-removal-marker-requests`
+    const candidate={schemaVersion:'norn.external-removal-marker-request/v1',operationId:LIFECYCLE_ID,candidateId:MARKER_CANDIDATE,
+      targetId:LIFECYCLE_TARGET,sourceCommit:LIFECYCLE_SOURCE,terminalEvidenceSha256:'c'.repeat(64),postStateSha256:'d'.repeat(64),
+      postBackendVersionId:'fixture-v2',postLineage:'21234567-89ab-4cde-8123-456789abcdef',postSerial:2,
+      requestedBy:'fixture-operator',requestedAt:'2026-12-23T12:00:00Z',authorizesApply:false,releasesFence:false}
+    const review={schemaVersion:'norn.external-removal-marker-review/v1',operationId:LIFECYCLE_ID,candidateId:MARKER_CANDIDATE,targetId:LIFECYCLE_TARGET,
+      account:'17f40050233d1cd4962b44050e82a0dd01f8dff7',stateBackend:'s3://norn-work-fleet-state/staging/nyc3/terraform.tfstate',
+      sourceCommit:LIFECYCLE_SOURCE,terminalEvidenceSha256:candidate.terminalEvidenceSha256,postStateSha256:candidate.postStateSha256,
+      postBackendVersionId:candidate.postBackendVersionId,postLineage:candidate.postLineage,postSerial:2,fenceGeneration:1,authorityEpoch:1,
+      evidence:{planSha256:'1'.repeat(64),planJsonSha256:'2'.repeat(64),markerIdSha256:'3'.repeat(64),outputs:[{name:'private',sensitive:true}]},
+      reportedBy:'fixture-verifier',recordedAt:'2026-12-23T12:01:00Z',authorizesApply:false,releasesFence:false}
+    const binding={schemaVersion:'norn.external-removal-marker-approval-binding/v1',operationId:LIFECYCLE_ID,candidateId:MARKER_CANDIDATE,review}
+    const bindingJson=JSON.stringify(binding),bindingSha256=createHash('sha256').update(bindingJson).digest('hex')
+    const challenge={schemaVersion:'norn.external-removal-marker-challenge/v1',binding,bindingJson,bindingSha256,requestedBy:'fixture-operator',requestedAt:'2026-12-23T12:02:00Z',requiresFreshStateVerification:true,requiresFreshContainmentVerification:true,approved:false,authorizesApply:false,releasesFence:false}
+    if (method==='GET' && pathname==='/api/v1/capabilities') return sendJSON(response,200,{protocolVersion:1,serverVersion:'browser-fixture',
+      features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-external-removal-marker-request-v1','fleet-external-removal-marker-review-v1','fleet-external-removal-marker-challenge-v1','fleet-external-removal-marker-approval-observation-v1'],
+      endpoints:{fleetExternalRemovalMarkerRequests:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests',fleetExternalRemovalMarkerReview:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review',fleetExternalRemovalMarkerChallenge:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/approval-challenge',fleetExternalRemovalMarkerReviewSelection:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-selection',fleetExternalRemovalMarkerApprovalObservation:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-observation'},
+      auth:{principal:{authenticated:true,subject:'fixture-operator',scopes:['api:read','platform:operate']}}})
+    if (method==='GET' && pathname==='/api/v1/fleet/node-pools') return sendJSON(response,200,{configured:false,nodePools:{}})
+    if (method==='POST' && pathname===base) {
+      state.markerAttempts++
+      if (idempotencyKey(request)!==MARKER_CANDIDATE) return sendJSON(response,400,{error:'exact fixture candidate required'})
+      if (!state.markerAccepted) {state.markerAccepted=true;return sendJSON(response,503,{error:'synthetic response unavailable after acceptance'})}
+      return sendJSON(response,200,candidate)
+    }
+    if (method==='GET' && pathname===`${base}/${MARKER_CANDIDATE}`) return state.markerAccepted ? sendJSON(response,200,candidate) : sendJSON(response,404,{error:'not found'})
+    if (method==='GET' && pathname===`${base}/${MARKER_CANDIDATE}/review`) return state.markerAccepted ? sendJSON(response,200,review) : sendJSON(response,404,{error:'not found'})
+    if (pathname===`${base}/${MARKER_CANDIDATE}/approval-challenge`) {
+      if (!state.markerAccepted) return sendJSON(response,404,{error:'candidate missing'})
+      if (method==='POST') {const existed=state.markerChallenge;state.markerChallenge=true;return sendJSON(response,existed?200:201,challenge)}
+      if (method==='GET') return state.markerChallenge ? sendJSON(response,200,challenge) : sendJSON(response,404,{error:'not found'})
+    }
+    if (pathname===`${base}/${MARKER_CANDIDATE}/review-selection`) {
+      if (method==='GET') return state.markerSelection ? sendJSON(response,200,state.markerSelection) : sendJSON(response,404,{error:'not found'})
+      if (method==='POST') return readJSON(request).then(body=>{
+        state.markerSelectionAttempts++
+        if (!state.markerChallenge || body.reviewRunId!==42 || body.replacesReviewRunId!==0 || state.markerSelection) return sendJSON(response,409,{error:'fixture selection differs'})
+        state.markerSelection={schemaVersion:'norn.external-removal-marker-review-selection/v1',operationId:LIFECYCLE_ID,candidateId:MARKER_CANDIDATE,targetId:LIFECYCLE_TARGET,challengeSha256:bindingSha256,reviewRunId:42,replacesReviewRunId:0,requestedBy:'fixture-operator',requestedAt:'2026-12-23T12:03:00Z',authorizesApply:false,releasesFence:false}
+        return sendJSON(response,503,{error:'synthetic response unavailable after selection'})
+      })
+    }
+    if (method==='GET' && pathname===`${base}/${MARKER_CANDIDATE}/review-observation`) return state.markerSelection ? sendJSON(response,200,{
+      schemaVersion:'norn.external-removal-marker-approval-observation/v1',operationId:LIFECYCLE_ID,candidateId:MARKER_CANDIDATE,targetId:LIFECYCLE_TARGET,
+      evidence:{challengeSha256:bindingSha256,reviewRunId:42,repositoryId:7,environmentId:10,reviewerId:9,workflowSha256:'4ac1d6c859786f4cb2a6ff3978dea6f6ec51e763b1d59ffaf714091593423c69',workflowCommit:'e'.repeat(40),transcriptSha256:'f'.repeat(64),sourceCommit:LIFECYCLE_SOURCE,observedAt:'2026-12-23T12:04:00Z'},
+      recordedAt:'2026-12-23T12:04:01Z',requiresFreshStateVerification:true,requiresFreshContainmentVerification:true,authorizesApply:false,releasesFence:false}) : sendJSON(response,404,{error:'not found'})
+    if (method!=='GET') {state.unexpectedApi.push(`${method} ${pathname}`);return sendJSON(response,404,{error:'unsupported synthetic fixture endpoint'})}
+  }
+
+  if (scenario === 'lifecycle-pending') {
+    if (method === 'GET' && pathname === '/api/v1/capabilities') return sendJSON(response,200,{
+      protocolVersion:1,serverVersion:'browser-fixture',
+      features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-lifecycle-read-v1','fleet-lifecycle-request-v1','fleet-lifecycle-plan-launch-v1'],
+      endpoints:{fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}',fleetLifecycleRequest:'/api/v1/fleet/lifecycle/requests',fleetLifecyclePlanLaunch:'/api/v1/fleet/lifecycle/operations/{operationID}/plan-launch'},
+      auth:{principal:{authenticated:true,subject:'fixture-operator',scopes:['api:read','platform:operate']}}})
+    if (method === 'GET' && pathname === '/api/v1/fleet/node-pools') return sendJSON(response,200,{configured:false,nodePools:{}})
+    if (method === 'GET' && pathname === `/api/v1/fleet/targets/${LIFECYCLE_TARGET}`) return sendJSON(response,200,{
+      targetId:LIFECYCLE_TARGET,provider:'digitalocean',providerAccount:'17f40050233d1cd4962b44050e82a0dd01f8dff7',
+      stateBackend:'s3://norn-work-fleet-state/staging/nyc3/terraform.tfstate'})
+    if (method === 'GET' && pathname === `/api/v1/fleet/lifecycle/operations/${LIFECYCLE_ID}`) {
+      state.lifecyclePolls++
+      const launch={request:{schemaVersion:'norn.fleet-lifecycle-plan-launch-request/v1',operationId:LIFECYCLE_ID,targetId:LIFECYCLE_TARGET,
+        action:'refresh',sourceCommit:LIFECYCLE_SOURCE,requestedBy:'fixture-operator',requestedAt:'2026-12-23T12:00:00Z',authorizesApply:false},
+        status:'queued',authorizesApply:false}
+      return sendJSON(response,200,{schemaVersion:'norn.fleet-lifecycle-operation/v1',id:LIFECYCLE_ID,targetId:LIFECYCLE_TARGET,
+        action:'refresh',phase:'requested',revision:1,sourceCommit:LIFECYCLE_SOURCE,...(state.lifecycleLaunchVisible?{planLaunch:launch}:{})})
+    }
+    if (method === 'POST' && pathname === `/api/v1/fleet/lifecycle/operations/${LIFECYCLE_ID}/plan-launch`) {
+      state.lifecycleLaunchAttempts++
+      if (state.lifecycleLaunchAccepted === 0) {
+        state.lifecycleLaunchAccepted = 1
+        request.socket.destroy()
+      } else sendJSON(response,503,{error:'synthetic launch readback withheld'})
+      return
+    }
+    if (method !== 'GET') {
+      state.unexpectedApi.push(`${method} ${pathname}`)
+      return sendJSON(response,404,{error:'unsupported synthetic fixture endpoint',method,path:pathname})
+    }
+  }
+
+  if (scenario === 'lifecycle' && method === 'GET') {
+    if (pathname === '/api/v1/capabilities') return sendJSON(response, 200, {protocolVersion:1,serverVersion:'browser-fixture',
+      features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-lifecycle-read-v1','fleet-lifecycle-controller-poll-v1'],
+      endpoints:{fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}',fleetLifecycleControllerPoll:'/api/v1/fleet/lifecycle/execution-controller/poll'}})
+    if (pathname === '/api/v1/fleet/node-pools') return sendJSON(response,200,{configured:false,nodePools:{}})
+    if (pathname === '/api/v1/fleet/lifecycle/execution-controller/poll') return sendJSON(response,200,{
+      report:{schemaVersion:'norn.fleet-lifecycle-controller-poll/v1',status:'poll_failed',reportedBy:'fixture-controller',recordedAt:'2026-12-23T12:00:00Z',authorizesApply:false},
+      recency:'stale',readiness:'not_checked',authorizesApply:false})
+    if (pathname === '/api/v1/fleet/lifecycle/operations/'+LIFECYCLE_ID) {
+      state.lifecyclePolls++
+      const completed=state.lifecyclePolls>1
+      const inspectionPending=state.lifecyclePolls>2
+      return sendJSON(response,200,{schemaVersion:'norn.fleet-lifecycle-operation/v1',id:LIFECYCLE_ID,targetId:'fixture-target',
+        action:'reconcile_external_removal',phase:'planned',revision:2,sourceCommit:'fixture',
+        progress:{schemaVersion:'norn.fleet-lifecycle-progress/v1',code:inspectionPending?'inspection_attention':completed?'poststate_verified':'effect_outcome_unconfirmed',
+          message:inspectionPending?'An interruption inspection is queued; its result and current state are unconfirmed. Any terminal evidence remains historical.':completed?'The terminal verifier recorded reconciled state and provider absence as verified. Current state is unconfirmed; this does not release a fence or establish protected teardown.':'An effect start was recorded; its outcome is unconfirmed. Inspect the operation and journal before any retry.',authorizesApply:false,releasesFence:false},
+        effectStart:{status:completed?'poststate_verified':'outcome_unknown',recordedAt:'2026-12-23T12:01:00Z',fenceGeneration:3,authorityEpoch:2,preflightSha256:'fixture'},
+        ...(completed?{terminalObservation:{recordedAt:'2026-12-23T12:02:00Z',postLineage:'fixture-lineage',postSerial:2,
+          postBackendVersionId:'fixture-v2',postStateSha256:'fixture-state',terminalEvidenceSha256:'fixture-evidence',receiptReleasesFence:false,protectedDestroyPerformed:false}}:{})})
+    }
+  }
 
   if (method === 'POST' && pathname === '/api/apps/api/preflight') {
     return readJSON(request).then((body) => {
@@ -210,7 +327,8 @@ async function serveStatic(response, pathname, distDir) {
   }
 }
 
-export function createBrowserFixture({ distDir = DEFAULT_DIST } = {}) {
+export function createBrowserFixture({ distDir = DEFAULT_DIST, scenario = 'retry' } = {}) {
+  if (!['retry','lifecycle','lifecycle-pending','marker'].includes(scenario)) throw new Error('unknown fixture scenario')
   let state = freshState()
   const server = createServer((request, response) => {
     const address = server.address()
@@ -236,8 +354,13 @@ export function createBrowserFixture({ distDir = DEFAULT_DIST } = {}) {
       state = freshState()
       return sendJSON(response, 200, state)
     }
+    if (scenario === 'lifecycle-pending' && request.method === 'POST' && url.pathname === '/__fixture/confirm-launch') {
+      if (state.lifecycleLaunchAccepted !== 1) return sendJSON(response,409,{error:'one accepted synthetic launch required'})
+      state.lifecycleLaunchVisible = true
+      return sendJSON(response,200,{confirmed:true,authorizesApply:false})
+    }
     if (url.pathname.startsWith('/api/')) {
-      Promise.resolve(routeAPI(request, response, url.pathname, state)).catch((error) => {
+      Promise.resolve(routeAPI(request, response, url.pathname, state, scenario)).catch((error) => {
         if (!response.headersSent) sendJSON(response, 400, { error: error instanceof Error ? error.message : String(error) })
       })
       return
@@ -278,7 +401,9 @@ function requestedPort(argv) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const fixture = createBrowserFixture()
+  const scenarioIndex=process.argv.indexOf('--scenario')
+  if (scenarioIndex !== -1 && !process.argv[scenarioIndex+1]) throw new Error('--scenario requires a value')
+  const fixture = createBrowserFixture({scenario:scenarioIndex === -1 ? 'retry' : process.argv[scenarioIndex+1]})
   const address = await fixture.listen(requestedPort(process.argv.slice(2)))
   process.stdout.write(`${JSON.stringify({ fixture: FIXTURE_VERSION, ...address })}\n`)
   const shutdown = async () => {

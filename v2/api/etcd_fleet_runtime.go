@@ -305,6 +305,13 @@ func runEtcdFleetRuntime(cfg *config.Config, backend startup.ControlBackendConfi
 	registerEtcdFleetOfflineRoutes(router, cfg, identities, operations, offlineOwnerKey, offlineReservationVerifier, offlineEffectSource)
 	registerEtcdFleetAppDeleteCoPermitRoute(router, cfg, identities, operations, executorLaneEnabled)
 	registerEtcdFleetSavedPlanEffectRoutes(router, cfg, identities, operations, executorLaneEnabled)
+	registerEtcdExternalRemovalVerifierRoutes(router, cfg, identities, operations)
+	registerEtcdExternalRemovalExecutionRoutes(router, cfg, identities, operations)
+	registerEtcdExternalRemovalTerminalRoutes(router, cfg, identities, operations)
+	registerEtcdExternalRemovalInspectorRoutes(router, cfg, identities, operations)
+	registerEtcdExternalRemovalMarkerRoutes(router, cfg, identities, operations)
+	registerEtcdExternalRemovalInterruptionInspectorRoutes(router, cfg, identities, operations)
+	registerEtcdLifecycleInterruptionInspectorRoutes(router, cfg, identities, operations)
 	registerEtcdFleetCreateRoutes(router, cfg, identities, operations, executorLaneEnabled)
 	router.With(operationRead).Get("/api/v1/operations/{id}", etcdFleetOperation(operations, canaryHTTPEnabled, cfgIfFleetRelease(releaseHTTPEnabled, cfg)))
 	if fleetGitHub != nil {
@@ -429,8 +436,160 @@ func etcdCanaryPreviewFlags(getenv func(string) string) (workerEnabled, httpEnab
 }
 
 func etcdFleetCapabilities(cfg *config.Config, canaryHTTPEnabled bool, githubEnabled ...bool) map[string]interface{} {
-	features := []string{"etcd-normal-router-v1", "fleet-authority-only-v1", "fleet-v1", "managed-token-revocation", "managed-token-lifecycle", "fleet-github-oidc-exchange", "signed-operation-acceptance", "fleet-inventory", "fleet-app-target-configuration", "durable-fleet-capacity-plans", "database-catalog-inspection", "postgresql-catalog-activation", "fleet-target-fence-v1", "fleet-resource-v1", "fleet-offline-attempt-admission-v1", "fleet-offline-effect-grant-inert-v1", "fleet-offline-device-enrollment-v1"}
-	endpoints := map[string]string{"fleetNodePools": "/api/v1/fleet/node-pools", "fleetAppTarget": "/api/v1/apps/{id}/fleet-target", "fleetPlans": "/api/v1/fleet/plans", "fleetPlan": "/api/v1/fleet/node-pools/{pool}/plan", "operation": "/api/v1/operations/{id}", "databaseCatalog": "/api/v1/database/catalog", "databaseCatalogActivations": "/api/v1/database/catalog/activations", "tokenRotate": "/api/v1/auth/rotate", "tokenRevoke": "/api/v1/auth/revoke", "fleetOIDCExchange": "/api/v1/auth/github-actions/exchange", "fleetTargets": "/api/v1/fleet/targets", "fleetResources": "/api/v1/fleet/resources", "fleetOfflineAttempt": "/api/v1/fleet/offline/plans/{planID}/attempt", "fleetOfflineEffectGrants": "/api/v1/fleet/offline/attempts/{planID}/{attemptID}/effect-grants", "fleetOfflineEnrollments": "/api/v1/fleet/offline/enrollments", "fleetOfflineEnrollmentApproval": "/api/v1/fleet/offline/enrollments/approve", "fleetOfflineEnrollmentExchange": "/api/v1/fleet/offline/enrollments/{id}/exchange", "fleetOfflineDevice": "/api/v1/fleet/offline/devices/{id}"}
+	features := []string{"fleet-lifecycle-directory-v1", "fleet-lifecycle-request-v1", "fleet-lifecycle-read-v1", "etcd-normal-router-v1", "fleet-authority-only-v1", "fleet-v1", "managed-token-revocation", "managed-token-lifecycle", "fleet-github-oidc-exchange", "signed-operation-acceptance", "fleet-inventory", "fleet-app-target-configuration", "durable-fleet-capacity-plans", "database-catalog-inspection", "postgresql-catalog-activation", "fleet-target-fence-v1", "fleet-resource-v1", "fleet-offline-attempt-admission-v1", "fleet-offline-effect-grant-inert-v1", "fleet-offline-device-enrollment-v1"}
+	endpoints := map[string]string{"fleetLifecycleDirectory": "/api/v1/fleet/lifecycle/operations", "fleetLifecycleRequest": "/api/v1/fleet/lifecycle/requests", "fleetLifecycleOperation": "/api/v1/fleet/lifecycle/operations/{operationID}", "fleetNodePools": "/api/v1/fleet/node-pools", "fleetAppTarget": "/api/v1/apps/{id}/fleet-target", "fleetPlans": "/api/v1/fleet/plans", "fleetPlan": "/api/v1/fleet/node-pools/{pool}/plan", "operation": "/api/v1/operations/{id}", "databaseCatalog": "/api/v1/database/catalog", "databaseCatalogActivations": "/api/v1/database/catalog/activations", "tokenRotate": "/api/v1/auth/rotate", "tokenRevoke": "/api/v1/auth/revoke", "fleetOIDCExchange": "/api/v1/auth/github-actions/exchange", "fleetTargets": "/api/v1/fleet/targets", "fleetResources": "/api/v1/fleet/resources", "fleetOfflineAttempt": "/api/v1/fleet/offline/plans/{planID}/attempt", "fleetOfflineEffectGrants": "/api/v1/fleet/offline/attempts/{planID}/{attemptID}/effect-grants", "fleetOfflineEnrollments": "/api/v1/fleet/offline/enrollments", "fleetOfflineEnrollmentApproval": "/api/v1/fleet/offline/enrollments/approve", "fleetOfflineEnrollmentExchange": "/api/v1/fleet/offline/enrollments/{id}/exchange", "fleetOfflineDevice": "/api/v1/fleet/offline/devices/{id}"}
+	if cfg != nil && cfg.FleetLifecycleRequestActorEnabled {
+		features = append(features, "fleet-lifecycle-request-actor-v1")
+		endpoints["fleetLifecycleRequestActor"] = "/api/v1/fleet/lifecycle/request-actor"
+	}
+	if cfg != nil && cfg.FleetTargetRegistrationActorEnabled {
+		features = append(features, "fleet-target-registration-actor-v1")
+		endpoints["fleetTargetRegistrationActor"] = "/api/v1/fleet/target-registration-actor"
+	}
+	features = append(features, "fleet-lifecycle-reservation-read-v1")
+	features = append(features, "fleet-lifecycle-progress-v1")
+	features = append(features, "fleet-target-directory-v1")
+	endpoints["fleetTargetDirectory"] = "/api/v1/fleet/targets"
+	features = append(features, "fleet-lifecycle-effect-start-read-v1")
+	endpoints["fleetLifecycleReservation"] = "/api/v1/fleet/lifecycle/operations/{operationID}/reservation"
+	if cfg != nil && cfg.FleetLifecyclePlanVerifierEnabled && cfg.FleetLifecycleTopologyDraftEnabled && cfg.FleetGitHubRepository == "antiartificial/norn-fleet" {
+		features = append(features, "fleet-lifecycle-topology-draft-v1")
+		endpoints["fleetLifecycleTopologyDraft"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}"
+		features = append(features, "fleet-lifecycle-topology-draft-directory-v1")
+		endpoints["fleetLifecycleTopologyDraftDirectory"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests"
+		features = append(features, "fleet-lifecycle-topology-draft-request-v1")
+		endpoints["fleetLifecycleTopologyDraftRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}"
+		features = append(features, "fleet-lifecycle-topology-draft-diagnostic-v1")
+		endpoints["fleetLifecycleTopologyDraftDiagnostic"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}/diagnostic"
+		features = append(features, "fleet-lifecycle-topology-draft-queue-v1")
+		endpoints["fleetLifecycleTopologyDraftQueue"] = "/api/v1/fleet/lifecycle/topology-draft-requests"
+		features = append(features, "fleet-lifecycle-topology-draft-poll-v1")
+		endpoints["fleetLifecycleTopologyDraftPoll"] = "/api/v1/fleet/lifecycle/topology-draft-controller/poll"
+		if cfg.FleetLifecycleDraftRevisionEnabled {
+			features = append(features, "fleet-lifecycle-draft-revision-v1")
+			endpoints["fleetLifecycleDraftRevision"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}/successors/{successorID}/revision-report"
+			features = append(features, "fleet-lifecycle-draft-revision-request-v1", "fleet-lifecycle-draft-revision-queue-v1")
+			endpoints["fleetLifecycleDraftRevisionRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}/successors/{successorID}/revision-request"
+			endpoints["fleetLifecycleDraftRevisionQueue"] = "/api/v1/fleet/lifecycle/draft-revision-requests"
+			features = append(features, "fleet-lifecycle-draft-revision-poll-v1")
+			endpoints["fleetLifecycleDraftRevisionPoll"] = "/api/v1/fleet/lifecycle/draft-revision-controller/poll"
+		}
+	}
+	if cfg != nil && cfg.FleetLifecyclePlanVerifierEnabled && cfg.FleetGitHubRepository == "antiartificial/norn-fleet" {
+		if cfg.FleetLifecyclePlanLauncherEnabled {
+			features = append(features, "fleet-lifecycle-plan-launch-v1")
+			features = append(features, "fleet-lifecycle-reported-plan-handoff-v1")
+			endpoints["fleetLifecyclePlanLaunch"] = "/api/v1/fleet/lifecycle/operations/{operationID}/plan-launch"
+			endpoints["fleetLifecyclePlanLaunchQueue"] = "/api/v1/fleet/lifecycle/plan-launches"
+			endpoints["fleetLifecycleReportedPlanQueue"] = "/api/v1/fleet/lifecycle/reported-plan-launches"
+			endpoints["fleetLifecycleReportedPlanSelection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/reported-plan-selection"
+		}
+		features = append(features, "fleet-lifecycle-plan-verifier-v1")
+		features = append(features, "fleet-lifecycle-plan-selection-v1")
+		features = append(features, "fleet-lifecycle-plan-verification-v1")
+		features = append(features, "fleet-lifecycle-plan-verification-retry-v1")
+		endpoints["fleetLifecyclePlanSelection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/plan-selection"
+		endpoints["fleetLifecyclePlanVerification"] = "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification"
+		endpoints["fleetLifecyclePlanVerificationRetry"] = "/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification/retry"
+		if cfg.FleetLifecycleApprovalChallengeEnabled {
+			features = append(features, "fleet-lifecycle-approval-challenge-v1")
+			endpoints["fleetLifecycleApprovalChallenge"] = "/api/v1/fleet/lifecycle/operations/{operationID}/approval-challenge"
+			if cfg.FleetLifecycleApprovalReviewVerifierEnabled {
+				features = append(features, "fleet-lifecycle-approval-review-v1")
+				endpoints["fleetLifecycleApprovalReviewSelection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/approval-review-selection"
+				endpoints["fleetLifecycleApprovalReview"] = "/api/v1/fleet/lifecycle/operations/{operationID}/approval-review"
+				endpoints["fleetLifecycleApprovalReviewQueue"] = "/api/v1/fleet/lifecycle/approval-review-queue"
+				if cfg.FleetLifecycleExecutionVerifierEnabled && cfg.FleetLifecycleExecutionRequestEnabled {
+					features = append(features, "fleet-lifecycle-controller-poll-v1")
+					endpoints["fleetLifecycleControllerPoll"] = "/api/v1/fleet/lifecycle/execution-controller/poll"
+					features = append(features, "fleet-lifecycle-execution-request-v1")
+					endpoints["fleetLifecycleExecutionRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/execution-request"
+					if cfg.FleetLifecycleExecutionClaimRetirementEnabled {
+						features = append(features, "fleet-lifecycle-execution-claim-retirement-v1")
+						endpoints["fleetLifecycleExecutionClaimRetirement"] = "/api/v1/fleet/lifecycle/operations/{operationID}/execution-request/retire-claim"
+					}
+					if cfg.FleetLifecycleExecutionWithdrawalEnabled {
+						features = append(features, "fleet-lifecycle-execution-withdrawal-v1")
+						endpoints["fleetLifecycleExecutionWithdrawal"] = "/api/v1/fleet/lifecycle/operations/{operationID}/execution-request/withdraw"
+					}
+					endpoints["fleetLifecycleExecutionRequestQueue"] = "/api/v1/fleet/lifecycle/execution-requests"
+				}
+			}
+		}
+		endpoints["fleetLifecyclePlanVerificationQueue"] = "/api/v1/fleet/lifecycle/plan-verifications"
+		endpoints["fleetLifecycleVerifiedPlan"] = "/api/v1/fleet/lifecycle/operations/{operationID}/verified-plan"
+	}
+	if cfg != nil && cfg.FleetExternalRemovalVerifierEnabled && cfg.FleetGitHubRepository == "antiartificial/norn-fleet" {
+		features = append(features, "fleet-external-removal-verifier-v1")
+		endpoints["fleetExternalRemovalStart"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-start"
+		endpoints["fleetExternalRemovalPlan"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-plan"
+		endpoints["fleetExternalRemovalApproval"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-approval"
+		endpoints["fleetExternalRemovalApprovalRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-approval-request"
+		endpoints["fleetExternalRemovalAdmission"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-admission"
+		endpoints["fleetExternalRemovalReservation"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-reservation"
+		if cfg.FleetExternalRemovalExecutionEnabled {
+			features = append(features, "fleet-external-removal-execution-requests-v1")
+			endpoints["fleetExternalRemovalExecutionRequest"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-execution-request"
+			if cfg.FleetExternalRemovalExecutionWithdrawalEnabled {
+				features = append(features, "fleet-external-removal-execution-withdrawal-v1")
+				endpoints["fleetExternalRemovalExecutionWithdrawal"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-execution-request/withdraw"
+			}
+			endpoints["fleetExternalRemovalExecutionPreflight"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-execution-request/preflight"
+			endpoints["fleetExternalRemovalExecutionDispatch"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-execution-dispatch"
+			endpoints["fleetExternalRemovalExecutionQueue"] = "/api/v1/fleet/external-removal/execution-queue"
+		}
+		if cfg.FleetExternalRemovalStageControllerEnabled {
+			features = append(features, "fleet-external-removal-stage-requests-v1")
+			if cfg.FleetExternalRemovalRefreshInputEnabled {
+				features = append(features, "fleet-external-removal-refresh-input-stage-v1")
+			}
+			endpoints["fleetExternalRemovalStageRequests"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}"
+			endpoints["fleetExternalRemovalStageQueue"] = "/api/v1/fleet/external-removal/stage-queue"
+		}
+	}
+	if cfg != nil && cfg.FleetExternalRemovalTerminalVerifierEnabled && cfg.FleetGitHubRepository == "antiartificial/norn-fleet" {
+		features = append(features, "fleet-external-removal-terminal-verifier-v1")
+		features = append(features, "fleet-external-removal-contract-disclosure-v1")
+		endpoints["fleetExternalRemovalTerminal"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-terminal"
+		endpoints["fleetExternalRemovalBackend"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-backend"
+	}
+	if cfg != nil && cfg.FleetExternalRemovalInspectorEnabled && cfg.FleetGitHubRepository == "antiartificial/norn-fleet" {
+		features = append(features, "fleet-external-removal-inspection-v1")
+		endpoints["fleetExternalRemovalInspection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-inspection"
+		endpoints["fleetExternalRemovalInspectionQueue"] = "/api/v1/fleet/external-removal/inspection-queue"
+		if cfg.FleetExternalRemovalCatalogIntentEnabled {
+			features = append(features, "fleet-external-removal-catalog-intent-v1")
+			endpoints["fleetExternalRemovalCatalogIntent"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-catalog-intent"
+		}
+		if cfg.FleetExternalRemovalHandoffObservationEnabled {
+			features = append(features, "fleet-external-removal-handoff-observation-v1")
+			endpoints["fleetExternalRemovalHandoffObservation"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-handoff-observation"
+		}
+	}
+	if cfg != nil && cfg.FleetExternalRemovalMarkerRequestEnabled && cfg.FleetExternalRemovalVerifierEnabled && cfg.FleetExternalRemovalTerminalVerifierEnabled && cfg.FleetGitHubRepository == "antiartificial/norn-fleet" {
+		features = append(features, "fleet-external-removal-marker-request-v1")
+		endpoints["fleetExternalRemovalMarkerRequests"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests"
+		features = append(features, "fleet-external-removal-marker-review-v1")
+		endpoints["fleetExternalRemovalMarkerReview"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review"
+		features = append(features, "fleet-external-removal-marker-challenge-v1")
+		endpoints["fleetExternalRemovalMarkerChallenge"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/approval-challenge"
+		if cfg.FleetLifecycleApprovalReviewVerifierEnabled {
+			features = append(features, "fleet-external-removal-marker-approval-observation-v1")
+			endpoints["fleetExternalRemovalMarkerReviewSelection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-selection"
+			endpoints["fleetExternalRemovalMarkerApprovalObservation"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-observation"
+			endpoints["fleetExternalRemovalMarkerApprovalReviewQueue"] = "/api/v1/fleet/external-removal/marker-approval-review-queue"
+		}
+	}
+	if cfg != nil && cfg.FleetExternalRemovalInterruptionInspectorEnabled && cfg.FleetExternalRemovalVerifierEnabled && cfg.FleetGitHubRepository == "antiartificial/norn-fleet" {
+		features = append(features, "fleet-external-removal-interruption-inspection-v1")
+		endpoints["fleetExternalRemovalInterruptionInspection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-interruption-inspection"
+		endpoints["fleetExternalRemovalInterruptionQueue"] = "/api/v1/fleet/external-removal/interruption-inspection-queue"
+	}
+	if cfg != nil && cfg.FleetLifecycleInterruptionInspectorEnabled && cfg.FleetLifecycleExecutionVerifierEnabled && cfg.FleetGitHubRepository == "antiartificial/norn-fleet" {
+		features = append(features, "fleet-lifecycle-interruption-inspection-v1")
+		endpoints["fleetLifecycleInterruptionInspection"] = "/api/v1/fleet/lifecycle/operations/{operationID}/interruption-inspection"
+		endpoints["fleetLifecycleInterruptionQueue"] = "/api/v1/fleet/lifecycle/interruption-inspection-queue"
+	}
 	if strings.TrimSpace(os.Getenv("NORN_METRICS_TOKEN_FILE")) != "" {
 		features = append(features, "prometheus-metrics-v1")
 		endpoints["metrics"] = "/metrics"

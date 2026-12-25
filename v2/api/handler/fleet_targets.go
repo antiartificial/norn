@@ -457,6 +457,16 @@ func (s *FleetTargetRoutes) accept(w http.ResponseWriter, r *http.Request, princ
 	if !ok {
 		return
 	}
+	actorBinding := ""
+	if admission.Kind == store.FleetTargetMutationRegister {
+		if !targetRegistrationActorMatches(r, actor) {
+			WriteControlProblem(w, r, http.StatusConflict, "fleet_target_actor_changed", "the authenticated registration identity changed; inspect the original request before retrying")
+			return
+		}
+		if len(r.Header.Values(targetRegistrationActorHeader)) == 1 {
+			actorBinding = targetRegistrationActorDigest(actor)
+		}
+	}
 	audit.Scopes = append([]string(nil), principal.Scopes...)
 	operations := s.backend.OperationStore()
 	authority, err := operations.Authority(r.Context())
@@ -472,7 +482,7 @@ func (s *FleetTargetRoutes) accept(w http.ResponseWriter, r *http.Request, princ
 	if prior, err := operations.Resolve(r.Context(), acceptance.Identity, acceptance.Fingerprint); err == nil {
 		prior.Operation.AttachReceipt()
 		w.Header().Set("Location", "/api/v1/operations/"+prior.Operation.ID)
-		writeJSONStatus(w, http.StatusOK, prior.Operation)
+		writeTargetAcceptance(w, http.StatusOK, prior.Operation, actorBinding)
 		return
 	} else if !errors.Is(err, store.ErrAcceptanceNotFound) {
 		writeFleetTargetError(w, r, err)
@@ -506,7 +516,7 @@ func (s *FleetTargetRoutes) accept(w http.ResponseWriter, r *http.Request, princ
 	if accepted.Replayed {
 		status = http.StatusOK
 	}
-	writeJSONStatus(w, status, accepted.Operation)
+	writeTargetAcceptance(w, status, accepted.Operation, actorBinding)
 }
 
 // executorLane reports whether the holder plan is on the executor lane. Such a

@@ -6,12 +6,12 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createBrowserFixture } from './server.mjs'
 
-async function withFixture(run) {
+async function withFixture(run, options = {}) {
   const distDir = await mkdtemp(join(tmpdir(), 'norn-ui-fixture-'))
   await mkdir(join(distDir, 'assets'))
   await writeFile(join(distDir, 'index.html'), '<!doctype html><title>Norn fixture</title>')
   await writeFile(join(distDir, 'assets', 'fixture.js'), 'export {}')
-  const fixture = createBrowserFixture({ distDir })
+  const fixture = createBrowserFixture({ distDir, ...options })
   const address = await fixture.listen()
   try {
     await run(address)
@@ -19,6 +19,75 @@ async function withFixture(run) {
     await fixture.close()
   }
 }
+
+test('lifecycle fixture exposes only synthetic read-only progress', async () => {
+  await withFixture(async ({url}) => {
+    const capabilities=await fetch(`${url}/api/v1/capabilities`).then(r=>r.json())
+    assert.ok(capabilities.features.includes('fleet-lifecycle-read-v1'))
+    const path='/api/v1/fleet/lifecycle/operations/01234567-89ab-4cde-8123-456789abcdef'
+    const first=await fetch(url+path).then(r=>r.json())
+    const second=await fetch(url+path).then(r=>r.json())
+    const third=await fetch(url+path).then(r=>r.json())
+    assert.equal(first.effectStart.status,'outcome_unknown')
+    assert.equal(first.progress.code,'effect_outcome_unconfirmed')
+    assert.equal(first.terminalObservation,undefined)
+    assert.equal(second.effectStart.status,'poststate_verified')
+    assert.equal(second.terminalObservation.receiptReleasesFence,false)
+    assert.equal(second.progress.code,'poststate_verified')
+    assert.equal(third.progress.code,'inspection_attention')
+    assert.equal(third.progress.authorizesApply,false)
+    assert.equal(third.progress.releasesFence,false)
+    assert.equal(third.terminalObservation.receiptReleasesFence,false)
+    const poll=await fetch(`${url}/api/v1/fleet/lifecycle/execution-controller/poll`).then(r=>r.json())
+    assert.equal(poll.report.status,'poll_failed');assert.equal(poll.recency,'stale')
+    assert.equal((await post(url,path,'key',{})).status,404)
+  },{scenario:'lifecycle'})
+})
+
+test('pending lifecycle fixture loses one launch reply until explicit readback', async () => {
+  await withFixture(async ({url}) => {
+    const path='/api/v1/fleet/lifecycle/operations/01234567-89ab-4cde-8123-456789abcdef'
+    assert.equal((await fetch(url+path).then(r=>r.json())).planLaunch,undefined)
+    assert.equal((await fetch(`${url}/__fixture/confirm-launch`,{method:'POST'})).status,409)
+    await assert.rejects(post(url,path+'/plan-launch','fixture',{}))
+    assert.equal((await fetch(url+path).then(r=>r.json())).planLaunch,undefined)
+    assert.equal((await fetch(`${url}/__fixture/confirm-launch`,{method:'POST'})).status,200)
+    const observed=await fetch(url+path).then(r=>r.json())
+    assert.equal(observed.planLaunch.status,'queued')
+    assert.equal(observed.planLaunch.authorizesApply,false)
+    assert.equal((await post(url,'/api/apps/api/deploy','fixture')).status,404)
+    const state=await fetch(`${url}/__fixture/state`).then(r=>r.json())
+    assert.equal(state.lifecycleLaunchAttempts,1)
+    assert.equal(state.lifecycleLaunchAccepted,1)
+  },{scenario:'lifecycle-pending'})
+})
+
+test('marker fixture returns an uncertain request response and historical readback', async () => {
+  await withFixture(async ({url})=>{
+    const op='01234567-89ab-4cde-8123-456789abcdef',candidate='11234567-89ab-4cde-8123-456789abcdef'
+    const base=`/api/v1/fleet/lifecycle/operations/${op}/external-removal-marker-requests`
+    assert.equal((await fetch(`${url}${base}/${candidate}`)).status,404)
+    assert.equal((await fetch(url+base,{method:'POST',headers:{'Idempotency-Key':candidate}})).status,503)
+    const request=await fetch(`${url}${base}/${candidate}`).then(r=>r.json())
+    const review=await fetch(`${url}${base}/${candidate}/review`).then(r=>r.json())
+    assert.equal(request.candidateId,candidate);assert.equal(review.postStateSha256,request.postStateSha256)
+    assert.equal(review.authorizesApply,false);assert.equal(review.releasesFence,false)
+    assert.deepEqual(review.evidence.outputs,[{name:'private',sensitive:true}])
+    assert.equal((await fetch(`${url}${base}/${candidate}/approval-challenge`,{method:'POST'})).status,201)
+    const challenge=await fetch(`${url}${base}/${candidate}/approval-challenge`).then(r=>r.json())
+    assert.equal(challenge.approved,false);assert.equal(challenge.authorizesApply,false)
+    const selectionURL=`${url}${base}/${candidate}/review-selection`
+    assert.equal((await fetch(selectionURL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reviewRunId:42,replacesReviewRunId:0})})).status,503)
+    const selection=await fetch(selectionURL).then(r=>r.json())
+    const observation=await fetch(`${url}${base}/${candidate}/review-observation`).then(r=>r.json())
+    assert.equal(selection.reviewRunId,42);assert.equal(selection.challengeSha256,challenge.bindingSha256)
+    assert.equal(observation.evidence.reviewRunId,42);assert.equal(observation.requiresFreshContainmentVerification,true)
+    assert.equal(observation.authorizesApply,false);assert.equal(observation.releasesFence,false)
+    const state=await fetch(`${url}/__fixture/state`).then(r=>r.json())
+    assert.equal(state.markerAttempts,1);assert.equal(state.markerAccepted,true);assert.equal(state.markerSelectionAttempts,1)
+    assert.equal((await post(url,base+'/unexpected','fixture')).status,404)
+  },{scenario:'marker'})
+})
 
 function post(url, path, key, body = { ref: 'HEAD' }) {
   return fetch(`${url}${path}`, {

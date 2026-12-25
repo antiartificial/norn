@@ -10,6 +10,20 @@ describe('durableIntent', () => {
     expect(retry.key).toBe(first.key)
   })
 
+  it('retains an actor binding and refuses changed, missing, or legacy bindings', () => {
+    const scope = 'atlas:actor-bound'
+    const request = { target: 'one' }
+    const actor = 'a'.repeat(64)
+    const first = durableIntent(scope, request, actor)
+    expect(durableIntent(scope, request, actor).key).toBe(first.key)
+    expect(() => durableIntent(scope, request, 'b'.repeat(64))).toThrow(/request identity/)
+    expect(() => durableIntent(scope, request)).toThrow(/request identity/)
+    expect(durableIntent(scope, request, actor).key).toBe(first.key)
+    const legacyScope = 'atlas:legacy-actor'
+    durableIntent(legacyScope, request)
+    expect(() => durableIntent(legacyScope, request, actor)).toThrow(/request identity/)
+  })
+
   it('replaces changed requests and clears completed intents', () => {
     const first = durableIntent('atlas:retention', { keep: 3 })
     const changed = durableIntent('atlas:retention', { keep: 5 })

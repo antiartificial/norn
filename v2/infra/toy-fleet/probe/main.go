@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
+	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -9,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -23,6 +26,7 @@ import (
 const operationTimeout = 3 * time.Second
 
 var validID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+var validToken = regexp.MustCompile(`^[A-Za-z0-9_-]{32,256}$`)
 
 type identity struct {
 	NodeID   string `json:"node_id"`
@@ -185,12 +189,76 @@ func databaseURL() (string, error) {
 	return url, nil
 }
 
+// The optional token is for controlled lab probes; it does not secure HTTP
+// against an untrusted network. Keep production-facing traffic behind TLS.
+func probeToken() (string, error) {
+	path := os.Getenv("TOY_PROBE_TOKEN_FILE")
+	if path == "" {
+		return "", nil
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 256 {
+		return "", errors.New("probe token file is unavailable or not private")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", errors.New("probe token file is unavailable or not private")
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() || opened.Mode().Perm()&0077 != 0 {
+		return "", errors.New("probe token file is unavailable or not private")
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, 257))
+	if err != nil || !validToken.Match(raw) {
+		return "", errors.New("probe token file is invalid")
+	}
+	return string(raw), nil
+}
+
+func withProbeToken(next http.Handler, token string) http.Handler {
+	if token == "" {
+		return next
+	}
+	expected := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		values := r.Header.Values("Authorization")
+		if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), expected) != 1 {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func serve(args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := flags.String("listen", ":18080", "HTTP listen address")
+	tlsCert := flags.String("tls-cert-file", "", "TLS server certificate file")
+	tlsKey := flags.String("tls-key-file", "", "TLS server private key file")
 	initialize := flags.Bool("init-db", true, "create only toy_fleet schema and toy_writes table in DATABASE_URL")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		return errors.New("both TLS certificate and key are required")
+	}
+	if *tlsCert != "" {
+		if _, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey); err != nil {
+			return errors.New("TLS certificate or key is invalid")
+		}
+	}
+	token, err := probeToken()
+	if err != nil {
+		return err
+	}
+	if token != "" && *tlsCert == "" {
+		host, _, err := net.SplitHostPort(*listen)
+		ip := net.ParseIP(host)
+		if err != nil || ip == nil || !ip.IsLoopback() {
+			return errors.New("probe token requires TLS or a loopback IP listener")
+		}
 	}
 	dsn, err := databaseURL()
 	if err != nil {
@@ -222,8 +290,11 @@ func serve(args []string) error {
 	if who.NodeID == "" {
 		who.NodeID = hostname
 	}
-	server := &http.Server{Addr: *listen, Handler: newHandler(dbStore, who), ReadHeaderTimeout: 3 * time.Second,
+	server := &http.Server{Addr: *listen, Handler: withProbeToken(newHandler(dbStore, who), token), ReadHeaderTimeout: 3 * time.Second,
 		ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
+	if *tlsCert != "" {
+		server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	done := make(chan struct{})
@@ -237,7 +308,11 @@ func serve(args []string) error {
 		}
 	}()
 	log.Printf("toy probe listening on %s node=%s alloc=%s", *listen, who.NodeID, who.AllocID)
-	err = server.ListenAndServe()
+	if *tlsCert == "" {
+		err = server.ListenAndServe()
+	} else {
+		err = server.ListenAndServeTLS(*tlsCert, *tlsKey)
+	}
 	close(done)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil

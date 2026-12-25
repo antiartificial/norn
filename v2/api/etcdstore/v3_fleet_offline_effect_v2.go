@@ -385,7 +385,7 @@ func (s *V3OperationStore) completeOfflineAttemptV2(ctx context.Context, planID,
 	if epoch != read.grant.AuthorityEpoch {
 		return readCompleted(ErrOfflineEffectV2Conflict)
 	}
-	if !fence.Held || fence.HolderPlanID != planID || fence.Generation != int64(read.grant.TargetFenceGeneration) ||
+	if !fence.Held || fence.HolderKind != "" || fence.HolderPlanID != planID || fence.Generation != int64(read.grant.TargetFenceGeneration) ||
 		fence.AuthorityEpoch != read.grant.AuthorityEpoch {
 		return readCompleted(ErrOfflineEffectV2Conflict)
 	}

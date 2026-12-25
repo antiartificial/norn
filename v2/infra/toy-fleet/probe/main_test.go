@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -37,6 +38,103 @@ func TestDatabaseURLFile(t *testing.T) {
 	}
 	if _, err := databaseURL(); err == nil {
 		t.Fatal("multiline database URL file was accepted")
+	}
+}
+
+func TestProbeTokenGuardsAllRoutes(t *testing.T) {
+	token := strings.Repeat("a", 48)
+	path := t.TempDir() + "/token"
+	if err := os.WriteFile(path, []byte(token), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TOY_PROBE_TOKEN_FILE", path)
+	got, err := probeToken()
+	if err != nil || got != token {
+		t.Fatalf("token read failed: %v", err)
+	}
+	store := &memoryStore{rows: make(map[string]record)}
+	handler := withProbeToken(newHandler(store, identity{}), got)
+	for _, route := range []struct{ method, path, body string }{
+		{"GET", "/health", ""}, {"POST", "/write", `{"id":"test"}`}, {"GET", "/read?id=test", ""},
+	} {
+		for _, authorization := range []string{"", "Bearer wrong", "Basic " + token} {
+			req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
+			if authorization != "" {
+				req.Header.Set("Authorization", authorization)
+			}
+			out := httptest.NewRecorder()
+			handler.ServeHTTP(out, req)
+			if out.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s accepted %q: %d", route.method, route.path, authorization, out.Code)
+			}
+		}
+	}
+	if len(store.rows) != 0 {
+		t.Fatal("unauthorized write reached the database")
+	}
+	for _, route := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"GET", "/health", "", 200}, {"POST", "/write", `{"id":"test"}`, 201}, {"GET", "/read?id=test", "", 200},
+	} {
+		req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		if out.Code != route.status {
+			t.Fatalf("%s %s returned %d", route.method, route.path, out.Code)
+		}
+	}
+	req := httptest.NewRequest("GET", "/health", nil)
+	req.Header.Add("Authorization", "Bearer "+token)
+	req.Header.Add("Authorization", "Bearer "+token)
+	out := httptest.NewRecorder()
+	handler.ServeHTTP(out, req)
+	if out.Code != http.StatusUnauthorized {
+		t.Fatal("multiple authorization headers accepted")
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probeToken(); err == nil {
+		t.Fatal("nonprivate token accepted")
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("short"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probeToken(); err == nil {
+		t.Fatal("invalid token accepted")
+	}
+}
+
+func TestServeRejectsIncompleteTLSBeforeDatabaseSetup(t *testing.T) {
+	if err := serve([]string{"-tls-cert-file", "certificate"}); err == nil || !strings.Contains(err.Error(), "both TLS") {
+		t.Fatalf("incomplete TLS was accepted: %v", err)
+	}
+	if err := serve([]string{"-tls-cert-file", "certificate", "-tls-key-file", "key"}); err == nil || !strings.Contains(err.Error(), "TLS certificate or key") {
+		t.Fatalf("invalid TLS was accepted: %v", err)
+	}
+}
+
+func TestTokenCannotBeServedOverPublicPlaintext(t *testing.T) {
+	path := t.TempDir() + "/token"
+	if err := os.WriteFile(path, []byte(strings.Repeat("a", 48)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TOY_PROBE_TOKEN_FILE", path)
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("DATABASE_URL_FILE", "")
+	for _, addr := range []string{":18080", "0.0.0.0:18080", "example.com:18080"} {
+		if err := serve([]string{"-listen", addr}); err == nil || !strings.Contains(err.Error(), "requires TLS") {
+			t.Fatalf("plaintext listener %q accepted: %v", addr, err)
+		}
+	}
+	if err := serve([]string{"-listen", "127.0.0.1:18080"}); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("loopback listener rejected before database validation: %v", err)
 	}
 }
 
@@ -167,6 +265,62 @@ func TestPostgresIdempotentWriteAndRead(t *testing.T) {
 
 func testObserver(server *httptest.Server, output *bytes.Buffer) *observer {
 	return &observer{base: server.URL, runID: "test-run", client: server.Client(), output: json.NewEncoder(output), nodes: map[string]bool{}, allocs: map[string]bool{}}
+}
+
+func TestObserverAuthenticatesWithoutRecordingToken(t *testing.T) {
+	token := strings.Repeat("a", 48)
+	store := &memoryStore{rows: map[string]record{}}
+	server := httptest.NewServer(withProbeToken(newHandler(store, identity{}), token))
+	defer server.Close()
+	var output bytes.Buffer
+	o := testObserver(server, &output)
+	if _, err := o.request(context.Background(), "write", "test"); err == nil {
+		t.Fatal("unauthenticated write succeeded")
+	}
+	o.token = token
+	if _, err := o.request(context.Background(), "write", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.request(context.Background(), "read", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), token) {
+		t.Fatal("evidence exposed probe token")
+	}
+	path := t.TempDir() + "/token"
+	if err := os.WriteFile(path, []byte(token), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TOY_PROBE_TOKEN_FILE", path)
+	if err := observe([]string{"-url", "http://example.com"}); err == nil {
+		t.Fatal("token allowed over remote plaintext HTTP")
+	}
+}
+
+func TestObserverUsesPinnedTLSAndToken(t *testing.T) {
+	token := strings.Repeat("b", 48)
+	store := &memoryStore{rows: map[string]record{}}
+	server := httptest.NewTLSServer(withProbeToken(newHandler(store, identity{}), token))
+	defer server.Close()
+	dir := t.TempDir()
+	ca, secret, evidence := dir+"/ca.pem", dir+"/token", dir+"/evidence.jsonl"
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secret, []byte(token), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TOY_PROBE_TOKEN_FILE", secret)
+	if err := observe([]string{"-url", server.URL, "-ca-file", ca, "-duration", "30ms", "-interval", "5ms", "-recovery", "100ms", "-output", evidence}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(evidence)
+	if err != nil || !bytes.Contains(raw, []byte(`"passed":true`)) || bytes.Contains(raw, []byte(token)) {
+		t.Fatalf("invalid TLS observer evidence: %v", err)
+	}
+	if err := observe([]string{"-url", "http://127.0.0.1:18080", "-ca-file", ca}); err == nil {
+		t.Fatal("CA file was accepted for plaintext HTTP")
+	}
 }
 
 func summaryFrom(t *testing.T, output *bytes.Buffer) observerSummary {

@@ -125,7 +125,7 @@ func (s *V3OperationStore) fleetTargetOccupiedByOther(ctx context.Context, targe
 		return false
 	}
 	fresh, _, err := s.GetFleetTargetFence(ctx, targetID)
-	return err == nil && fresh.Held && fresh.HolderPlanID != planID
+	return err == nil && fresh.Held && (fresh.HolderKind != "" || fresh.HolderPlanID != planID)
 }
 
 // CheckFleetTargetPlanAbandoned is the exported form of
@@ -153,7 +153,7 @@ func (s *V3OperationStore) FleetTargetOccupiedForPlan(ctx context.Context, clust
 	if err != nil {
 		return false, err
 	}
-	return fence.Held && fence.HolderPlanID != planID, nil
+	return fence.Held && (fence.HolderKind != "" || fence.HolderPlanID != planID), nil
 }
 
 // loadFleetTargetHolderFacts builds the lifecycle.HolderFacts a fence
@@ -405,6 +405,9 @@ func (s *V3OperationStore) planFleetTargetAbandon(ctx context.Context, planID, n
 		}
 		plan.compares = append(plan.compares, clientv3.Compare(clientv3.ModRevision(s.fleetTargetFenceKey(targetID)), "=", fenceRevision))
 		if fence.Held && fence.HolderPlanID == planID {
+			if fence.HolderKind != "" {
+				return fleetTargetMutationPlan{}, lifecycle.ErrFleetTargetLifecycleRecoveryRequired
+			}
 			next := fence
 			next.Held, next.HolderPlanID, next.HolderNonceSHA256, next.Revision = false, "", "", fence.Revision+1
 			next.LastRelease = &lifecycle.Release{PlanID: planID, Reason: "abandoned", At: now}

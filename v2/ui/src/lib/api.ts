@@ -1,5 +1,6 @@
 const API_BASE = import.meta.env.VITE_API_URL || ''
 let memoryAccessToken: string | undefined
+let memorySessionVersion = 0
 
 export class ApiError extends Error {
   status: number
@@ -25,11 +26,17 @@ export function apiAuthority(): string {
 // Enrollment tokens deliberately live only in this module. They are never
 // accepted from URL parameters or persisted in browser storage.
 export function setMemoryAccessToken(token: string): void {
+  memorySessionVersion += 1
   memoryAccessToken = token.trim() || undefined
 }
 
 export function clearMemoryAccessToken(): void {
+  memorySessionVersion += 1
   memoryAccessToken = undefined
+}
+
+export function apiSessionVersion(): number {
+  return memorySessionVersion
 }
 
 export function hasMemoryAccessToken(): boolean {

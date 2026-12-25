@@ -69,6 +69,7 @@ type FenceFacts struct {
 	Generation        int64
 	Held              bool
 	HolderPlanID      string
+	HolderKind        string
 	HolderNonceSHA256 string
 	AuthorityEpoch    int64
 	LastRelease       *Release
@@ -113,9 +114,11 @@ const (
 	ReasonOfflineReserved               = "OfflineReserved"
 	ReasonOfflineAttemptQueued          = "OfflineAttemptQueued"
 	ReasonOfflineEvidenceIncomplete     = "OfflineEvidenceIncomplete"
+	ReasonLifecycleReserved             = "LifecycleRecoveryReserved"
 )
 
 var ErrFleetTargetOfflineRecoveryRequired = errors.New("offline Fleet holder requires dedicated recovery")
+var ErrFleetTargetLifecycleRecoveryRequired = errors.New("lifecycle Fleet holder requires dedicated recovery")
 
 // latestAttempt returns the attempt with the highest Attempt number,
 // projected to now so an expired lease is reported abandoned (D8/ProjectExpiry).
@@ -146,6 +149,9 @@ func Outcome(f FenceFacts, h HolderFacts, currentEpoch int64, now time.Time) (Oc
 	}
 	if f.AuthorityEpoch < currentEpoch {
 		return OccupancyUncertain, ReasonAuthoritySuperseded
+	}
+	if f.HolderKind != "" {
+		return OccupancyUncertain, ReasonLifecycleReserved
 	}
 	if h.OfflineReservation {
 		if h.OfflineEvidenceIncomplete || h.OfflineTargetID != f.TargetID ||
@@ -181,6 +187,9 @@ func Outcome(f FenceFacts, h HolderFacts, currentEpoch int64, now time.Time) (Oc
 // Abandonment (B1) is not visible here: callers must check the abandoned
 // plans record in the same transaction before calling.
 func DecideAcquire(f FenceFacts, planID, nonceSHA256 string, planStartedAt time.Time, currentEpoch int64) (FenceFacts, error) {
+	if f.HolderKind != "" {
+		return f, &FenceError{Code: CodeFleetTargetExecutionOccupied}
+	}
 	sameHolder := f.Held && f.HolderPlanID == planID && f.HolderNonceSHA256 == nonceSHA256
 	if f.Held && !sameHolder {
 		return f, &FenceError{Code: CodeFleetTargetExecutionOccupied}
@@ -235,7 +244,7 @@ func RevalidationStale(f FenceFacts, planID string, planStartedAt, now time.Time
 // must already be held by this plan and nonce. If it was acquired or last
 // bound under an older epoch, bind re-binds it: Generation+1, current epoch.
 func DecideBind(f FenceFacts, planID, nonceSHA256 string, currentEpoch int64) (FenceFacts, error) {
-	if !f.Held || f.HolderPlanID != planID || f.HolderNonceSHA256 != nonceSHA256 {
+	if !f.Held || f.HolderKind != "" || f.HolderPlanID != planID || f.HolderNonceSHA256 != nonceSHA256 {
 		return f, &FenceError{Code: CodeFleetTargetExecutionOccupied}
 	}
 	next := f
@@ -266,6 +275,9 @@ const (
 // only ever narrow what the superseded attempt can do.
 func DecideEvidenceWrite(f FenceFacts, planID string, currentEpoch int64, kind EvidenceKind) error {
 	_ = planID
+	if f.HolderKind != "" {
+		return &FenceError{Code: CodeFleetTargetExecutionOccupied}
+	}
 	if f.TargetID == "" || f.AuthorityEpoch >= currentEpoch {
 		return nil
 	}
@@ -356,6 +368,9 @@ var releaseReason = map[ReleaseMode]string{
 func DecideRelease(f FenceFacts, h HolderFacts, mode ReleaseMode, proof *TerminalProof, now time.Time) (FenceFacts, error) {
 	if !f.Held {
 		return f, ErrFleetTargetNotHeld
+	}
+	if f.HolderKind != "" {
+		return f, ErrFleetTargetLifecycleRecoveryRequired
 	}
 	if h.OfflineReservation {
 		return f, ErrFleetTargetOfflineRecoveryRequired
