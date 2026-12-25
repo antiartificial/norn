@@ -75,3 +75,37 @@ func TestRecoverAndRetry(t *testing.T) {
 	must(r.Run(ctx, b, ""))
 	check("verified", b, cp.Target{})
 }
+
+type interruptedRemoval struct {
+	*rig
+	failRemoval bool
+}
+
+func (f *interruptedRemoval) Remove(ctx context.Context, name string) error {
+	if f.failRemoval {
+		return errors.New("interrupted removal")
+	}
+	return f.rig.Remove(ctx, name)
+}
+func TestRetireAfterPromotionRestart(t *testing.T) {
+	ctx := t.Context()
+	f := &interruptedRemoval{rig: &rig{live: map[string]string{}}}
+	r := Runner{Dir: t.TempDir(), App: "orders", Runtime: f, RetirePrevious: true}
+	if err := r.Run(ctx, target("a"), ""); err != nil {
+		t.Fatal(err)
+	}
+	f.failRemoval = true
+	if r.Run(ctx, target("b"), "") == nil {
+		t.Fatal("expected interrupted cleanup")
+	}
+	if r.Run(ctx, target("c"), "") == nil {
+		t.Fatal("accepted overlapping attempt")
+	}
+	f.failRemoval = false
+	if err := r.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.live) != 1 || f.live["b"] != target("b").Revision || f.starts != 2 {
+		t.Fatalf("unexpected survivors %+v", f)
+	}
+}

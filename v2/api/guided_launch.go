@@ -31,7 +31,8 @@ func launchScope(r *http.Request) (string, error) {
 	}
 	return string(p.Source) + ":" + p.Subject, nil
 }
-func registerLaunch(r chi.Router, path string) error {
+func registerLaunch(r chi.Router, path string) error { return registerLaunchLocal(r, path, "") }
+func registerLaunchLocal(r chi.Router, path, root string) error {
 	if path == "" {
 		return nil
 	}
@@ -47,6 +48,15 @@ func registerLaunch(r chi.Router, path string) error {
 		return err
 	}
 	a := launchAPI{cfg: cfg, reviews: filepath.Join(cfg.StateDir, "reviews"), approvals: filepath.Join(cfg.StateDir, "approvals"), operations: filepath.Join(cfg.StateDir, "preflight")}
+	if root != "" {
+		local, err := newLocalExecutor(root)
+		if err != nil {
+			return err
+		}
+		handle := a.deploymentHandler(local.execute)
+		r.Get("/v1/launch/reviews/{id}/deployment", handle)
+		r.Post("/v1/launch/reviews/{id}/deployment", handle)
+	}
 	h := launchreview.Handler(a.reviews, a.reviewScope, cfg.Plan)
 	r.Get("/v1/launch/inbox", a.inbox)
 	r.Get("/v1/launch/reviews/{id}/history", a.timeline)

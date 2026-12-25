@@ -10,10 +10,10 @@ export function LaunchActivity({ app }: { app?: string }) {
   const { capabilities, sessionEpoch } = useRuntimeContext()
   if (!capabilities?.features.includes('guided-launch-v1')) return null
   const admin = capabilities.auth?.principal?.scopes.includes('admin') === true
-  return <ReviewPicker key={JSON.stringify([sessionEpoch, app, admin])} app={app} admin={admin} epoch={sessionEpoch} />
+  return <ReviewPicker key={JSON.stringify([sessionEpoch, app, admin])} executorEnabled={capabilities.features.includes('launch-executor-local-v1')} app={app} admin={admin} epoch={sessionEpoch} />
 }
 
-function ReviewPicker({ app, admin, epoch }: { app?: string; admin: boolean; epoch?: number }) {
+function ReviewPicker({ app, admin, epoch, executorEnabled }: { executorEnabled: boolean; app?: string; admin: boolean; epoch?: number }) {
   const [view, setView] = useState<'reviews' | 'inbox' | null>(null)
   const [selected, select] = useState<Entry | null>(null)
   const [attentionOnly, setAttentionOnly] = useState(false)
@@ -35,7 +35,7 @@ function ReviewPicker({ app, admin, epoch }: { app?: string; admin: boolean; epo
       {selected ? <>
         <Button size="sm" onClick={() => { select(null); void history.refetch() }}>Back to list</Button>
         {selected.operationId && <AttemptList row={selected} epoch={epoch} />}
-        <GuidedLaunch initialReviewId={selected.reviewId} initialInbox={view === 'inbox'} />
+        <GuidedLaunch executorEnabled={executorEnabled} initialReviewId={selected.reviewId} initialInbox={view === 'inbox'} />
       </> : history.isError ? <p role="alert">Reviews unavailable. <Button onClick={() => void history.refetch()}>Try again</Button></p>
         : !rows ? <p role="status">Loading reviews…</p>
         : <>{view === 'reviews' && <div role="group" aria-label="History filters">

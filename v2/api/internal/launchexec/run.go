@@ -20,9 +20,10 @@ type Route interface {
 	Promote(context.Context, int, string) error
 }
 type Runner struct {
-	Dir, App string
-	Runtime  Runtime
-	Route    Route
+	RetirePrevious bool
+	Dir, App       string
+	Runtime        Runtime
+	Route          Route
 }
 
 func (r Runner) verify(ctx context.Context, t cp.Target) error {
@@ -42,13 +43,19 @@ func (r Runner) verify(ctx context.Context, t cp.Target) error {
 
 func (r Runner) save(ctx context.Context, a, p cp.Target, stage, reason string) error {
 	return cp.Update(ctx, r.Dir, r.App, func(s *cp.State) error {
-		*s = cp.State{Active: a, Pending: p, Stage: stage, Reason: reason, UpdatedAt: time.Now().UTC()}
+		*s = cp.State{Retiring: s.Retiring, Active: a, Pending: p, Stage: stage, Reason: reason, UpdatedAt: time.Now().UTC()}
 		return nil
 	})
 }
 
 func (r Runner) transition(ctx context.Context, active, checkpointPending, previous, eventPending cp.Target, stage, reason string, attempts int) error {
-	if err := r.save(ctx, active, checkpointPending, stage, reason); err != nil {
+	if err := cp.Update(ctx, r.Dir, r.App, func(s *cp.State) error {
+		*s = cp.State{Retiring: s.Retiring, Active: active, Pending: checkpointPending, Stage: stage, Reason: reason, UpdatedAt: time.Now().UTC(), AttemptID: eventPending.OperationID, AttemptRevision: eventPending.Revision}
+		if r.RetirePrevious && stage == "verified" && previous != active {
+			s.Retiring = previous
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	if err := appendEvent(r.Dir, r.App, eventFor(previous, eventPending, active, stage, reason, attempts)); err != nil {
@@ -111,6 +118,9 @@ func (r Runner) Run(ctx context.Context, p cp.Target, fault string) error {
 			return e
 		}
 		a := s.Active
+		if s.Retiring != (cp.Target{}) {
+			return errors.New("previous target cleanup requires recovery")
+		}
 		if s.Pending != (cp.Target{}) || s.Stage == "attention" {
 			return errors.New("resolve interrupted attempt first")
 		}
@@ -152,7 +162,13 @@ func (r Runner) Run(ctx context.Context, p cp.Target, fault string) error {
 				return r.rollback(ctx, a, p, errors.New("endpoint verification failed"), "endpoint_verification_failed", 1)
 			}
 		}
-		return r.transition(ctx, p, cp.Target{}, a, p, "verified", "", 0)
+		if e = r.transition(ctx, p, cp.Target{}, a, p, "verified", "", 0); e != nil {
+			return e
+		}
+		if r.RetirePrevious {
+			return r.retire(ctx, p, a)
+		}
+		return nil
 	})
 }
 func (r Runner) rollback(ctx context.Context, a, p cp.Target, cause error, reason string, attempts int) error {
@@ -201,9 +217,38 @@ func (r Runner) Recover(ctx context.Context) error {
 		if e = r.verify(ctx, s.Active); e != nil {
 			return e
 		}
+		if e = r.retire(ctx, s.Active, s.Retiring); e != nil {
+			return e
+		}
 		if s.Stage == "attention" {
 			return r.transition(ctx, s.Active, cp.Target{}, s.Active, cp.Target{}, "verified", "audit_recovered", attempts)
 		}
+		return nil
+	})
+}
+
+// The verified checkpoint owns cleanup until both old roles are gone.
+// Recover can safely repeat forced removal after a process interruption.
+func (r Runner) retire(ctx context.Context, active, old cp.Target) error {
+	if old == (cp.Target{}) {
+		return nil
+	}
+	for _, name := range []string{old.Worker, old.Endpoint} {
+		if name == "" {
+			continue
+		}
+		if name == active.Worker || name == active.Endpoint {
+			return errors.New("cannot retire active role")
+		}
+		if err := r.Runtime.Remove(ctx, name); err != nil {
+			return err
+		}
+	}
+	return cp.Update(ctx, r.Dir, r.App, func(s *cp.State) error {
+		if s.Active != active || s.Retiring != old {
+			return errors.New("cleanup checkpoint changed")
+		}
+		s.Retiring = cp.Target{}
 		return nil
 	})
 }

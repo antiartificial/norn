@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Norn Control Protocol
-  version: 1.9.0
+  version: 1.10.0
   description: Versioned contract for native and automated Norn control clients.
 servers:
   - url: /
@@ -146,6 +146,43 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/LaunchRehearsalResult' }
         '404': { description: No M3 local simulation has run for this review }
+  /api/v1/launch/reviews/{id}/deployment:
+    get:
+      operationId: getLaunchReviewDeployment
+      x-required-capability: launch-executor-local-v1
+      description: Reconciles the real local-guest execution state separately from rehearsal simulation. Available only when the server explicitly advertises launch-executor-local-v1 and an unexpired operator-provisioned grant binds this exact review, review digest, revision, artifact, requester, local-guest target, and expiry. Only the bound requester may read it; an absent, expired, or differently owned grant is reported as not found. This read never starts or recovers execution.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+      responses:
+        '200':
+          description: Current isolated local-guest execution state; this is execution evidence, not rehearsal simulation evidence
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchDeploymentResult' }
+        '404': { description: No current requester-owned grant exists for this exact review deployment }
+        '409': { description: The bound local execution is in conflict or on hold }
+        '503': { description: The launch-executor-local-v1 capability or isolated local executor is unavailable }
+    post:
+      operationId: actOnLaunchReviewDeployment
+      x-required-capability: launch-executor-local-v1
+      description: Deploys or recovers only the isolated local-guest target after a separate explicit operator confirmation. Available only when the server explicitly advertises launch-executor-local-v1 and an unexpired operator-provisioned grant binds the exact review, review digest, revision, artifact, requester, local-guest target, and expiry. A rehearsed approval alone is insufficient. Only the bound requester may invoke it. Clients must never POST automatically; each explicit confirmed attempt uses a unique Idempotency-Key, transport retries of that attempt reuse the same key, and after a lost reply clients safely reconcile with GET before deciding whether to retry. This endpoint never connects to Fleet, staging, external services, or a real deployment target, never performs arbitrary builds, and does not change rehearsal semantics.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+        - { $ref: '#/components/parameters/LaunchDeploymentAttemptKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LaunchDeploymentRequest' }
+      responses:
+        '200':
+          description: Current result of the explicit idempotent local-guest execution attempt
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchDeploymentResult' }
+        '404': { description: No current requester-owned grant exists for this exact review deployment }
+        '409': { description: The requested execution conflicts with the grant, current state, or a local execution hold }
+        '503': { description: The launch-executor-local-v1 capability or isolated local executor is unavailable }
   /api/v1/launch/reviews/{id}/history:
     get:
       operationId: listLaunchReviewHistory
@@ -2552,6 +2589,7 @@ components:
     RecoveryDrillID: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
     StepUpToken: { name: X-Norn-Step-Up, in: header, required: true, schema: { type: string } }
     IdempotencyKey: { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 200 } }
+    LaunchDeploymentAttemptKey: { name: Idempotency-Key, in: header, required: true, description: Unique for each explicit confirmed local deployment or recovery attempt; reuse the same value only for transport retries of that exact attempt., schema: { type: string, minLength: 1, maxLength: 200 } }
     FleetResourceName: { name: name, in: path, required: true, schema: { type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,127}$' } }
     RequiredIdempotencyKey: { name: Idempotency-Key, in: header, required: true, description: Stable client key bound to one logical external Fleet admission; it must be reused for recovery and must not be reused for another logical deployment., schema: { type: string, minLength: 1, maxLength: 200 } }
   headers:
@@ -2654,6 +2692,35 @@ components:
           type: array
           items: { type: string }
         updatedAt: { type: string, format: date-time }
+    LaunchDeploymentRequest:
+      type: object
+      additionalProperties: false
+      description: Exact grant-bound identity for one explicitly confirmed isolated local-guest execution attempt.
+      required: [action, digest, revision, artifact, target]
+      properties:
+        action: { type: string, enum: [deploy, recover] }
+        digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        revision: { type: string, pattern: '^[0-9a-f]{40}$' }
+        artifact: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        target: { type: string, const: local-guest, description: Isolated local lab target only; never Fleet, staging, or an external service. }
+    LaunchDeploymentResult:
+      type: object
+      additionalProperties: false
+      description: Requester-scoped state of real execution in the isolated local guest. It is never simulation evidence or evidence of an external deployment.
+      required: [reviewId, digest, revision, artifact, target, status, operationId, activeRevision, observedAt, reason, canDeploy, canRecover]
+      properties:
+        reviewId: { type: string, pattern: '^[0-9a-f]{32}$' }
+        digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        revision: { type: string, pattern: '^[0-9a-f]{40}$' }
+        artifact: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        target: { type: string, const: local-guest }
+        status: { type: string, enum: [ready, running, verified, rolled-back, blocked, attention, interrupted] }
+        operationId: { type: string, description: Opaque local execution operation identifier. }
+        activeRevision: { type: string, pattern: '^(?:|[0-9a-f]{40})$', description: Active local-guest revision, or empty when none is established. }
+        observedAt: { type: string, pattern: '^(?:|[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?Z)$', description: RFC3339 UTC observation time, or empty when no execution observation exists. }
+        reason: { type: string, pattern: '^(?:|[a-z][a-z0-9_]{0,127})$', description: Stable safe reason code, or empty when no reason applies. }
+        canDeploy: { type: boolean }
+        canRecover: { type: boolean }
     LaunchDiagnostic:
       type: object
       required: [reviewId, operationId, revision, status, observedAt, next, simulation]

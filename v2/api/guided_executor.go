@@ -1,0 +1,291 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"norn/v2/api/config"
+	"norn/v2/api/internal/launchadmission"
+	"norn/v2/api/internal/launchapproval"
+	cp "norn/v2/api/internal/launchcheckpoint"
+	"norn/v2/api/internal/launchdispatch"
+	"norn/v2/api/internal/launchqueue"
+	"norn/v2/api/internal/launchreview"
+	"norn/v2/api/internal/launchservice"
+)
+
+const guestTarget = "local-guest"
+const demoRepo = "https://github.com/example/norn-demo.git"
+
+func localExecutorRoot(cfg *config.Config) string {
+	if cfg == nil || cfg.IsFleetAuthorityOnly() || cfg.IsAppCatalogReadOnly() || cfg.Profile != "development" || cfg.EnvironmentID() != "development" || !net.ParseIP(cfg.BindAddr).IsLoopback() {
+		return ""
+	}
+	return os.Getenv("NORN_LOCAL_EXECUTOR_DIR")
+}
+
+type localExecutor struct {
+	root   string
+	client *http.Client
+}
+type localGrant struct {
+	ReviewID  string    `json:"reviewId"`
+	Digest    string    `json:"digest"`
+	Revision  string    `json:"revision"`
+	Artifact  string    `json:"artifact"`
+	Target    string    `json:"target"`
+	Requester string    `json:"requester"`
+	Baseline  string    `json:"baseline"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+func newLocalExecutor(root string) (*localExecutor, error) {
+	info, err := os.Lstat(root)
+	if !filepath.IsAbs(root) || err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("local executor needs a private absolute directory")
+	}
+	socket := filepath.Join(root, "executor.sock")
+	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	return &localExecutor{root, &http.Client{Transport: transport, Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+}
+
+var artifactPatternLocal = regexp.MustCompile("^sha256:[0-9a-f]{64}$")
+var revisionPatternLocal = regexp.MustCompile("^[a-f0-9]{40}$")
+
+func (x *localExecutor) grant(actor string, v launchreview.Review) (localGrant, error) {
+	var g localGrant
+	if !launchID.MatchString(v.ID) {
+		return g, errDeploymentNotFound
+	}
+	// Each guest and ledger belongs to a single requester, across clients.
+	owner, err := os.ReadFile(filepath.Join(x.root, "requester"))
+	if err != nil || string(owner) != actor {
+		return g, errDeploymentNotFound
+	}
+	path := filepath.Join(x.root, v.ID+".json")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 4096 {
+		return g, errDeploymentNotFound
+	}
+	data, err := os.ReadFile(path)
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	intent := v.Scenario.Plan.Intent
+	if err != nil || d.Decode(&g) != nil || d.Decode(new(any)) != io.EOF || g.ReviewID != v.ID || g.Requester != actor || g.Target != guestTarget || g.Digest != v.Digest || g.Revision != intent.Revision || !artifactPatternLocal.MatchString(g.Artifact) || !revisionPatternLocal.MatchString(g.Revision) || g.Baseline != "" && !revisionPatternLocal.MatchString(g.Baseline) || !time.Now().Before(g.ExpiresAt) || intent.Source != demoRepo || intent.Name != "orders" || intent.Environment != "local" || len(intent.Workloads) != 2 {
+		return g, errDeploymentNotFound
+	}
+	return g, nil
+}
+
+func (x *localExecutor) call(ctx context.Context, path string, in, out any) error {
+	method := "GET"
+	var body io.Reader
+	if in != nil {
+		method = "POST"
+		data, e := json.Marshal(in)
+		if e != nil {
+			return e
+		}
+		body = bytes.NewReader(data)
+	}
+	req, e := http.NewRequestWithContext(ctx, method, "http://executor"+path, body)
+	if e != nil {
+		return e
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, e := x.client.Do(req)
+	if e != nil {
+		return e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return errors.New("local executor unavailable")
+	}
+	b, e := io.ReadAll(io.LimitReader(resp.Body, 65537))
+	if e != nil || len(b) > 65536 {
+		return errors.New("invalid executor response")
+	}
+	return json.Unmarshal(b, out)
+}
+
+type guestCommand struct{ Action, OperationID, Revision, Artifact, Attempt string }
+
+func (x *localExecutor) execute(ctx context.Context, actor string, v launchreview.Review, r launchapproval.Receipt, action, key, artifact string) (deploymentResult, error) {
+	var zero deploymentResult
+	grant, e := x.grant(actor, v)
+	if e != nil {
+		return zero, e
+	}
+	if action != "status" && artifact != grant.Artifact {
+		return zero, errDeploymentConflict
+	}
+	ledger := filepath.Join(x.root, "dispatch")
+	if e = os.MkdirAll(ledger, 0700); e != nil {
+		return zero, e
+	}
+	command := guestCommand{Action: "status", Revision: grant.Revision, Artifact: grant.Artifact}
+	var state cp.State
+	if e = x.call(ctx, "/run", command, &state); e != nil {
+		return zero, e
+	}
+	pending, e := launchdispatch.Pending(ledger)
+	if e != nil && !errors.Is(e, launchdispatch.ErrBusy) {
+		return zero, e
+	}
+	busy := errors.Is(e, launchdispatch.ErrBusy)
+	matches := func(s cp.State) bool { return s.Active.Revision == grant.Revision && s.Active.Digest == grant.Artifact }
+	needsRecovery := func(s cp.State) bool {
+		return s.Retiring != (cp.Target{}) || s.Stage == "attention" || s.Pending != (cp.Target{})
+	}
+	available := func(s cp.State) bool { return !needsRecovery(s) && !matches(s) && s.Active.Revision == grant.Baseline }
+	if state.Pending != (cp.Target{}) && (state.Pending.Revision != grant.Revision || state.Pending.Digest != grant.Artifact) {
+		return zero, errDeploymentConflict
+	}
+	if action != "status" {
+		binding := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(actor+"|"+v.ID+"|"+v.Digest+"|"+grant.Artifact+"|"+action)))
+		if busy {
+			return zero, errDeploymentConflict
+		}
+		if action == "deploy" && available(state) && !pending {
+			var inv struct {
+				FreeBytes, FreeMemoryBytes uint64
+				ObservedAt                 time.Time
+			}
+			if e = x.call(ctx, "/inventory", nil, &inv); e != nil {
+				return zero, e
+			}
+			if launchadmission.Check(launchadmission.Input{Review: v, Receipt: r, Revision: grant.Revision, Source: demoRepo, App: "orders", Actor: actor, Digest: grant.Artifact, LocalExecution: true, FreeBytes: inv.FreeBytes, FreeMemoryBytes: inv.FreeMemoryBytes, ObservedAt: inv.ObservedAt}, time.Now()) != nil {
+				return zero, errDeploymentConflict
+			}
+		}
+		run := launchdispatch.Do
+		if action == "recover" {
+			run = launchdispatch.Recover
+		}
+		state, e = run(ctx, ledger, key, binding, func() (cp.State, error) {
+			var current cp.State
+			if err := x.call(ctx, "/run", command, &current); err != nil {
+				return cp.State{}, err
+			}
+			fresh, grantErr := x.grant(actor, v)
+			if current != state || grantErr != nil || fresh != grant {
+				return cp.State{}, errDeploymentConflict
+			}
+			if action == "deploy" {
+				if !available(current) || pending {
+					return current, nil
+				}
+				accepted, err := launchqueue.Queue(ctx, filepath.Join(x.root, "queue"), v, r, grant.Artifact, key)
+				if err != nil {
+					return cp.State{}, err
+				}
+				command.OperationID = accepted.Operation.ID
+			} else if action == "recover" {
+				if !pending && !needsRecovery(current) {
+					return current, nil
+				}
+				// If the transport failed after completion, reconcile the saved
+				// outcome without starting or removing another candidate.
+				if !needsRecovery(current) {
+					return current, nil
+				}
+				bound := current.Pending
+				if bound == (cp.Target{}) {
+					bound = current.Active
+				}
+				if bound.Revision != grant.Revision || bound.Digest != grant.Artifact {
+					return cp.State{}, errDeploymentConflict
+				}
+				command.OperationID = bound.OperationID
+				command.Attempt = strings.TrimSuffix(strings.TrimPrefix(bound.Endpoint, "norn-lab-shared-"), "-e")
+			} else {
+				return cp.State{}, errDeploymentConflict
+			}
+			command.Action = action
+			if action == "deploy" {
+				command.Attempt = fmt.Sprintf("%x", sha256.Sum256([]byte(binding+"|"+key)))[:16]
+			}
+			var result cp.State
+			if err := x.call(ctx, "/run", command, &result); err != nil {
+				return cp.State{}, err
+			}
+			if action == "deploy" && result.Stage == "verified" && (!matches(result) || result.Active.OperationID != command.OperationID) {
+				return cp.State{}, errDeploymentConflict
+			}
+			return result, nil
+		})
+		if errors.Is(e, launchdispatch.ErrConflict) || errors.Is(e, launchdispatch.ErrBusy) {
+			return zero, errDeploymentConflict
+		}
+		if e != nil {
+			return zero, e
+		}
+		pending = false
+	}
+	result := deploymentResult{ReviewID: v.ID, Digest: v.Digest, Revision: grant.Revision, Artifact: grant.Artifact, Target: guestTarget, Status: "ready", OperationID: r.OperationID, ActiveRevision: state.Active.Revision, CanDeploy: available(state) && !pending && !busy}
+	if state.AttemptRevision == grant.Revision && state.AttemptID != "" {
+		result.OperationID = state.AttemptID
+	}
+	if !state.UpdatedAt.IsZero() {
+		result.ObservedAt = state.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	}
+	switch {
+	case busy:
+		result.Status = "running"
+	case pending || needsRecovery(state):
+		result.Status = "attention"
+		if state.Pending.OperationID != "" {
+			result.OperationID = state.Pending.OperationID
+		}
+		result.CanRecover = true
+	case matches(state):
+		result.Status = "verified"
+		result.OperationID = state.Active.OperationID
+	case !available(state):
+		result.Status = "blocked"
+		result.Reason = "baseline_changed"
+	case state.AttemptRevision == grant.Revision && (state.Stage == "rolled-back" || state.Stage == "blocked"):
+		result.Status = state.Stage
+	}
+	if result.Status == "rolled-back" || result.Status == "attention" || result.Status == "blocked" {
+		switch state.Reason {
+		case "worker_canary_failed", "endpoint_verification_failed", "candidate_start_failed", "candidate_cleanup_failed", "rollback_verification_failed", "interrupted_attempt":
+			result.Reason = state.Reason
+		}
+	}
+	return result, nil
+}
+
+// Display subjects and token IDs are not the operator aliases on receipts.
+// This hint controls presentation only. The handler authorizes each request.
+func localLaunchOperator(r *http.Request) string {
+	id, err := launchScope(r)
+	if err != nil {
+		return ""
+	}
+	b, err := os.ReadFile(os.Getenv("NORN_LAUNCH_CONFIG"))
+	if err != nil {
+		return ""
+	}
+	var cfg launchservice.Config
+	if json.Unmarshal(b, &cfg) != nil || !operatorID.MatchString(cfg.Operators[id]) {
+		return ""
+	}
+	return cfg.Operators[id]
+}

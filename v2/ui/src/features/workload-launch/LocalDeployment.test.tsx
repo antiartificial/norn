@@ -1,0 +1,139 @@
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LocalDeployment } from './LocalDeployment.tsx'
+import type { LocalDeploymentReceipt } from './LocalDeployment.ts'
+
+const reviewId = '1'.repeat(32)
+const digest = `sha256:${'2'.repeat(64)}`
+const revision = '3'.repeat(40)
+const artifact = `sha256:${'4'.repeat(64)}`
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+  localStorage.clear()
+})
+
+describe('LocalDeployment', () => {
+  it('reads the separate exact grant and posts only after explicit confirmation', async () => {
+    const fetch = mockFetch(json(deploymentReceipt()), json(deploymentReceipt({ status: 'running', canDeploy: false })))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    expect(await screen.findByText('Shared local executor')).toBeInTheDocument()
+    expect(fetch).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Deploy to local guest' }))
+    expect(fetch).toHaveBeenCalledTimes(1)
+
+    const dialog = screen.getByRole('dialog', { name: 'Deploy to local guest?' })
+    expect(within(dialog).getByText(/not a simulation or external deployment/i)).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm local deployment' }))
+
+    expect(await screen.findByText('running')).toBeInTheDocument()
+    expect(fetch).toHaveBeenCalledTimes(2)
+    const [, init] = fetch.mock.calls[1]
+    expect(init?.method).toBe('POST')
+    expect(requestBody(init)).toEqual({ action: 'deploy', digest, revision, artifact, target: 'local-guest' })
+    expect(new Headers(init?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
+  })
+
+  it('validates every grant field and refuses an invalid response', async () => {
+    mockFetch(json({ ...deploymentReceipt(), canRecover: 'yes' }))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('invalid local execution receipt')
+    expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).not.toBeInTheDocument()
+  })
+
+  it('treats a missing grant as unavailable without exposing execution controls', async () => {
+    mockFetch(json({ error: 'not found' }, 404))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    expect(await screen.findByText(/No local execution grant exists/i)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /local guest/i })).not.toBeInTheDocument()
+  })
+
+  it('reconciles a lost reply with GET and does not submit the operation twice', async () => {
+    const fetch = mockFetch(
+      json(deploymentReceipt()),
+      new TypeError('Failed to fetch'),
+      json(deploymentReceipt({ status: 'running', canDeploy: false, observedAt: '2026-12-25T12:30:00Z' })),
+    )
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Deploy to local guest' }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm local deployment' }))
+
+    expect(await screen.findByText(/reply was lost.*recovered safely/i)).toBeInTheDocument()
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: 'Retry same attempt' })).not.toBeInTheDocument()
+  })
+
+  it('retries an unresolved attempt with the same idempotency key', async () => {
+    const fetch = mockFetch(
+      json(deploymentReceipt()),
+      new TypeError('Failed to fetch'),
+      json({ error: 'executor unavailable' }, 503),
+      json(deploymentReceipt({ status: 'running', canDeploy: false })),
+    )
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Deploy to local guest' }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm local deployment' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry same attempt' }))
+    await screen.findByText('running')
+
+    const posts = fetch.mock.calls.filter(([, init]) => init?.method === 'POST')
+    expect(posts).toHaveLength(2)
+    expect(new Headers(posts[1][1]?.headers).get('Idempotency-Key')).toBe(new Headers(posts[0][1]?.headers).get('Idempotency-Key'))
+  })
+
+  it('shows a declared hold without offering a transport retry', async () => {
+    mockFetch(json(deploymentReceipt()), json({ error: 'executor hold' }, 409))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Deploy to local guest' }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm local deployment' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/conflict or hold/i)
+    expect(screen.queryByRole('button', { name: 'Retry same attempt' })).not.toBeInTheDocument()
+  })
+})
+
+function deploymentReceipt(overrides: Partial<LocalDeploymentReceipt> = {}): LocalDeploymentReceipt {
+  return { ...baseDeploymentReceipt(), ...overrides }
+}
+
+function baseDeploymentReceipt(): LocalDeploymentReceipt {
+  return {
+    reviewId,
+    digest,
+    revision,
+    artifact,
+    target: 'local-guest',
+    status: 'ready',
+    operationId: 'local-operation-1',
+    activeRevision: '',
+    observedAt: '',
+    reason: '',
+    canDeploy: true,
+    canRecover: false,
+  }
+}
+
+function json(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
+}
+
+function mockFetch(...responses: (Response | Error)[]) {
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const response = responses.shift()
+    if (response instanceof Error) throw response
+    if (!response) throw new Error(`Unexpected request: ${String(input)}`)
+    return response
+  })
+}
+
+function requestBody(init: RequestInit | undefined): unknown {
+  if (typeof init?.body !== 'string') throw new Error('Expected a JSON request body')
+  return JSON.parse(init.body)
+}
