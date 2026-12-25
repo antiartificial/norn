@@ -145,7 +145,7 @@ function routeAPI(request, response, pathname, state, scenario) {
     }
     if (method==='GET' && pathname===`${base}/${MARKER_CANDIDATE}/review-observation`) return state.markerSelection ? sendJSON(response,200,{
       schemaVersion:'norn.external-removal-marker-approval-observation/v1',operationId:LIFECYCLE_ID,candidateId:MARKER_CANDIDATE,targetId:LIFECYCLE_TARGET,
-      evidence:{challengeSha256:bindingSha256,reviewRunId:42,repositoryId:7,environmentId:10,reviewerId:9,workflowSha256:'4ac1d6c859786f4cb2a6ff3978dea6f6ec51e763b1d59ffaf714091593423c69',workflowCommit:'e'.repeat(40),transcriptSha256:'f'.repeat(64),sourceCommit:LIFECYCLE_SOURCE,observedAt:'2026-12-23T12:04:00Z'},
+      evidence:{challengeSha256:bindingSha256,reviewRunId:42,repositoryId:7,environmentId:10,reviewerId:9,workflowSha256:'b65b3724ad468d0ab38d3fe83831d70278cff8d1e812663e05316482f4ac6af7',workflowCommit:'e'.repeat(40),transcriptSha256:'f'.repeat(64),sourceCommit:LIFECYCLE_SOURCE,observedAt:'2026-12-23T12:04:00Z'},
       recordedAt:'2026-12-23T12:04:01Z',requiresFreshStateVerification:true,requiresFreshContainmentVerification:true,authorizesApply:false,releasesFence:false}) : sendJSON(response,404,{error:'not found'})
     if (method!=='GET') {state.unexpectedApi.push(`${method} ${pathname}`);return sendJSON(response,404,{error:'unsupported synthetic fixture endpoint'})}
   }

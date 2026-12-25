@@ -3106,7 +3106,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 			t.Fatalf("marker queue: %d %s", queue.Code, queue.Body)
 		}
 		evidence := etcdstore.ExternalRemovalMarkerApprovalEvidence{ChallengeSHA256: selection.ChallengeSHA256, ReviewRunID: 123, RepositoryID: 7, EnvironmentID: 10, ReviewerID: 9,
-			WorkflowSHA256: "4ac1d6c859786f4cb2a6ff3978dea6f6ec51e763b1d59ffaf714091593423c69", WorkflowCommit: strings.Repeat("a", 40), TranscriptSHA256: strings.Repeat("b", 64),
+			WorkflowSHA256: "b65b3724ad468d0ab38d3fe83831d70278cff8d1e812663e05316482f4ac6af7", WorkflowCommit: strings.Repeat("a", 40), TranscriptSHA256: strings.Repeat("b", 64),
 			SourceCommit: challenge.Binding.Review.SourceCommit, ObservedAt: time.Now().UTC().Truncate(time.Microsecond)}
 		if denied := call(http.MethodPost, observationPath, "", token(handler.ScopePlatformOperate), evidence); denied.Code != http.StatusForbidden {
 			t.Fatalf("operator observation: %d", denied.Code)

@@ -16,7 +16,7 @@ import (
 	"norn/v2/api/store"
 )
 
-const markerApprovalWorkflowSHA256 = "4ac1d6c859786f4cb2a6ff3978dea6f6ec51e763b1d59ffaf714091593423c69"
+const markerApprovalWorkflowSHA256 = "b65b3724ad468d0ab38d3fe83831d70278cff8d1e812663e05316482f4ac6af7"
 
 type ExternalRemovalMarkerReviewSelection struct {
 	SchemaVersion       string    `json:"schemaVersion"`

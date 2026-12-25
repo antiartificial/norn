@@ -4,7 +4,7 @@ import type { MarkerReview } from './FleetMarkerCandidate.tsx'
 
 const hex256=/^[0-9a-f]{64}$/
 const sha1=/^[0-9a-f]{40}$/
-const workflowSHA='4ac1d6c859786f4cb2a6ff3978dea6f6ec51e763b1d59ffaf714091593423c69'
+const workflowSHA='b65b3724ad468d0ab38d3fe83831d70278cff8d1e812663e05316482f4ac6af7'
 const account='17f40050233d1cd4962b44050e82a0dd01f8dff7'
 const backend='s3://norn-work-fleet-state/staging/nyc3/terraform.tfstate'
 type Challenge={schemaVersion:string;binding:{schemaVersion:string;operationId:string;candidateId:string;review:MarkerReview};bindingJson:string;bindingSha256:string;requestedBy:string;requestedAt:string;requiresFreshStateVerification:boolean;requiresFreshContainmentVerification:boolean;approved:boolean;authorizesApply:boolean;releasesFence:boolean}
