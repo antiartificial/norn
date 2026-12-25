@@ -30,9 +30,27 @@ func launchFixture(t *testing.T) (launchservice.Config, string, string) {
 
 func launchRepo(t *testing.T, mixed bool) (launchservice.Config, string, string, string) {
 	t.Helper()
+	return launchRepoFiles(t, mixed, nil)
+}
+
+func launchRepoFiles(t *testing.T, mixed bool, files map[string][]byte) (launchservice.Config, string, string, string) {
+	t.Helper()
 	dir := t.TempDir()
 	repo := filepath.Join(dir, "repo")
-	if err := os.CopyFS(repo, os.DirFS("internal/launchlab/testdata/go-http/repo")); err != nil {
+	if files != nil {
+		for name, b := range files {
+			if !filepath.IsLocal(name) {
+				t.Fatal("invalid fixture name")
+			}
+			file := filepath.Join(repo, name)
+			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, b, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else if err := os.CopyFS(repo, os.DirFS("internal/launchlab/testdata/go-http/repo")); err != nil {
 		t.Fatal(err)
 	}
 	git := func(args ...string) string {
@@ -46,7 +64,7 @@ func launchRepo(t *testing.T, mixed bool) (launchservice.Config, string, string,
 		return strings.TrimSpace(string(out))
 	}
 	git("init", "-q", "-b", "main")
-	if mixed {
+	if mixed && files == nil {
 		worker, err := os.ReadFile("internal/launchlab/testdata/combined/repo/worker.py")
 		if err != nil {
 			t.Fatal(err)

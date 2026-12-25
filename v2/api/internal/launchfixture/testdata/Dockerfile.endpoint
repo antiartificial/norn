@@ -1,0 +1,4 @@
+FROM scratch
+COPY workload /workload
+EXPOSE 8080
+ENTRYPOINT ["/workload"]

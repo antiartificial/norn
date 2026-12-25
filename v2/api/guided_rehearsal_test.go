@@ -21,39 +21,7 @@ func TestGuidedRecoveryAcrossRevisions(t *testing.T) {
 	if base == next || next == "" {
 		t.Fatal("need two revisions")
 	}
-	call := func(who, url, key string, body, out any) {
-		t.Helper()
-		method := "POST"
-		if body == nil {
-			method = "GET"
-		}
-		data, e := json.Marshal(body)
-		if e != nil {
-			t.Fatal(e)
-		}
-		r := httptest.NewRequest(method, url, bytes.NewReader(data))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Idempotency-Key", key)
-		role := []string{handler.ScopeAPIRead, handler.ScopeAPIWrite}
-		if who == "different" {
-			role = []string{handler.ScopeAdmin}
-		}
-		r = handler.WithAccessPrincipal(r, &handler.AccessPrincipal{Source: handler.AccessPrincipalSourceManagedToken, Subject: who, TokenID: who, Scopes: role})
-		w := httptest.NewRecorder()
-		launchRouter(t, path).ServeHTTP(w, r)
-		if out == nil {
-			if w.Code < 400 || w.Code >= 500 {
-				t.Fatalf("expected rejection at %s, got %d", url, w.Code)
-			}
-			return
-		}
-		if w.Code != 200 {
-			t.Fatalf("%s %s: %d %.200s", url, key, w.Code, w.Body)
-		}
-		if e := json.Unmarshal(w.Body.Bytes(), out); e != nil {
-			t.Fatal(e)
-		}
-	}
+	call := launchCaller(t, path)
 	prepare := func(sha string) launchapproval.Receipt {
 		t.Helper()
 		dir := filepath.Join(cfg.EvidenceDir, "combined", "local")
@@ -146,5 +114,41 @@ func TestGuidedRecoveryAcrossRevisions(t *testing.T) {
 	call("operator", "/api/v1/launch/reviews", "", nil, &history)
 	if len(history.Reviews) != 2 || history.Reviews[0].RehearsalStatus != "verified" || history.Reviews[0].ActiveRevision != next || history.Reviews[0].ObservedAt == "" {
 		t.Fatal(history)
+	}
+}
+
+func launchCaller(t *testing.T, path string) func(string, string, string, any, any) {
+	return func(who, url, key string, body, out any) {
+		t.Helper()
+		method := "POST"
+		if body == nil {
+			method = "GET"
+		}
+		data, e := json.Marshal(body)
+		if e != nil {
+			t.Fatal(e)
+		}
+		r := httptest.NewRequest(method, url, bytes.NewReader(data))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", key)
+		role := []string{handler.ScopeAPIRead, handler.ScopeAPIWrite}
+		if who == "different" {
+			role = []string{handler.ScopeAdmin}
+		}
+		r = handler.WithAccessPrincipal(r, &handler.AccessPrincipal{Source: handler.AccessPrincipalSourceManagedToken, Subject: who, TokenID: who, Scopes: role})
+		w := httptest.NewRecorder()
+		launchRouter(t, path).ServeHTTP(w, r)
+		if out == nil {
+			if w.Code < 400 || w.Code >= 500 {
+				t.Fatalf("expected rejection at %s, got %d", url, w.Code)
+			}
+			return
+		}
+		if w.Code != 200 {
+			t.Fatalf("%s %s: %d %.200s", url, key, w.Code, w.Body)
+		}
+		if e := json.Unmarshal(w.Body.Bytes(), out); e != nil {
+			t.Fatal(e)
+		}
 	}
 }
