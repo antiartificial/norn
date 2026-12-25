@@ -3,7 +3,7 @@ import { Button, ConfirmDialog } from '../../components/ui/index.ts'
 import { ApiError } from '../../lib/api.ts'
 import { clearDurableIntent, durableIntent, type DurableIntent } from '../../lib/durableIntent.ts'
 import { orderedFindings, orderedWorkloads, requiredChecks } from './model.ts'
-import { actOnLaunchReview, createLaunchReview, getLatestLaunchRehearsal, getLaunchReview, getLaunchReviewStatus, runLaunchRehearsal, type LaunchReview, type LaunchReviewAction, type LaunchReviewReceipt, type LaunchReviewRequest, type RehearsalMode, type RehearsalResult } from './reviewApi.ts'
+import { actOnLaunchReview, createLaunchReview, getLatestLaunchRehearsal, getLaunchInbox, getLaunchReview, getLaunchReviews, getLaunchReviewStatus, runLaunchRehearsal, type LaunchReview, type LaunchReviewAction, type LaunchReviewReceipt, type LaunchReviewRequest, type LaunchReviewSummary, type LaunchReviewSummaryStatus, type RehearsalMode, type RehearsalResult } from './reviewApi.ts'
 import type { Intent, Workload } from './types.ts'
 import './guided-launch.css'
 
@@ -18,9 +18,9 @@ interface SourceDraft {
 
 const initialSource: SourceDraft = { name: '', source: '', environment: 'local', ref: 'main' }
 
-export function GuidedLaunch() {
+export function GuidedLaunch({ initialReviewId, initialInbox = false }: { initialReviewId?: string; initialInbox?: boolean }) {
   const [source, setSource] = useState(initialSource)
-  const [reviewID, setReviewID] = useState('')
+  const [reviewID, setReviewID] = useState(initialReviewId ?? '')
   const [result, setResult] = useState<LaunchReview | null>(null)
   const [selected, setSelected] = useState<string[]>([])
   const [mappings, setMappings] = useState<Record<string, string>>({})
@@ -31,6 +31,7 @@ export function GuidedLaunch() {
   const [recoveryVersion, setRecoveryVersion] = useState(0)
   const [pending, setPending] = useState<PendingAction | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [adminTarget, setAdminTarget] = useState<{ id: string; version: number } | null>(null)
   const requestSequence = useRef(0)
 
   const workloads = result ? orderedWorkloads(result.scenario.discovery.workloads) : []
@@ -42,6 +43,12 @@ export function GuidedLaunch() {
     ...result.scenario.readiness.findings,
   ].filter((finding) => finding.severity === 'block')) : []
   const verificationFindings = result ? orderedFindings(result.scenario.verification.findings) : []
+
+  useEffect(() => {
+    if (!initialReviewId?.trim()) return
+    if (initialInbox) setAdminTarget({ id: initialReviewId.trim(), version: 1 })
+    else void resumeReview(initialReviewId.trim())
+  }, [])
 
   function updateSource(field: keyof SourceDraft, value: string) {
     requestSequence.current++
@@ -78,40 +85,55 @@ export function GuidedLaunch() {
 
   async function run(action: PendingAction) {
     if (pending) return
+    if (action === 'resume') {
+      await resumeReview(reviewID.trim())
+      return
+    }
     const token = ++requestSequence.current
     setPending(action)
     setError(null)
     try {
       let next: LaunchReview
-      if (action === 'resume') {
-        const id = reviewID.trim()
-        next = await getLaunchReview(id)
-        let nextReceipt: LaunchReviewReceipt | null = null
-        let nextRecovery: 'idle' | 'missing' | 'failed' = 'idle'
-        let nextRecoveryError: string | null = null
-        try {
-          nextReceipt = await getLaunchReviewStatus(id)
-        } catch (caught) {
-          if (caught instanceof ApiError && caught.status === 404) {
-            nextRecovery = 'missing'
-          } else {
-            nextRecovery = 'failed'
-            nextRecoveryError = caught instanceof Error ? caught.message : 'The latest approval status could not be recovered.'
-          }
-        }
-        if (token === requestSequence.current) {
-          setRecoveredReceipt(nextReceipt)
-          setStatusRecovery(nextRecovery)
-          setStatusRecoveryError(nextRecoveryError)
-          setRecoveryVersion((current) => current + 1)
-        }
-      } else {
-        const intent: LaunchReviewRequest['intent'] = action === 'analyze'
-          ? { name: source.name.trim(), source: source.source.trim(), environment: source.environment.trim(), workloads: [] }
-          : reviewIntent()
-        next = await createLaunchReview({ intent, ref: source.ref.trim(), mappings: action === 'review' ? selectedMappings() : {} })
-      }
+      const intent: LaunchReviewRequest['intent'] = action === 'analyze'
+        ? { name: source.name.trim(), source: source.source.trim(), environment: source.environment.trim(), workloads: [] }
+        : reviewIntent()
+      next = await createLaunchReview({ intent, ref: source.ref.trim(), mappings: action === 'review' ? selectedMappings() : {} })
       if (token === requestSequence.current) applyResult(next, action !== 'analyze')
+    } catch (caught) {
+      if (token === requestSequence.current) setError(caught instanceof Error ? caught.message : 'The launch review could not be loaded.')
+    } finally {
+      if (token === requestSequence.current) setPending(null)
+    }
+  }
+
+  async function resumeReview(id: string) {
+    if (!id || pending) return
+    const token = ++requestSequence.current
+    setReviewID(id)
+    setPending('resume')
+    setError(null)
+    try {
+      const next = await getLaunchReview(id)
+      let nextReceipt: LaunchReviewReceipt | null = null
+      let nextRecovery: 'idle' | 'missing' | 'failed' = 'idle'
+      let nextRecoveryError: string | null = null
+      try {
+        nextReceipt = await getLaunchReviewStatus(id)
+      } catch (caught) {
+        if (caught instanceof ApiError && caught.status === 404) {
+          nextRecovery = 'missing'
+        } else {
+          nextRecovery = 'failed'
+          nextRecoveryError = caught instanceof Error ? caught.message : 'The latest approval status could not be recovered.'
+        }
+      }
+      if (token === requestSequence.current) {
+        setRecoveredReceipt(nextReceipt)
+        setStatusRecovery(nextRecovery)
+        setStatusRecoveryError(nextRecoveryError)
+        setRecoveryVersion((current) => current + 1)
+        applyResult(next, true)
+      }
     } catch (caught) {
       if (token === requestSequence.current) setError(caught instanceof Error ? caught.message : 'The launch review could not be loaded.')
     } finally {
@@ -149,6 +171,12 @@ export function GuidedLaunch() {
 
   return (
     <div className="guided-launch">
+      {!initialReviewId && <ReviewContinuity
+        initialInbox={initialInbox}
+        onResume={(id) => void resumeReview(id)}
+        onDecide={(id) => setAdminTarget((current) => ({ id, version: (current?.version ?? 0) + 1 }))}
+      />}
+      {!(initialInbox && initialReviewId) && <>
       <div className="guided-launch-resume">
         <div><strong>Resume a saved review</strong><span>Load the exact server-held review by ID.</span></div>
         <div className="guided-launch-inline">
@@ -207,6 +235,7 @@ export function GuidedLaunch() {
         )}
       </section>
 
+      </>}
       <ApprovalControls
         key={reviewed && result ? result.digest : 'unreviewed'}
         review={reviewed ? result : null}
@@ -215,9 +244,151 @@ export function GuidedLaunch() {
         statusRecovery={statusRecovery}
         statusRecoveryError={statusRecoveryError}
         recoveryVersion={recoveryVersion}
+        adminTarget={adminTarget}
       />
     </div>
   )
+}
+
+type ContinuityView = 'reviews' | 'inbox'
+
+const reviewRefreshMilliseconds = 30_000
+
+function ReviewContinuity({ initialInbox, onResume, onDecide }: { initialInbox: boolean; onResume: (id: string) => void; onDecide: (id: string) => void }) {
+  const [view, setView] = useState<ContinuityView>(initialInbox ? 'inbox' : 'reviews')
+  const [reviews, setReviews] = useState<LaunchReviewSummary[]>([])
+  const [appFilter, setAppFilter] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const requestSequence = useRef(0)
+  const filteredReviews = appFilter
+    ? reviews.filter((review) => review.app.toLocaleLowerCase().includes(appFilter.trim().toLocaleLowerCase()))
+    : reviews
+
+  useEffect(() => {
+    let interval: ReturnType<typeof setInterval> | undefined
+    let active = true
+    setReviews([])
+    setError(null)
+
+    async function refresh() {
+      if (!active || document.visibilityState === 'hidden') return
+      const token = ++requestSequence.current
+      setLoading(true)
+      try {
+        const next = await (view === 'inbox' ? getLaunchInbox() : getLaunchReviews())
+        if (active && token === requestSequence.current) {
+          setReviews(next)
+          setError(null)
+        }
+      } catch (caught) {
+        if (active && token === requestSequence.current) {
+          setError(continuityError(caught, view))
+        }
+      } finally {
+        if (active && token === requestSequence.current) setLoading(false)
+      }
+    }
+
+    function startPolling() {
+      if (document.visibilityState === 'hidden' || interval !== undefined) return
+      interval = setInterval(() => void refresh(), reviewRefreshMilliseconds)
+    }
+
+    function stopPolling() {
+      if (interval !== undefined) clearInterval(interval)
+      interval = undefined
+    }
+
+    function visibilityChanged() {
+      if (document.visibilityState === 'hidden') {
+        requestSequence.current++
+        stopPolling()
+        setLoading(false)
+      } else {
+        void refresh()
+        startPolling()
+      }
+    }
+
+    void refresh()
+    startPolling()
+    document.addEventListener('visibilitychange', visibilityChanged)
+    return () => {
+      active = false
+      requestSequence.current++
+      stopPolling()
+      document.removeEventListener('visibilitychange', visibilityChanged)
+    }
+  }, [view])
+
+  return <section className="guided-launch-continuity" aria-labelledby="guided-continuity-title">
+    <header>
+      <div><strong id="guided-continuity-title">Operator continuity</strong><span>Local review records only; no deployment is implied.</span></div>
+      <div className="guided-launch-actions" role="group" aria-label="Review list">
+        <Button type="button" size="sm" variant={view === 'reviews' ? 'primary' : undefined} onClick={() => setView('reviews')}>My reviews</Button>
+        <Button type="button" size="sm" variant={view === 'inbox' ? 'primary' : undefined} onClick={() => setView('inbox')}>Reviewer inbox</Button>
+      </div>
+    </header>
+    <div className="guided-launch-continuity-tools">
+      <label>Filter by app<input value={appFilter} onChange={(event) => setAppFilter(event.target.value)} placeholder="App name" autoComplete="off" /></label>
+      <span role="status">{loading ? 'Refreshing…' : view === 'inbox' ? `${filteredReviews.length} pending review${filteredReviews.length === 1 ? '' : 's'}` : `${filteredReviews.length} review${filteredReviews.length === 1 ? '' : 's'}`}</span>
+    </div>
+    {error && <div className="guided-launch-notice" role="note">{error}</div>}
+    {!loading && !error && filteredReviews.length === 0 && <p className="guided-launch-empty">{view === 'inbox' ? 'No pending reviews from other requesters.' : 'No saved reviews match this app filter.'}</p>}
+    {filteredReviews.length > 0 && <ul className="guided-launch-continuity-list">{filteredReviews.map((review) => <ReviewSummary key={review.reviewId} review={review} inbox={view === 'inbox'} onSelect={view === 'inbox' ? onDecide : onResume} />)}</ul>}
+  </section>
+}
+
+function ReviewSummary({ review, inbox, onSelect }: { review: LaunchReviewSummary; inbox: boolean; onSelect: (id: string) => void }) {
+  const unavailable = review.status === 'unavailable'
+  return <li>
+    <div className="guided-launch-continuity-summary">
+      <strong>{review.app}</strong><span>{review.environment}</span><code>{review.revision}</code>
+      <span className="guided-launch-continuity-status">{review.status}</span>
+    </div>
+    <p>{reviewStatusExplanation(review.status, inbox)}</p>
+    <dl>
+      {review.requester && <div><dt>Requester</dt><dd>{review.requester}</dd></div>}
+      {review.operationId && <div><dt>Operation</dt><dd>{review.operationId}</dd></div>}
+      {review.rehearsalStatus && <div><dt>Simulation</dt><dd>{review.rehearsalStatus}</dd></div>}
+      {review.activeRevision && <div><dt>Active revision</dt><dd><code>{review.activeRevision}</code></dd></div>}
+      {review.observedAt && <div><dt>Observed</dt><dd><time dateTime={review.observedAt}>{review.observedAt}</time></dd></div>}
+      {review.updatedAt && <div><dt>Updated</dt><dd><time dateTime={review.updatedAt}>{review.updatedAt}</time></dd></div>}
+    </dl>
+    <Button type="button" size="sm" disabled={unavailable} onClick={() => onSelect(review.reviewId)}>{inbox ? 'Review and decide' : reviewActionLabel(review.status)}</Button>
+  </li>
+}
+
+function reviewActionLabel(status: LaunchReviewSummaryStatus): string {
+  if (status === 'draft') return 'Resume draft'
+  if (status === 'approved') return 'Resume approved review'
+  if (status === 'rehearsed') return 'View simulation result'
+  if (status === 'unavailable') return 'Review unavailable'
+  return 'Open review'
+}
+
+function reviewStatusExplanation(status: LaunchReviewSummaryStatus, inbox: boolean): string {
+  if (inbox) return 'Pending an independent decision. Loading it does not approve or reject it.'
+  switch (status) {
+    case 'draft': return 'Saved analysis or workload selection can be resumed.'
+    case 'pending': return 'Waiting for a separate administrator to decide.'
+    case 'approved': return 'Approved for the explicit local dry-run submission only.'
+    case 'rejected': return 'Rejected; open the review to inspect its durable status.'
+    case 'cancelled': return 'Cancelled terminally; it cannot be submitted.'
+    case 'rehearsed': return 'A local simulation exists; this is not deployed runtime evidence.'
+    case 'unavailable': return 'The summary cannot currently be resumed.'
+  }
+}
+
+function continuityError(caught: unknown, view: ContinuityView): string {
+  if (view === 'inbox' && caught instanceof ApiError && (caught.status === 401 || caught.status === 403)) {
+    return 'Reviewer inbox requires a separately authenticated administrator. My reviews and standalone creation remain available.'
+  }
+  if (caught instanceof ApiError && caught.status === 404) {
+    return 'This server does not provide review lists yet. Resume by review ID or create a standalone review below.'
+  }
+  return caught instanceof Error ? caught.message : 'The launch review list could not be refreshed.'
 }
 
 function ReportCard({ title, status, items, empty }: { title: string; status: string; items: string[]; empty: string }) {
@@ -232,13 +403,14 @@ interface FailedApprovalAction {
   message: string
 }
 
-function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, statusRecoveryError, recoveryVersion }: {
+function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, statusRecoveryError, recoveryVersion, adminTarget }: {
   review: LaunchReview | null
   blockers: number
   recoveredReceipt: LaunchReviewReceipt | null
   statusRecovery: 'idle' | 'missing' | 'failed'
   statusRecoveryError: string | null
   recoveryVersion: number
+  adminTarget: { id: string; version: number } | null
 }) {
   const [enabled, setEnabled] = useState(Boolean(recoveredReceipt))
   const [receipt, setReceipt] = useState<LaunchReviewReceipt | null>(recoveredReceipt)
@@ -253,6 +425,7 @@ function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, 
   const [adminReceipt, setAdminReceipt] = useState<LaunchReviewReceipt | null>(null)
   const [adminFailure, setAdminFailure] = useState<FailedApprovalAction | null>(null)
   const [confirmCancel, setConfirmCancel] = useState(false)
+  const adminRequestSequence = useRef(0)
 
   const eligible = isLocalReadyReview(review, blockers)
   const receiptMatches = Boolean(review && receipt && receipt.reviewId === review.id && receipt.digest === review.digest)
@@ -267,6 +440,13 @@ function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, 
     setStatusMissing(statusRecovery === 'missing')
     setStatusError(statusRecovery === 'failed' ? statusRecoveryError : null)
   }, [recoveredReceipt, recoveryVersion, statusRecovery, statusRecoveryError])
+
+  useEffect(() => {
+    if (!adminTarget) return
+    setEnabled(true)
+    setAdminID(adminTarget.id)
+    void loadAdminReview(adminTarget.id)
+  }, [adminTarget?.version])
 
   async function operatorAction(action: 'request' | 'submit' | 'cancel', retryIntent?: DurableIntent) {
     if (!review || (action !== 'cancel' && !eligible) || pending) return
@@ -307,9 +487,10 @@ function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, 
     }
   }
 
-  async function loadAdminReview() {
-    const id = adminID.trim()
+  async function loadAdminReview(requestedID?: string) {
+    const id = requestedID?.trim() || adminID.trim()
     if (!id || pending) return
+    const token = ++adminRequestSequence.current
     setPending('admin-load')
     setAdminReview(null)
     setAdminReceipt(null)
@@ -318,11 +499,12 @@ function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, 
     setAdminReviewed(false)
     setStatusError(null)
     try {
-      setAdminReview(await getLaunchReview(id))
+      const next = await getLaunchReview(id)
+      if (token === adminRequestSequence.current) setAdminReview(next)
     } catch (caught) {
-      setStatusError(caught instanceof Error ? caught.message : 'The review could not be loaded for an administrator.')
+      if (token === adminRequestSequence.current) setStatusError(caught instanceof Error ? caught.message : 'The review could not be loaded for an administrator.')
     } finally {
-      setPending(null)
+      if (token === adminRequestSequence.current) setPending(null)
     }
   }
 
@@ -347,10 +529,10 @@ function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, 
     <section className="guided-launch-section" aria-labelledby="guided-approval-title">
       <div className="guided-launch-step"><span>4</span><div><strong id="guided-approval-title">Local approval rehearsal</strong><p>Opt in to approval and dry-run controls. This only rehearses the reviewed local plan; it never deploys or starts a real runner.</p></div></div>
       <label className="guided-launch-opt-in"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> Enable M2 local rehearsal controls</label>
-      {!eligible && <div className="guided-launch-notice" role="note">A reviewed, ready, blocker-free plan with environment <code>local</code> is required.</div>}
+      {!adminTarget && !eligible && <div className="guided-launch-notice" role="note">A reviewed, ready, blocker-free plan with environment <code>local</code> is required.</div>}
       {statusMissing && !receipt && <div className="guided-launch-notice" role="status">This review has no approval status yet.</div>}
       {enabled && <div className="guided-launch-approval-grid">
-        <article className="guided-launch-approval-card">
+        {!adminTarget && <article className="guided-launch-approval-card">
           <header><strong>Operator</strong><span>Request and rehearse</span></header>
           <p>Request approval for the exact review digest, refresh its durable status, then submit only the approved plan to the local dry run.</p>
           <div className="guided-launch-actions">
@@ -361,14 +543,14 @@ function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, 
           </div>
           {failure && <RetryNotice failure={failure} pending={pending} onRetry={() => void operatorAction(operatorActionName(failure.action), failure.intent)} />}
           {receipt && <ReceiptView title="Durable operator receipt" receipt={receipt} review={review} recoverRehearsal={receipt === recoveredReceipt} />}
-        </article>
+        </article>}
 
         <article className="guided-launch-approval-card">
           <header><strong>Independent administrator</strong><span>Decide by ID and digest</span></header>
           <p>Use a separately authenticated administrator. The requester cannot approve their own review.</p>
           <div className="guided-launch-inline">
             <label className="sr-only" htmlFor="guided-admin-review-id">Administrator review ID</label>
-            <input id="guided-admin-review-id" value={adminID} onChange={(event) => setAdminID(event.target.value)} placeholder="Requested review ID" autoComplete="off" />
+            <input id="guided-admin-review-id" value={adminID} onChange={(event) => { adminRequestSequence.current++; setAdminID(event.target.value); setPending(null) }} placeholder="Requested review ID" autoComplete="off" />
             <Button type="button" size="sm" loading={pending === 'admin-load'} disabled={!adminID.trim() || pending !== null} onClick={() => void loadAdminReview()}>Load review</Button>
           </div>
           {adminReview && <div className="guided-launch-admin-review">

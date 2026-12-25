@@ -2863,6 +2863,11 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 			"operations": "/api/v1/operations/{id}", "mutationAudit": "/api/v1/audit/mutations", "fleetValidation": "/api/v1/fleet/validate", "fleetNodePools": "/api/v1/fleet/node-pools", "fleetPlans": "/api/v1/fleet/plans", "fleetReconciliations": "/api/v1/fleet/plans/{planID}/reconciliations", "fleetRunnerAttempts": "/api/v1/fleet/plans/{planID}/attempts", "fleetGitHub": "/api/v1/fleet/github", "fleetGitHubPullRequest": "/api/v1/fleet/plans/{planID}/github/pull-request", "fleetGitHubDispatch": "/api/v1/fleet/plans/{planID}/github/dispatch", "fleetGitHubReconcile": "/api/v1/fleet/plans/{planID}/github/reconcile", "fleetTargets": "/api/v1/fleet/targets", "fleetResources": "/api/v1/fleet/resources",
 		}
 		features, endpoints = withExternalFleetAdmissionCapabilities(cfg, features, endpoints)
+		if os.Getenv("NORN_LAUNCH_CONFIG") != "" && !cfg.IsAppCatalogReadOnly() {
+			features = append(features, "guided-launch-v1")
+			endpoints["launchReviews"] = "/api/v1/launch/reviews"
+			endpoints["launchInbox"] = "/api/v1/launch/inbox"
+		}
 		features, endpoints = withFleetExecutorCapabilities(features, endpoints)
 		if cfg.FleetProtectedTerminalVerifierReadEnabled && cfg.FleetGitHubRepository == protectedTerminalVerifierRepository {
 			features = append(features, "fleet-protected-terminal-verifier-read-v1")

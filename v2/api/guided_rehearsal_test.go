@@ -95,6 +95,15 @@ func TestGuidedRecoveryAcrossRevisions(t *testing.T) {
 	}
 	path2 := "/api/v1/launch/reviews/" + second.ReviewID + "/rehearsals"
 	call("operator", path2, "", nil, nil)
+	historyURL := "/api/v1/launch/reviews/" + second.ReviewID + "/history"
+	var timeline struct {
+		Results []launchrun.Result `json:"results"`
+	}
+	call("operator", historyURL, "", nil, &timeline)
+	if timeline.Results == nil || len(timeline.Results) != 0 {
+		t.Fatal("expected empty timeline")
+	}
+	call("unconfigured", historyURL, "", nil, nil)
 	call("different", path2, "cross", map[string]string{"operationId": second.OperationID, "mode": "healthy"}, nil)
 	call("operator", path2, "mismatch", map[string]string{"operationId": first.OperationID, "mode": "healthy"}, nil)
 	without := run(first, "failed-route", "without-baseline")
@@ -121,5 +130,21 @@ func TestGuidedRecoveryAcrossRevisions(t *testing.T) {
 	}
 	if got := run(second, "healthy", "recover"); got.ActiveRevision != next || got.Status != "verified" {
 		t.Fatalf("recovery %+v", got)
+	}
+	call("different", historyURL, "", nil, &timeline)
+	if len(timeline.Results) != 5 || timeline.Results[0].Status != "verified" || timeline.Results[4].Status != "interrupted" {
+		t.Fatalf("unexpected history: %+v", timeline)
+	}
+	for _, r := range timeline.Results {
+		if r.OperationID != second.OperationID || r.ReviewID != second.ReviewID {
+			t.Fatal("mixed history")
+		}
+	}
+	var history struct {
+		Reviews []launchSummary `json:"reviews"`
+	}
+	call("operator", "/api/v1/launch/reviews", "", nil, &history)
+	if len(history.Reviews) != 2 || history.Reviews[0].RehearsalStatus != "verified" || history.Reviews[0].ActiveRevision != next || history.Reviews[0].ObservedAt == "" {
+		t.Fatal(history)
 	}
 }

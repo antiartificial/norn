@@ -16,6 +16,21 @@ export interface LaunchReview {
 
 export type LaunchReviewAction = 'request' | 'approve' | 'reject' | 'submit' | 'cancel'
 export type LaunchReviewStatus = 'pending' | 'approved' | 'rejected' | 'rehearsed' | 'cancelled'
+export type LaunchReviewSummaryStatus = 'draft' | LaunchReviewStatus | 'unavailable'
+
+export interface LaunchReviewSummary {
+  reviewId: string
+  app: string
+  environment: string
+  revision: string
+  status: LaunchReviewSummaryStatus
+  updatedAt?: string
+  operationId?: string
+  requester?: string
+  rehearsalStatus?: RehearsalStatus
+  activeRevision?: string
+  observedAt?: string
+}
 
 export interface LaunchReviewReceipt {
   reviewId: string
@@ -75,6 +90,18 @@ export async function getLaunchReview(id: string): Promise<LaunchReview> {
   return parseLaunchReview(value)
 }
 
+export async function getLaunchReviews(): Promise<LaunchReviewSummary[]> {
+  const value = await apiFetch<unknown>('/api/v1/launch/reviews')
+  return parseLaunchReviewSummaries(value)
+}
+
+export async function getLaunchInbox(): Promise<LaunchReviewSummary[]> {
+  const value = await apiFetch<unknown>('/api/v1/launch/inbox')
+  const reviews = parseLaunchReviewSummaries(value)
+  if (reviews.some((review) => review.status !== 'pending')) throw new Error('The reviewer inbox returned a review that is not pending.')
+  return reviews
+}
+
 export async function actOnLaunchReview(id: string, action: LaunchReviewAction, digest: string, idempotencyKey: string): Promise<LaunchReviewReceipt> {
   const value = await apiFetch<unknown>(`/api/v1/launch/reviews/${encodeURIComponent(id)}/actions`, {
     method: 'POST',
@@ -121,6 +148,50 @@ function parseLaunchReview(value: unknown): LaunchReview {
   }
 }
 
+function parseLaunchReviewSummaries(value: unknown): LaunchReviewSummary[] {
+  const record = expectRecord(value, 'review summaries')
+  const reviews = expectArray(record.reviews, 'review summaries')
+  if (reviews.length > 100) throw new Error('The launch review list exceeded its maximum size.')
+  return reviews.map(parseLaunchReviewSummary)
+}
+
+function parseLaunchReviewSummary(value: unknown): LaunchReviewSummary {
+  const record = expectRecord(value, 'review summary')
+  const status = expectString(record.status, 'review summary status')
+  if (!isLaunchReviewSummaryStatus(status)) throw new Error('The launch review returned an invalid summary status.')
+  const rehearsalStatus = record.rehearsalStatus
+  if (rehearsalStatus !== undefined && !isRehearsalStatus(rehearsalStatus)) {
+    throw new Error('The launch review returned an invalid rehearsal summary status.')
+  }
+  return {
+    reviewId: expectString(record.reviewId, 'review summary id'),
+    app: expectString(record.app, 'review summary app'),
+    environment: expectString(record.environment, 'review summary environment'),
+    revision: expectString(record.revision, 'review summary revision'),
+    status,
+    ...optionalSummaryString(record, 'updatedAt'),
+    ...optionalSummaryString(record, 'operationId'),
+    ...optionalSummaryString(record, 'requester'),
+    ...(rehearsalStatus === undefined ? {} : { rehearsalStatus }),
+    ...optionalSummaryString(record, 'activeRevision'),
+    ...optionalSummaryString(record, 'observedAt'),
+  }
+}
+
+function isLaunchReviewSummaryStatus(value: string): value is LaunchReviewSummaryStatus {
+  return value === 'draft' || value === 'pending' || value === 'approved' || value === 'rejected' || value === 'cancelled' || value === 'rehearsed' || value === 'unavailable'
+}
+
+function isRehearsalStatus(value: unknown): value is RehearsalStatus {
+  return value === 'verified' || value === 'rolled-back' || value === 'blocked' || value === 'interrupted'
+}
+
+function optionalSummaryString(record: Record<string, unknown>, key: 'updatedAt' | 'operationId' | 'requester' | 'activeRevision' | 'observedAt'): Partial<LaunchReviewSummary> {
+  const value = record[key]
+  if (value === undefined) return {}
+  return { [key]: expectString(value, `review summary ${key}`) }
+}
+
 function parseLaunchReviewReceipt(value: unknown): LaunchReviewReceipt {
   const record = expectRecord(value, 'approval receipt')
   const status = expectString(record.status, 'approval status')
@@ -142,7 +213,7 @@ function parseLaunchReviewReceipt(value: unknown): LaunchReviewReceipt {
   }
 }
 
-function parseRehearsalResult(value: unknown, reviewId: string, operationId: string): RehearsalResult {
+export function parseRehearsalResult(value: unknown, reviewId: string, operationId: string): RehearsalResult {
   const record = expectRecord(value, 'local rehearsal result')
   const mode = expectString(record.mode, 'local rehearsal mode')
   const status = expectString(record.status, 'local rehearsal status')

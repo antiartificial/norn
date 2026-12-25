@@ -16,6 +16,14 @@ import (
 )
 
 func (a launchAPI) rehearsal(w http.ResponseWriter, r *http.Request) {
+	a.serveRehearsal(w, r, false)
+}
+
+func (a launchAPI) timeline(w http.ResponseWriter, r *http.Request) {
+	a.serveRehearsal(w, r, true)
+}
+
+func (a launchAPI) serveRehearsal(w http.ResponseWriter, r *http.Request, history bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	actor, admin, err := a.actor(r)
 	if err != nil {
@@ -39,6 +47,19 @@ func (a launchAPI) rehearsal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	lab := launchrun.Lab{Owner: rec.Requester, Operation: rec.OperationID, Review: review, Dir: filepath.Join(a.cfg.StateDir, "journal"), Load: load}
+	if history {
+		results, err := lab.History(r.Context(), 100)
+		if err != nil {
+			http.Error(w, "rehearsal history unavailable", 503)
+			return
+		}
+		if results == nil {
+			results = []launchrun.Result{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+		return
+	}
 	var result launchrun.Result
 	if r.Method == http.MethodGet {
 		result, err = lab.Latest()

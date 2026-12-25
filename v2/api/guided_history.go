@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"norn/v2/api/internal/launchrun"
+	"path/filepath"
 
 	"norn/v2/api/internal/launchapproval"
 	"norn/v2/api/internal/launchreview"
@@ -12,13 +14,17 @@ import (
 // Only return summary fields. Source files and generated specs remain on the
 // individual review endpoint, and administrators get no cross-owner listing.
 type launchSummary struct {
-	ReviewID    string `json:"reviewId"`
-	App         string `json:"app"`
-	Environment string `json:"environment"`
-	Revision    string `json:"revision"`
-	Status      string `json:"status"`
-	UpdatedAt   string `json:"updatedAt,omitempty"`
-	OperationID string `json:"operationId,omitempty"`
+	Requester       string `json:"requester,omitempty"`
+	RehearsalStatus string `json:"rehearsalStatus,omitempty"`
+	ActiveRevision  string `json:"activeRevision,omitempty"`
+	ObservedAt      string `json:"observedAt,omitempty"`
+	ReviewID        string `json:"reviewId"`
+	App             string `json:"app"`
+	Environment     string `json:"environment"`
+	Revision        string `json:"revision"`
+	Status          string `json:"status"`
+	UpdatedAt       string `json:"updatedAt,omitempty"`
+	OperationID     string `json:"operationId,omitempty"`
 }
 
 func (a launchAPI) history(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +55,18 @@ func (a launchAPI) history(w http.ResponseWriter, r *http.Request) {
 			row.Status = receipt.Status
 			row.UpdatedAt = receipt.UpdatedAt
 			row.OperationID = receipt.OperationID
+			row.Requester = receipt.Requester
+			if receipt.Status == "rehearsed" {
+				lab := launchrun.Lab{Owner: owner, Operation: receipt.OperationID, Review: v, Dir: filepath.Join(a.cfg.StateDir, "journal")}
+				result, err := lab.Latest()
+				if err == nil {
+					row.RehearsalStatus = result.Status
+					row.ActiveRevision = result.ActiveRevision
+					row.ObservedAt = result.UpdatedAt
+				} else if !errors.Is(err, launchrun.ErrNoRehearsal) {
+					row.Status = "unavailable"
+				}
+			}
 		}
 		rows = append(rows, row)
 	}

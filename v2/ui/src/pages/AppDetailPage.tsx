@@ -1,3 +1,4 @@
+import { LaunchActivity } from '../components/LaunchActivity.tsx'
 import { Navigate, useNavigate, useParams } from 'react-router-dom'
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -59,7 +60,7 @@ export function AppDetailPage() {
         </TabsList>
         <TabPanel value="overview"><AppOverviewTab app={app} services={ctx.serviceManifest?.services.filter((service) => service.app === appId) ?? []} idleCandidates={ctx.accessPatterns.filter((pattern) => pattern.app === appId && pattern.idleCandidate)} /></TabPanel>
         <TabPanel value="logs"><div className="embedded-panel"><LogViewer appId={appId} healthPath={firstProcess?.health?.path} onClose={() => navigate(`/apps/${appId}/overview`)} /></div></TabPanel>
-        <TabPanel value="deploys"><AppDeploysTab appId={appId} /></TabPanel>
+        <TabPanel value="deploys"><LaunchActivity app={appId} /><AppDeploysTab appId={appId} /></TabPanel>
         <TabPanel value="snapshots"><div className="embedded-panel">{ctx.appRecoveryAvailable ? <SnapshotsPanel appId={appId} defaultKeep={app.spec.snapshots?.keep} onClose={() => navigate(`/apps/${appId}/overview`)} /> : <EmptyState icon="◇" title="Durable recovery unavailable" hint="Upgrade the Norn server to manage snapshots, restores, and schema changes from this client." />}</div></TabPanel>
         <TabPanel value="cron"><div className="embedded-panel"><CronPanel appId={appId} onClose={() => navigate(`/apps/${appId}/overview`)} /></div></TabPanel>
         <TabPanel value="functions"><div className="embedded-panel"><FunctionPanel appId={appId} processes={functionProcesses} onClose={() => navigate(`/apps/${appId}/overview`)} /></div></TabPanel>

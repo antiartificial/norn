@@ -59,6 +59,7 @@ export interface RuntimeContext {
   refreshAuthoritySession: () => void
   clearAuthoritySession: () => void
   revokeAuthoritySession: () => Promise<void>
+  sessionEpoch?: number
   capabilities?: CapabilitiesResponse
 }
 
@@ -384,6 +385,7 @@ function RuntimeInner({ children }: { children: (runtime: RuntimeContext & { con
     refreshAuthoritySession,
     clearAuthoritySession,
     revokeAuthoritySession,
+    sessionEpoch,
     capabilities: capabilities.data,
   }
 

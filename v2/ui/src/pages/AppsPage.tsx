@@ -1,3 +1,4 @@
+import { LaunchActivity } from '../components/LaunchActivity.tsx'
 import { useMemo, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router-dom'
@@ -51,7 +52,8 @@ export function AppsPage() {
         {(['all', 'healthy', 'unhealthy', 'idle'] as const).map((item) => <button key={item} className={`filter-btn ${filter === item ? 'active' : ''}`} type="button" onClick={() => setFilter(item)}>{item}</button>)}
         <input className="filter-input" value={q} onChange={(event) => setQuery(event.target.value)} placeholder="Filter apps" aria-label="Filter apps" />
       </div>
-			<Button variant="primary" icon="fa-plus" onClick={() => setCreating(true)}>Create app</Button>
+			<LaunchActivity />
+            <Button variant="primary" icon="fa-plus" onClick={() => setCreating(true)}>Create app</Button>
 		</div>
       {ctx.loading ? <div className="panel-skeleton"><Skeleton /><Skeleton /><Skeleton /></div> : filtered.length === 0 ? (
         ctx.apps.length === 0 ? <LegacyEmptyState /> : <EmptyState icon="⌕" title="No apps match" hint="Adjust the health or text filters." />

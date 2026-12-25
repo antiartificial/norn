@@ -104,3 +104,21 @@ The original requester can cancel pending or approved work by posting the
 cancel action with the review digest and a new key. Cancellation is final
 for that review and does not roll back an existing operation. Once rehearsed,
 inspect the operation ID and latest rehearsal before considering a new run.
+
+## Find reviews and decisions
+
+With guided-launch-v1 enabled, Apps shows the current operator's recent
+reviews. A review can exist before the application has ever been deployed.
+Select a row to resume its exact plan. If the service cannot confirm its
+status, restore connectivity and check again before changing anything.
+
+GET /api/v1/launch/inbox is for independent administrators. It returns
+pending work from other configured operators only. Open the pinned plan,
+inspect its revision, workload selection and findings, then approve or reject.
+A different token mapped to the same human cannot approve their own review.
+
+GET /api/v1/launch/reviews/{id}/history returns the last 100 simulation
+results for the rehearsed operation, newest first. The owner or an authorized
+administrator can inspect the timeline. Each active revision describes the
+local checkpoint at observation time. Check the actual deployment timeline
+separately before drawing conclusions about running workloads.
