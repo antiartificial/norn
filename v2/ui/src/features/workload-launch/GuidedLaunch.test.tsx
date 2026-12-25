@@ -27,7 +27,7 @@ describe('GuidedLaunch', () => {
 
     expect(await screen.findByText('catalog')).toBeInTheDocument()
     expect(screen.getAllByText('rolled-back')).toHaveLength(2)
-    expect(screen.getByText(/this is not deployed runtime evidence/i)).toBeInTheDocument()
+    expect(screen.getByText(/this is not live health/i)).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('Filter by app'), { target: { value: 'billing' } })
     expect(screen.queryByText('catalog')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Open review' }))
@@ -36,18 +36,19 @@ describe('GuidedLaunch', () => {
     expect(fetch).toHaveBeenCalledWith('/api/v1/launch/reviews/review-2', expect.anything())
   })
 
-  it('opens an inbox item without requester controls or requester status calls', async () => {
-    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(json(reviewResponse(discovered)))
+  it('opens an inbox item without requester controls and confirms its pending status', async () => {
+    const fetcher = mockFetch(json(reviewResponse(discovered)), json(receipt('pending')))
     render(<GuidedLaunch initialInbox initialReviewId="review-1" />)
     expect(await screen.findByLabelText('Confirm exact digest')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Request approval' })).toBeNull()
-    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(apiCalls(fetcher)).toHaveLength(2)
   })
 
   it('opens the separate reviewer inbox and hands a pending review to the existing admin decision flow', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       if (input === '/api/v1/launch/inbox') return json({ reviews: [reviewSummary({ status: 'pending', requester: 'operator-7' })] })
       if (input === '/api/v1/launch/reviews/review-1') return json(reviewResponse(discovered))
+      if (input === '/api/v1/launch/reviews/review-1/status') return json(receipt('pending'))
       throw new Error(`Unexpected request: ${String(input)}`)
     })
     render(<GuidedLaunch initialInbox />)
@@ -59,6 +60,28 @@ describe('GuidedLaunch', () => {
     expect(await screen.findByLabelText('Confirm exact digest')).toBeInTheDocument()
     expect(screen.getByText(/requester cannot approve their own review/i)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Approve reviewed digest' })).toBeDisabled()
+  })
+
+  it('clears the selected administrator review when switching back to operator history', async () => {
+    const adminReview = deferred<Response>()
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (input === '/api/v1/launch/inbox') return json({ reviews: [reviewSummary({ status: 'pending', requester: 'operator-7' })] })
+      if (input === '/api/v1/launch/reviews') return json({ reviews: [] })
+      if (input === '/api/v1/launch/reviews/review-1') return adminReview.promise
+      if (input === '/api/v1/launch/reviews/review-1/status') return json(receipt('pending'))
+      throw new Error(`Unexpected request: ${String(input)}`)
+    })
+    render(<GuidedLaunch initialInbox />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Review and decide' }))
+    expect(screen.getByLabelText('Administrator review ID')).toHaveValue('review-1')
+    fireEvent.click(screen.getByRole('button', { name: 'My reviews' }))
+    await screen.findByText('0 reviews')
+    expect(screen.queryByLabelText('Administrator review ID')).not.toBeInTheDocument()
+
+    await act(async () => adminReview.resolve(json(reviewResponse(discovered))))
+    expect(screen.queryByLabelText('Confirm exact digest')).not.toBeInTheDocument()
+    expect(fetch.mock.calls.some(([input]) => input === '/api/v1/launch/reviews/review-1/status')).toBe(false)
   })
 
   it('keeps standalone creation usable when the inbox rejects the caller role', async () => {
@@ -172,7 +195,8 @@ describe('GuidedLaunch', () => {
     render(<GuidedLaunch />)
 
     await resumeReview()
-    fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
+    fireEvent.click(screen.getByLabelText('Enable local rehearsal controls'))
+    expect(screen.queryByRole('button', { name: 'Refresh status' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
 
     await screen.findByText('pending')
@@ -180,7 +204,7 @@ describe('GuidedLaunch', () => {
     expect(apiCalls(fetch)[2][0]).toBe('/api/v1/launch/reviews/review-1/actions')
     expect(requestBody(apiCalls(fetch)[2][1])).toEqual({ action: 'request', digest: 'sha256:review' })
     expect(new Headers(apiCalls(fetch)[2][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
-    expect(screen.getByRole('button', { name: 'Submit local dry run' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Submit local dry run' })).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
     await screen.findByText('approved')
@@ -205,12 +229,12 @@ describe('GuidedLaunch', () => {
     render(<GuidedLaunch />)
 
     await resumeReview()
-    fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
+    fireEvent.click(screen.getByLabelText('Enable local rehearsal controls'))
     fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
 
-    await screen.findByText('M3 local recovery qualification')
+    await screen.findByText('Local recovery qualification')
     expect(apiCalls(fetch)).toHaveLength(3)
-    expect(screen.getByText('Local simulation only')).toBeInTheDocument()
+    expect(screen.getByText('Local simulation')).toBeInTheDocument()
     expect(screen.getByRole('option', { name: 'Failed route (endpoint)' })).toBeEnabled()
     expect(screen.getByRole('option', { name: 'Failed canary (worker)' })).toBeDisabled()
 
@@ -226,6 +250,8 @@ describe('GuidedLaunch', () => {
     expect(screen.getByText('Active revision')).toBeInTheDocument()
     expect(screen.getByText('route failed')).toBeInTheDocument()
     expect(screen.getByText((_content, element) => element?.tagName === 'SPAN' && element.textContent === 'api · route · fail')).toBeInTheDocument()
+    expect(screen.getByRole('note')).toHaveTextContent(/keep the restored revision/i)
+    expect(screen.getByText(/These results describe the simulation only/i)).toBeInTheDocument()
   })
 
   it('loads the previous qualification only on request and handles an absent result', async () => {
@@ -238,9 +264,9 @@ describe('GuidedLaunch', () => {
     render(<GuidedLaunch />)
 
     await resumeReview()
-    fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
+    fireEvent.click(screen.getByLabelText('Enable local rehearsal controls'))
     fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
-    await screen.findByText('M3 local recovery qualification')
+    await screen.findByText('Local recovery qualification')
     expect(apiCalls(fetch)).toHaveLength(3)
 
     fireEvent.click(screen.getByRole('button', { name: 'Load previous result' }))
@@ -251,10 +277,14 @@ describe('GuidedLaunch', () => {
   })
 
   it('loads a review for an independent administrator and requires exact-digest review before deciding', async () => {
-    const fetch = mockFetch(json(reviewResponse(discovered)), json(receipt('approved', { decider: 'admin-2' })))
+    const adminReview = reviewResponse(discovered)
+    adminReview.id = 'review/1'
+    const pendingReceipt = { ...receipt('pending'), reviewId: 'review/1' }
+    const approvedReceipt = { ...receipt('approved', { decider: 'admin-2' }), reviewId: 'review/1' }
+    const fetch = mockFetch(json(adminReview), json(pendingReceipt), json(approvedReceipt))
     render(<GuidedLaunch />)
 
-    fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
+    fireEvent.click(screen.getByLabelText('Enable local rehearsal controls'))
     fireEvent.change(screen.getByLabelText('Administrator review ID'), { target: { value: 'review/1' } })
     fireEvent.click(screen.getByRole('button', { name: 'Load review' }))
 
@@ -270,9 +300,57 @@ describe('GuidedLaunch', () => {
     fireEvent.click(approve)
 
     await screen.findByText('Durable administrator receipt')
-    expect(requestBody(apiCalls(fetch)[1][1])).toEqual({ action: 'approve', digest: 'sha256:review' })
-    expect(new Headers(apiCalls(fetch)[1][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
+    expect(requestBody(apiCalls(fetch)[2][1])).toEqual({ action: 'approve', digest: 'sha256:review' })
+    expect(new Headers(apiCalls(fetch)[2][1]?.headers).get('Idempotency-Key')).toMatch(/^norn-web-/)
     expect(screen.getByText(/requester cannot approve their own review/i)).toBeInTheDocument()
+  })
+
+  it('does not expose administrator decision controls for a request that is no longer pending', async () => {
+    mockFetch(json(reviewResponse(discovered)), json(receipt('approved', { decider: 'admin-2' })))
+    render(<GuidedLaunch />)
+
+    fireEvent.click(screen.getByLabelText('Enable local rehearsal controls'))
+    fireEvent.change(screen.getByLabelText('Administrator review ID'), { target: { value: 'review-1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Load review' }))
+
+    expect(await screen.findByText(/approval request is approved/i)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Confirm exact digest')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Approve reviewed digest' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reject reviewed digest' })).not.toBeInTheDocument()
+  })
+
+  it('ignores a stale administrator decision after a newer review is loaded', async () => {
+    const oldDecision = deferred<Response>()
+    const secondReview = reviewResponse(discovered)
+    secondReview.id = 'review-2'
+    secondReview.digest = 'sha256:second'
+    const secondStatus = { ...receipt('pending'), reviewId: 'review-2', digest: 'sha256:second' }
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (input === '/api/v1/launch/reviews') return json({ reviews: [] })
+      if (input === '/api/v1/launch/reviews/review-1' && init?.method === undefined) return json(reviewResponse(discovered))
+      if (input === '/api/v1/launch/reviews/review-1/status') return json(receipt('pending'))
+      if (input === '/api/v1/launch/reviews/review-1/actions') return oldDecision.promise
+      if (input === '/api/v1/launch/reviews/review-2') return json(secondReview)
+      if (input === '/api/v1/launch/reviews/review-2/status') return json(secondStatus)
+      throw new Error(`Unexpected request: ${String(input)}`)
+    })
+    render(<GuidedLaunch />)
+
+    fireEvent.click(screen.getByLabelText('Enable local rehearsal controls'))
+    fireEvent.change(screen.getByLabelText('Administrator review ID'), { target: { value: 'review-1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Load review' }))
+    await screen.findByLabelText('Confirm exact digest')
+    fireEvent.change(screen.getByLabelText('Confirm exact digest'), { target: { value: 'sha256:review' } })
+    fireEvent.click(screen.getByLabelText(/I reviewed this exact local plan/i))
+    fireEvent.click(screen.getByRole('button', { name: 'Approve reviewed digest' }))
+
+    fireEvent.change(screen.getByLabelText('Administrator review ID'), { target: { value: 'review-2' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Load review' }))
+    expect(await screen.findByText('sha256:second')).toBeInTheDocument()
+    await act(async () => oldDecision.resolve(json(receipt('approved', { decider: 'admin-2' }))))
+
+    expect(screen.getByLabelText('Confirm exact digest')).toHaveAttribute('placeholder', 'sha256:second')
+    expect(screen.queryByText('Durable administrator receipt')).not.toBeInTheDocument()
   })
 
   it('reports a conflict and retries the identical operator action with the same idempotency key', async () => {
@@ -285,7 +363,7 @@ describe('GuidedLaunch', () => {
     render(<GuidedLaunch />)
 
     await resumeReview()
-    fireEvent.click(screen.getByLabelText('Enable M2 local rehearsal controls'))
+    fireEvent.click(screen.getByLabelText('Enable local rehearsal controls'))
     fireEvent.click(screen.getByRole('button', { name: 'Request approval' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/Conflict: digest changed/i)
@@ -343,8 +421,8 @@ describe('GuidedLaunch', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Retry with the same idempotency key')
     fireEvent.click(screen.getByRole('button', { name: 'Retry same request' }))
     expect(await screen.findByText('cancelled')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Cancel request' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Submit local dry run' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Cancel request' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Submit local dry run' })).not.toBeInTheDocument()
 
     expect(requestBody(apiCalls(fetch)[2][1])).toEqual({ action: 'cancel', digest: 'sha256:review' })
     expect(requestBody(apiCalls(fetch)[3][1])).toEqual(requestBody(apiCalls(fetch)[2][1]))
@@ -422,4 +500,12 @@ function apiCalls(fetch: ReturnType<typeof mockFetch>) {
 function requestBody(init: RequestInit | undefined): unknown {
   if (typeof init?.body !== 'string') throw new Error('Expected a JSON request body')
   return JSON.parse(init.body)
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((next) => {
+    resolve = next
+  })
+  return { promise, resolve }
 }

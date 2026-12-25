@@ -74,6 +74,8 @@ func TestGuidedRecoveryAcrossRevisions(t *testing.T) {
 	call("unconfigured", historyURL, "", nil, nil)
 	call("different", path2, "cross", map[string]string{"operationId": second.OperationID, "mode": "healthy"}, nil)
 	call("operator", path2, "mismatch", map[string]string{"operationId": first.OperationID, "mode": "healthy"}, nil)
+	diagnosticURL := "/api/v1/launch/reviews/" + second.ReviewID + "/diagnostics"
+	call("operator", diagnosticURL, "", nil, nil)
 	without := run(first, "failed-route", "without-baseline")
 	if without.Status != "blocked" || without.ActiveRevision != "" {
 		t.Fatalf("failure without baseline: %+v", without)
@@ -92,6 +94,12 @@ func TestGuidedRecoveryAcrossRevisions(t *testing.T) {
 	}
 	for _, mode := range []string{"failed-canary", "failed-route", "stale"} {
 		bad := run(second, mode, mode)
+		var report map[string]any
+		call("operator", diagnosticURL, "", nil, &report)
+		if report["simulation"] != true || report["status"] != "rolled-back" || report["activeRevision"] != base || report["revision"] != next || report["next"] == "" {
+			t.Fatalf("unsafe diagnostic: %v", report)
+		}
+		call("different", diagnosticURL, "", nil, nil)
 		if bad.Status != "rolled-back" || bad.Revision != next || bad.ActiveRevision != base || bad.Verification.Status == "verified" {
 			t.Fatalf("%s: %+v", mode, bad)
 		}

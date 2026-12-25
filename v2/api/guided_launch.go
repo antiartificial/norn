@@ -50,6 +50,7 @@ func registerLaunch(r chi.Router, path string) error {
 	h := launchreview.Handler(a.reviews, a.reviewScope, cfg.Plan)
 	r.Get("/v1/launch/inbox", a.inbox)
 	r.Get("/v1/launch/reviews/{id}/history", a.timeline)
+	r.Get("/v1/launch/reviews/{id}/diagnostics", a.diagnostics)
 	r.Get("/v1/launch/reviews", a.history)
 	r.Method("POST", "/v1/launch/reviews", h)
 	r.Method("GET", "/v1/launch/reviews/{id}", h)

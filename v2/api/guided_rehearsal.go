@@ -16,14 +16,17 @@ import (
 )
 
 func (a launchAPI) rehearsal(w http.ResponseWriter, r *http.Request) {
-	a.serveRehearsal(w, r, false)
+	a.serveRehearsal(w, r, "result")
 }
 
 func (a launchAPI) timeline(w http.ResponseWriter, r *http.Request) {
-	a.serveRehearsal(w, r, true)
+	a.serveRehearsal(w, r, "history")
 }
 
-func (a launchAPI) serveRehearsal(w http.ResponseWriter, r *http.Request, history bool) {
+func (a launchAPI) diagnostics(w http.ResponseWriter, r *http.Request) {
+	a.serveRehearsal(w, r, "diagnostics")
+}
+func (a launchAPI) serveRehearsal(w http.ResponseWriter, r *http.Request, view string) {
 	w.Header().Set("Cache-Control", "no-store")
 	actor, admin, err := a.actor(r)
 	if err != nil {
@@ -36,7 +39,7 @@ func (a launchAPI) serveRehearsal(w http.ResponseWriter, r *http.Request, histor
 		return
 	}
 	rec, e := launchapproval.Load(a.approvals, id)
-	if e != nil || rec.Status != "rehearsed" || rec.Requester != actor && !(admin && r.Method == "GET") {
+	if e != nil || rec.Status != "rehearsed" || rec.Requester != actor && !(admin && r.Method == "GET" && view != "diagnostics") {
 		http.NotFound(w, r)
 		return
 	}
@@ -47,7 +50,7 @@ func (a launchAPI) serveRehearsal(w http.ResponseWriter, r *http.Request, histor
 		return
 	}
 	lab := launchrun.Lab{Owner: rec.Requester, Operation: rec.OperationID, Review: review, Dir: filepath.Join(a.cfg.StateDir, "journal"), Load: load}
-	if history {
+	if view == "history" {
 		results, err := lab.History(r.Context(), 100)
 		if err != nil {
 			http.Error(w, "rehearsal history unavailable", 503)
@@ -88,6 +91,16 @@ func (a launchAPI) serveRehearsal(w http.ResponseWriter, r *http.Request, histor
 			http.Error(w, "local rehearsal unavailable; check the mode, operation and retry key", 409)
 			return
 		}
+	}
+	if view == "diagnostics" {
+		summary, e := launchrun.Diagnostics(result)
+		if e != nil {
+			http.Error(w, "unverified diagnostic evidence", 409)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(summary)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(result)

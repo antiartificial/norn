@@ -161,6 +161,22 @@ paths:
         '403': {description: Review owner or independent admin required}
         '404': {description: Review or its operation was not found}
         '503': {description: Launch support is not configured}
+  /api/v1/launch/reviews/{id}/diagnostics:
+    get:
+      operationId: getLaunchReviewDiagnostic
+      description: Returns a bounded summary of the owner's most recent local simulation. No live deployment or runtime data is queried.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Local observation and suggested recovery action
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LaunchDiagnostic' }
+        '403': {description: Configured operator required}
+        '404': {description: No accessible simulation}
+        '409': {description: Unverified checkpoint or diagnostic}
+        '503': {description: Rehearsal state unavailable}
   /api/v1/capabilities:
     get:
       operationId: getCapabilities
@@ -2638,6 +2654,19 @@ components:
           type: array
           items: { type: string }
         updatedAt: { type: string, format: date-time }
+    LaunchDiagnostic:
+      type: object
+      required: [reviewId, operationId, revision, status, observedAt, next, simulation]
+      properties:
+        reviewId: { type: string }
+        operationId: { type: string }
+        revision: { type: string }
+        activeRevision: { type: string }
+        status: { type: string }
+        observedAt: { type: string, format: date-time }
+        next: { type: string }
+        simulation: { type: boolean, enum: [true] }
+        signals: { type: array, items: { type: string } }
     LaunchRehearsalHistory:
       type: object
       additionalProperties: false

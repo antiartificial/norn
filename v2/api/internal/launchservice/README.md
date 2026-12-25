@@ -122,3 +122,15 @@ results for the rehearsed operation, newest first. The owner or an authorized
 administrator can inspect the timeline. Each active revision describes the
 local checkpoint at observation time. Check the actual deployment timeline
 separately before drawing conclusions about running workloads.
+
+## Diagnose an interrupted simulation
+
+GET /api/v1/launch/reviews/{id}/diagnostics returns the review owner's
+latest saved simulation summary. Compare revision with activeRevision and
+check observedAt before retrying. The summary includes controlled signal
+counts and a suggested next action. It omits free-form events, source
+contents, workload names and raw errors. An unavailable checkpoint requires
+inspection before a new mutation.
+
+A simulation cannot establish current service health. For the separate
+container qualification procedure, see [disposable workload qualification](../launchexec/README.md).

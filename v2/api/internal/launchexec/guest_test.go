@@ -7,10 +7,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,6 +20,7 @@ import (
 
 	cp "norn/v2/api/internal/launchcheckpoint"
 	"norn/v2/api/internal/launchcontainer"
+	"norn/v2/api/internal/launchhealth"
 	"norn/v2/api/internal/launchroute"
 )
 
@@ -74,6 +77,16 @@ func TestDisposableRollout(t *testing.T) {
 			if state.Stage != expected || state.Pending != (cp.Target{}) || (err != nil) != (fault != "") {
 				t.Fatalf("%s %s: %+v err=%v", shape, fault, state, err)
 			}
+			health := launchhealth.Assess(state, time.Now().UTC())
+			if health.Status != expected || health.Next == "" {
+				t.Fatalf("invalid guidance %+v", health)
+			}
+			trail, trailErr := Events(runner.Dir, runner.App)
+			must(trailErr)
+			if len(trail) == 0 || trail[0].Stage != expected {
+				t.Fatalf("missing audit for %s", expected)
+			}
+			t.Logf("recorded %d events, next action %s", len(trail), health.Next)
 			want := target
 			if fault != "" {
 				want = before.Active
@@ -109,10 +122,42 @@ func TestDisposableRollout(t *testing.T) {
 			candidate := load("candidate")
 			attempt(candidate, "canary", "rolled-back")
 			must(route.Close())
+			// Crash the process after the route switched but before the new
+			// checkpoint was committed. The previous worker keeps running.
+			interrupted := candidate
+			interrupted.Endpoint = ns + "-crash-e"
+			interrupted.Worker = ns + "-crash-w"
+			interrupted.Port = 23999
+			payload, e := json.Marshal(crashInput{runner.Dir, ns, interrupted})
+			must(e)
+			self, e := os.Executable()
+			must(e)
+			child := exec.CommandContext(ctx, self, "-test.run=^TestGuestCrash$")
+			child.Env = append(os.Environ(), "NORN_LAB_CHILD="+string(payload))
+			output, e := child.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(e, &exit) || exit.ExitCode() != 73 {
+				t.Fatalf("unexpected crash injection: %v %.500s", e, output)
+			}
+			lost, e := cp.Read(runner.Dir, runner.App)
+			must(e)
+			if lost.Stage != "promoting" || lost.Pending != interrupted || lost.Active != base {
+				t.Fatalf("lost state %+v", lost)
+			}
+			if launchhealth.Assess(lost, lost.UpdatedAt.Add(3*time.Minute)).Status != "stalled" {
+				t.Fatal("stalled promotion was missed")
+			}
 			route, e = launchroute.Start(ctx)
 			must(e)
 			runner.Route = route
+			recoveryErr := runner.Recover(ctx)
+			recovered, e := cp.Read(runner.Dir, runner.App)
+			must(e)
+			if recovered.Stage != "rolled-back" || recovered.Active != base || recovered.Pending != (cp.Target{}) {
+				t.Fatalf("failed restart: %+v %v", recovered, recoveryErr)
+			}
 			must(runner.Recover(ctx))
+			t.Logf("process exit during promotion: recovered %s and cleared pending state", base.Revision)
 			attempt(candidate, "route", "rolled-back")
 			latest := attempt(candidate, "", "verified")
 			for _, n := range []string{latest.Endpoint, latest.Worker} {
@@ -126,4 +171,38 @@ func TestDisposableRollout(t *testing.T) {
 		}
 		must(route.Close())
 	}
+}
+
+type crashInput struct {
+	Dir, Namespace string
+	Target         cp.Target
+}
+type crashRoute struct{ *launchroute.Router }
+
+func (c crashRoute) Promote(ctx context.Context, port int, rev string) error {
+	if e := c.Router.Promote(ctx, port, rev); e != nil {
+		return e
+	}
+	os.Exit(73)
+	return nil
+}
+func TestGuestCrash(t *testing.T) {
+	if os.Getenv("NORN_LAB_AUTHORIZE") != "disposable-guest" || os.Getenv("NORN_LAB_CHILD") == "" {
+		t.Skip("isolated child process only")
+	}
+	var data crashInput
+	if e := json.Unmarshal([]byte(os.Getenv("NORN_LAB_CHILD")), &data); e != nil {
+		t.Fatal(e)
+	}
+	dir, e := os.Getwd()
+	if e != nil || filepath.Join(dir, data.Namespace, "combined") != data.Dir || filepath.Base(data.Namespace) != data.Namespace || !strings.HasPrefix(data.Namespace, "norn-lab-") {
+		t.Fatal("invalid crash directory")
+	}
+	route, e := launchroute.Start(t.Context())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer route.Close()
+	r := Runner{Dir: data.Dir, App: "orders", Runtime: launchcontainer.Runtime{Namespace: data.Namespace}, Route: crashRoute{route}}
+	t.Fatal(r.Run(t.Context(), data.Target, ""))
 }
