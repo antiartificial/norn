@@ -231,6 +231,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
 function nextRecoveryAction(receipt: LocalDeploymentReceipt): string {
   if (receipt.reason === 'inventory_clock_skew') return 'The guest clock is ahead. Sync the guest clock, then refresh execution status.'
   if (receipt.reason === 'inventory_unavailable') return 'Guest inventory is unavailable. Restore inventory reporting, then refresh execution status.'
+  if (receipt.reason === 'review_recheck_required') return 'The review no longer passes preflight. Refresh the evidence and review the deployment again.'
   if (receipt.reason === 'admission_hold') return 'An admission hold blocks deployment. Resolve the hold, then refresh execution status.'
   if (receipt.status === 'running') return 'Verification is in progress. This view refreshes automatically.'
   if (healthHold(receipt)) return 'Check the active worker, then refresh status before continuing.'
@@ -245,7 +246,7 @@ function nextRecoveryAction(receipt: LocalDeploymentReceipt): string {
   return 'Refresh status after the operator resolves the hold.'
 }
 
-const deployBlockingReasons = new Set(['inventory_clock_skew', 'inventory_unavailable', 'admission_hold'])
+const deployBlockingReasons = new Set(['inventory_clock_skew', 'inventory_unavailable', 'admission_hold', 'review_recheck_required'])
 
 function healthHold(receipt: LocalDeploymentReceipt): boolean {
   return Boolean(receipt.diagnostics && receipt.diagnostics.health !== 'healthy' && receipt.diagnostics.health !== 'idle')
@@ -262,6 +263,7 @@ function isDeployBlocked(receipt: LocalDeploymentReceipt): boolean {
 function guidanceTitle(receipt: LocalDeploymentReceipt): string {
   if (receipt.reason === 'inventory_clock_skew') return 'Guest clock needs attention'
   if (receipt.reason === 'inventory_unavailable') return 'Inventory is unavailable'
+  if (receipt.reason === 'review_recheck_required') return 'Review required'
   if (receipt.reason === 'admission_hold') return 'Deployment is on hold'
   if (receipt.status === 'running') return 'Deployment is running'
   if (healthHold(receipt)) return 'Check active revision health'
@@ -310,6 +312,7 @@ function humanReason(reason: string): string {
     inventory_clock_skew: 'Guest clock is ahead',
     inventory_unavailable: 'Guest inventory is unavailable',
     admission_hold: 'Admission hold',
+    review_recheck_required: 'Review required',
     transport_lost: 'Connection was interrupted',
   }
   return labels[reason] ?? statusLabel(reason.replaceAll('_', ' '))

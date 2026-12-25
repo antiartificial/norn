@@ -22,10 +22,21 @@ it.runIf(file)('deploys the baseline or retries the rolled-back local candidate'
     render(<GuidedLaunch initialReviewId={review} executorEnabled />)
     if (mode === 'paused' || mode === 'paused-verified') {
       if (mode === 'paused-verified') expect(await screen.findByText('verified', {selector: 'header span'}, {timeout: 10000})).toBeTruthy()
+      await screen.findByText(/^Unhealthy/i, {selector: 'small'}, {timeout: 10000})
       expect(screen.queryByText(/No further action/i)).toBeNull()
       if (mode === 'paused-verified') expect(screen.getByText('Check active revision health')).toBeTruthy()
-      await screen.findByText(/^Unhealthy/i, {selector: 'small'}, {timeout: 10000})
       expect(screen.queryByRole('button', {name: 'Deploy to local guest'})).toBeNull()
+      return
+    }
+    if (mode === 'repair-paused') {
+      await screen.findByText('Repair is paused', {}, {timeout: 10000})
+      const saved = await apiFetch('/api/v1/launch/reviews/' + review + '/deployment')
+      expect(saved.status).toBe('ready')
+      expect(saved.activeRevision).toBe(info.combinedRevision)
+      expect(saved.diagnostics.health).toBe('healthy')
+      expect(saved.diagnostics.alert).toBe('repair-paused')
+      expect(screen.queryByRole('button', {name: 'Deploy to local guest'})).toBeNull()
+      expect(screen.queryByRole('button', {name: 'Recover local guest'})).toBeNull()
       return
     }
     if (mode === 'reopen') {
@@ -33,7 +44,26 @@ it.runIf(file)('deploys the baseline or retries the rolled-back local candidate'
       expect(history.closest("section").textContent).toContain('Interrupted Attempt')
       expect(history.closest("section").textContent).toContain('Worker Canary Failed')
       expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Recover local guest' })).toBeNull()
       expect(screen.getByText(/Deployment verified. No further action/i)).toBeTruthy()
+      const saved = await apiFetch('/api/v1/launch/reviews/' + review + '/deployment')
+      const starts = saved.timeline.filter(item => item.stage === 'starting')
+      expect(starts).toHaveLength(3)
+      const startingOperationIds = new Set(starts.map(item => item.operationId))
+      const terminalEvents = saved.timeline
+        .filter(item => item.stage === 'verified' || item.stage === 'rolled-back')
+      expect(startingOperationIds.size).toBe(3)
+      expect(new Set(terminalEvents.map(item => item.operationId))).toEqual(startingOperationIds)
+      expect(terminalEvents.map(item => ({stage: item.stage, reason: item.reason}))).toEqual([
+        {stage: 'verified', reason: ''},
+        {stage: 'rolled-back', reason: 'interrupted_attempt'},
+        {stage: 'rolled-back', reason: 'worker_canary_failed'},
+      ])
+      expect(saved.status).toBe('verified')
+      expect(saved.activeRevision).toBe(info.candidateRevision)
+      expect(saved.canDeploy).toBe(false)
+      expect(saved.canRecover).toBe(false)
+      expect(saved.diagnostics.health).toBe('healthy')
       return
     }
     const button = await screen.findByRole('button', { name: recovery ? 'Recover local guest' : 'Deploy to local guest' }, { timeout: 10000 })

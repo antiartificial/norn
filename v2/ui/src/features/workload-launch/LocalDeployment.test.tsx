@@ -209,6 +209,7 @@ describe('LocalDeployment', () => {
   it.each([
     ['inventory_clock_skew', /sync the guest clock/i],
     ['inventory_unavailable', /restore inventory reporting/i],
+    ['review_recheck_required', /refresh the evidence/i],
     ['admission_hold', /resolve the hold/i],
   ])('blocks deploy for %s and gives a human next step', async (reason, guidance) => {
     mockFetch(json(deploymentReceipt({ reason })))

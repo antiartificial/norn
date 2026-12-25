@@ -80,6 +80,9 @@ func TestDeploymentHandlerRecoveryAllowsStaleEvidence(t *testing.T) {
 	called := ""
 	execute := func(_ context.Context, _ string, _ launchreview.Review, _ launchapproval.Receipt, action, _, artifact string) (deploymentResult, error) {
 		called = action
+		if action == "status" {
+			artifact = deploymentArtifact
+		}
 		return validDeploymentResult(review, artifact), nil
 	}
 	router := deploymentRouter(api, execute)
@@ -88,6 +91,13 @@ func TestDeploymentHandlerRecoveryAllowsStaleEvidence(t *testing.T) {
 	deploy := deploymentCall(router, review.ID, http.MethodPost, "operator", handler.ScopeAPIWrite, "deploy-stale", `{"action":"deploy",`+bindings+`}`)
 	if deploy.Code != http.StatusConflict || called != "" {
 		t.Fatalf("stale deploy returned %d, callback %q", deploy.Code, called)
+	}
+	get := deploymentCall(router, review.ID, http.MethodGet, "operator", handler.ScopeAPIRead, "", "")
+	var state deploymentResult
+	if get.Code != http.StatusOK || json.Unmarshal(get.Body.Bytes(), &state) != nil || called != "status" ||
+		state.CanDeploy || state.Status != "blocked" || state.Reason != "review_recheck_required" ||
+		state.Diagnostics == nil || state.Diagnostics.Alert != "blocked" || len(state.Timeline) != 2 {
+		t.Fatalf("stale review did not preserve history and hold deployment: %d %s", get.Code, get.Body)
 	}
 	recover := deploymentCall(router, review.ID, http.MethodPost, "operator", handler.ScopeAPIWrite, "recover-1", `{"action":"recover",`+bindings+`}`)
 	if recover.Code != http.StatusOK || called != "recover" {

@@ -164,6 +164,20 @@ func (a launchAPI) deploymentHandler(execute func(context.Context, string, launc
 			http.Error(w, "local executor returned invalid state", http.StatusServiceUnavailable)
 			return
 		}
+		// Evidence can expire while a review stays open. Only recheck an
+		// otherwise eligible deploy. Reads and recovery must remain available.
+		if action == "status" && result.CanDeploy && !result.CanRecover {
+			if err := launchpolicy.Recheck(r.Context(), stored, request, a.cfg.Plan); err != nil {
+				result.CanDeploy = false
+				result.Status = "blocked"
+				result.Reason = "review_recheck_required"
+				if result.Diagnostics != nil {
+					diagnostics := *result.Diagnostics
+					diagnostics.Alert = "blocked"
+					result.Diagnostics = &diagnostics
+				}
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(result)
