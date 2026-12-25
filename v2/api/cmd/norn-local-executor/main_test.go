@@ -165,6 +165,77 @@ func TestDeployReplayOneShotCanaryAndHealth(t *testing.T) {
 	}
 }
 
+func TestDiagnosticsReportsFreshHealthAndRepairState(t *testing.T) {
+	dir := t.TempDir()
+	runtime := newFakeRuntime()
+	route := newFakeRoute(t)
+	d := newDaemon(dir, runtime, route, "")
+	d.checkRoute = func(_ context.Context, _ string, revision string) error {
+		_, active := route.Active()
+		if active != revision {
+			return errors.New("route mismatch")
+		}
+		return nil
+	}
+	handler := d.handler()
+
+	assertDiagnostics(t, handler, "idle", "manual", "")
+	input := runRequest{
+		Action: "deploy", OperationID: "29ddc7dc-7095-4ae9-9671-e679d3330389",
+		Revision: strings.Repeat("a", 40), Artifact: "sha256:" + strings.Repeat("1", 64), Attempt: "0000000000000001",
+	}
+	if err := os.WriteFile(filepath.Join(dir, input.Revision+".tar"), []byte("trusted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if response := requestRun(t, handler, requestJSON(input)); response.Code != http.StatusOK {
+		t.Fatal(response.Body.String())
+	}
+	d.setRepairState("enabled")
+	assertDiagnostics(t, handler, "healthy", "enabled", input.Revision)
+	runtime.failing[targetFor(input).Worker] = true
+	d.setRepairState("paused")
+	assertDiagnostics(t, handler, "unhealthy", "paused", input.Revision)
+}
+
+func TestDiagnosticsReportsUnknownWithoutWaitingWhenBusy(t *testing.T) {
+	d := newDaemon(t.TempDir(), newFakeRuntime(), newFakeRoute(t), "")
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	assertDiagnostics(t, d.handler(), "unknown", "manual", "")
+}
+
+func TestDiagnosticsAllowsOnlyGet(t *testing.T) {
+	d := newDaemon(t.TempDir(), newFakeRuntime(), newFakeRoute(t), "")
+	request := httptest.NewRequest(http.MethodPost, "/diagnostics", nil)
+	response := httptest.NewRecorder()
+	d.handler().ServeHTTP(response, request)
+	if response.Code != http.StatusMethodNotAllowed || response.Header().Get("Allow") != http.MethodGet {
+		t.Fatalf("diagnostics response %d allow=%q body=%s", response.Code, response.Header().Get("Allow"), response.Body.String())
+	}
+}
+
+func assertDiagnostics(t *testing.T, handler http.Handler, health, repair, revision string) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodGet, "/diagnostics", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	var got diagnosticsResponse
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &got) != nil {
+		t.Fatalf("diagnostics response %d %s", response.Code, response.Body.String())
+	}
+	if got.Health != health || got.Repair != repair || got.Revision != revision {
+		t.Fatalf("diagnostics = %+v, want health=%q repair=%q revision=%q", got, health, repair, revision)
+	}
+	checkedAt, err := time.Parse(time.RFC3339, got.CheckedAt)
+	if err != nil || checkedAt.Location() != time.UTC || !strings.HasSuffix(got.CheckedAt, "Z") {
+		t.Fatalf("checkedAt=%q err=%v", got.CheckedAt, err)
+	}
+	wantBody := `{"health":"` + health + `","checkedAt":"` + got.CheckedAt + `","repair":"` + repair + `","revision":"` + revision + `"}` + "\n"
+	if response.Body.String() != wantBody {
+		t.Fatalf("diagnostics body %q, want %q", response.Body.String(), wantBody)
+	}
+}
+
 func TestRecoverRequiresExactCheckpointBinding(t *testing.T) {
 	dir := t.TempDir()
 	runtime := newFakeRuntime()

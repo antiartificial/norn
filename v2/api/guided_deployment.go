@@ -37,19 +37,27 @@ type deploymentEvent struct {
 }
 
 type deploymentResult struct {
-	ReviewID       string            `json:"reviewId"`
-	Digest         string            `json:"digest"`
-	Revision       string            `json:"revision"`
-	Artifact       string            `json:"artifact"`
-	Target         string            `json:"target"`
-	Status         string            `json:"status"`
-	OperationID    string            `json:"operationId"`
-	ActiveRevision string            `json:"activeRevision"`
-	ObservedAt     string            `json:"observedAt"`
-	Reason         string            `json:"reason"`
-	CanDeploy      bool              `json:"canDeploy"`
-	CanRecover     bool              `json:"canRecover"`
-	Timeline       []deploymentEvent `json:"timeline,omitempty"`
+	ReviewID       string                 `json:"reviewId"`
+	Digest         string                 `json:"digest"`
+	Revision       string                 `json:"revision"`
+	Artifact       string                 `json:"artifact"`
+	Target         string                 `json:"target"`
+	Status         string                 `json:"status"`
+	OperationID    string                 `json:"operationId"`
+	ActiveRevision string                 `json:"activeRevision"`
+	ObservedAt     string                 `json:"observedAt"`
+	Reason         string                 `json:"reason"`
+	CanDeploy      bool                   `json:"canDeploy"`
+	CanRecover     bool                   `json:"canRecover"`
+	Timeline       []deploymentEvent      `json:"timeline,omitempty"`
+	Diagnostics    *deploymentDiagnostics `json:"diagnostics,omitempty"`
+}
+
+type deploymentDiagnostics struct {
+	Health    string `json:"health"`
+	CheckedAt string `json:"checkedAt"`
+	Repair    string `json:"repair"`
+	Alert     string `json:"alert"`
 }
 
 type deploymentRequest struct {
@@ -219,6 +227,39 @@ func validateDeploymentResult(result deploymentResult, review launchreview.Revie
 	}
 	if err := validateDeploymentTimeline(result.Timeline); err != nil {
 		return err
+	}
+	if err := validateDeploymentDiagnostics(result.Diagnostics); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateDeploymentDiagnostics(diagnostics *deploymentDiagnostics) error {
+	if diagnostics == nil {
+		return nil
+	}
+	switch diagnostics.Health {
+	case "healthy", "unhealthy", "unknown", "idle":
+	default:
+		return errors.New("invalid deployment diagnostics health")
+	}
+	checkedAt, err := time.Parse(time.RFC3339, diagnostics.CheckedAt)
+	if err != nil || !strings.HasSuffix(diagnostics.CheckedAt, "Z") {
+		return errors.New("invalid deployment diagnostics check time")
+	}
+	_, offset := checkedAt.Zone()
+	if offset != 0 {
+		return errors.New("deployment diagnostics check time is not UTC")
+	}
+	switch diagnostics.Repair {
+	case "manual", "enabled", "paused", "unknown":
+	default:
+		return errors.New("invalid deployment diagnostics repair")
+	}
+	switch diagnostics.Alert {
+	case "none", "verified", "rollback", "attention", "blocked", "unhealthy", "repair-paused", "unavailable":
+	default:
+		return errors.New("invalid deployment diagnostics alert")
 	}
 	return nil
 }

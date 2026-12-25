@@ -115,6 +115,19 @@ func TestLaunchDeploymentSchemasAreExactAndLocalOnly(t *testing.T) {
 	if timeline["type"] != "array" || timeline["maxItems"] != 32 || timeline["items"].(map[string]interface{})["$ref"] != "#/components/schemas/LaunchDeploymentEvent" {
 		t.Errorf("LaunchDeploymentResult.timeline = %v", timeline)
 	}
+	diagnosticsRef := properties["diagnostics"].(map[string]interface{})["$ref"]
+	if diagnosticsRef != "#/components/schemas/LaunchDeploymentDiagnostics" {
+		t.Errorf("LaunchDeploymentResult.diagnostics = %v", properties["diagnostics"])
+	}
+	diagnostics := schemas["LaunchDeploymentDiagnostics"].(map[string]interface{})
+	assertStrictLaunchSchema(t, "LaunchDeploymentDiagnostics", diagnostics, []string{"health", "checkedAt", "repair", "alert"})
+	diagnosticProperties := diagnostics["properties"].(map[string]interface{})
+	assertLaunchEnum(t, "LaunchDeploymentDiagnostics.health", diagnosticProperties["health"].(map[string]interface{})["enum"], []string{"healthy", "unhealthy", "unknown", "idle"})
+	assertLaunchEnum(t, "LaunchDeploymentDiagnostics.repair", diagnosticProperties["repair"].(map[string]interface{})["enum"], []string{"manual", "enabled", "paused", "unknown"})
+	assertLaunchEnum(t, "LaunchDeploymentDiagnostics.alert", diagnosticProperties["alert"].(map[string]interface{})["enum"], []string{"none", "verified", "rollback", "attention", "blocked", "unhealthy", "repair-paused", "unavailable"})
+	if pattern := diagnosticProperties["checkedAt"].(map[string]interface{})["pattern"].(string); !strings.HasSuffix(pattern, "Z$") {
+		t.Errorf("LaunchDeploymentDiagnostics.checkedAt must be RFC3339 UTC, got %q", pattern)
+	}
 
 	event := schemas["LaunchDeploymentEvent"].(map[string]interface{})
 	assertStrictLaunchSchema(t, "LaunchDeploymentEvent", event, []string{"operationId", "stage", "observedAt", "reason"})

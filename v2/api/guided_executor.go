@@ -162,20 +162,33 @@ func (x *localExecutor) execute(ctx context.Context, actor string, v launchrevie
 	if state.Pending != (cp.Target{}) && (state.Pending.Revision != grant.Revision || state.Pending.Digest != grant.Artifact) {
 		return zero, errDeploymentConflict
 	}
+	inventoryHold := func() string {
+		var inv struct {
+			FreeBytes, FreeMemoryBytes uint64
+			ObservedAt                 time.Time
+		}
+		if e := x.call(ctx, "/inventory", nil, &inv); e != nil {
+			return "inventory_unavailable"
+		}
+		now := time.Now()
+		if inv.ObservedAt.After(now) {
+			return "inventory_clock_skew"
+		}
+		if launchadmission.Check(launchadmission.Input{Review: v, Receipt: r, Revision: grant.Revision, Source: demoRepo, App: "orders", Actor: actor, Digest: grant.Artifact, LocalExecution: true, FreeBytes: inv.FreeBytes, FreeMemoryBytes: inv.FreeMemoryBytes, ObservedAt: inv.ObservedAt}, now) != nil {
+			return "admission_hold"
+		}
+		return ""
+	}
 	if action != "status" {
 		binding := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(actor+"|"+v.ID+"|"+v.Digest+"|"+grant.Artifact+"|"+action)))
 		if busy {
 			return zero, errDeploymentConflict
 		}
 		if action == "deploy" && available(state) && !pending {
-			var inv struct {
-				FreeBytes, FreeMemoryBytes uint64
-				ObservedAt                 time.Time
+			if !x.diagnose(ctx, "ready", state.Active.Revision).allowsDeploy() {
+				return zero, errDeploymentConflict
 			}
-			if e = x.call(ctx, "/inventory", nil, &inv); e != nil {
-				return zero, e
-			}
-			if launchadmission.Check(launchadmission.Input{Review: v, Receipt: r, Revision: grant.Revision, Source: demoRepo, App: "orders", Actor: actor, Digest: grant.Artifact, LocalExecution: true, FreeBytes: inv.FreeBytes, FreeMemoryBytes: inv.FreeMemoryBytes, ObservedAt: inv.ObservedAt}, time.Now()) != nil {
+			if inventoryHold() != "" {
 				return zero, errDeploymentConflict
 			}
 		}
@@ -288,6 +301,15 @@ func (x *localExecutor) execute(ctx context.Context, actor string, v launchrevie
 		}
 		result.Timeline = deploymentTimeline(events, grant.Revision)
 	}
+	if action == "status" && result.CanDeploy {
+		if hold := inventoryHold(); hold != "" {
+			result.Status = "blocked"
+			result.CanDeploy = false
+			result.Reason = hold
+		}
+	}
+	result.Diagnostics = x.diagnose(ctx, result.Status, state.Active.Revision)
+	result.CanDeploy = result.CanDeploy && result.Diagnostics.allowsDeploy()
 	return result, nil
 }
 

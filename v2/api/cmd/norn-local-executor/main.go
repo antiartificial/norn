@@ -107,7 +107,9 @@ type daemon struct {
 	checkRoute       func(context.Context, string, string) error
 	operationTimeout time.Duration
 
-	mu sync.Mutex
+	mu       sync.Mutex
+	repairMu sync.RWMutex
+	repair   string
 }
 
 func newDaemon(dir string, rt containerRuntime, route router, failCanaryOnce string) *daemon {
@@ -115,6 +117,7 @@ func newDaemon(dir string, rt containerRuntime, route router, failCanaryOnce str
 		dir: dir, runtime: rt, route: route, failCanaryOnce: failCanaryOnce,
 		runner:        launchexec.Runner{RetirePrevious: true, Dir: dir, App: checkpointApp, Runtime: rt, Route: route},
 		readInventory: readInventory, checkRoute: checkRoute, operationTimeout: requestTimeout,
+		repair: "manual",
 	}
 }
 
@@ -124,6 +127,7 @@ func (d *daemon) handler() http.Handler {
 	mux.HandleFunc("/events", d.serveEvents)
 	mux.HandleFunc("/inventory", d.serveInventory)
 	mux.HandleFunc("/healthz", d.serveHealth)
+	mux.HandleFunc("/diagnostics", d.serveDiagnostics)
 	return mux
 }
 
@@ -374,31 +378,93 @@ func (d *daemon) serveHealth(w http.ResponseWriter, request *http.Request) {
 	defer d.mu.Unlock()
 	ctx, cancel := context.WithTimeout(request.Context(), healthTimeout)
 	defer cancel()
-	state, err := launchcheckpoint.Read(d.dir, checkpointApp)
-	if err != nil || state.Active == (launchcheckpoint.Target{}) || state.Active.Endpoint == "" || state.Active.Worker == "" {
-		writeError(w, http.StatusServiceUnavailable, "active_target_unavailable")
+	result := d.checkHealth(ctx)
+	if result.health != "healthy" {
+		writeError(w, http.StatusServiceUnavailable, result.errorCode)
 		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, result.revision)
+}
+
+type healthResult struct {
+	health    string
+	revision  string
+	errorCode string
+}
+
+type diagnosticsResponse struct {
+	Health    string `json:"health"`
+	CheckedAt string `json:"checkedAt"`
+	Repair    string `json:"repair"`
+	Revision  string `json:"revision"`
+}
+
+// checkHealth must be called while d.mu is held so diagnostics and healthz
+// observe the same checkpoint, route, worker, and fence state.
+func (d *daemon) checkHealth(ctx context.Context) healthResult {
+	state, err := launchcheckpoint.Read(d.dir, checkpointApp)
+	if err != nil {
+		return healthResult{health: "unhealthy", errorCode: "active_target_unavailable"}
+	}
+	if state.Active == (launchcheckpoint.Target{}) {
+		return healthResult{health: "idle", errorCode: "active_target_unavailable"}
+	}
+	result := healthResult{health: "unhealthy", revision: state.Active.Revision, errorCode: "active_target_unavailable"}
+	if state.Active.Endpoint == "" || state.Active.Worker == "" {
+		return result
 	}
 	port, revision := d.route.Active()
 	if port != state.Active.Port || revision != state.Active.Revision || d.checkRoute(ctx, d.route.URL(), state.Active.Revision) != nil {
-		writeError(w, http.StatusServiceUnavailable, "active_route_unavailable")
-		return
+		result.errorCode = "active_route_unavailable"
+		return result
 	}
 	workerRevision, err := d.runtime.ProbeWorker(ctx, state.Active.Worker)
 	if err != nil || workerRevision != state.Active.Revision {
-		writeError(w, http.StatusServiceUnavailable, "active_worker_unavailable")
-		return
+		result.errorCode = "active_worker_unavailable"
+		return result
 	}
 	if rt, ok := d.runtime.(launchcontainer.Runtime); ok && rt.FenceDir != "" {
 		rev, err := rt.ProbeWork(ctx, state.Active.Worker)
 		if err != nil || rev != state.Active.Revision {
-			writeError(w, http.StatusServiceUnavailable, "worker_fenced")
-			return
+			result.errorCode = "worker_fenced"
+			return result
 		}
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, state.Active.Revision)
+	result.health = "healthy"
+	result.errorCode = ""
+	return result
+}
+
+func (d *daemon) serveDiagnostics(w http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	result := healthResult{health: "unknown"}
+	if d.mu.TryLock() {
+		ctx, cancel := context.WithTimeout(request.Context(), healthTimeout)
+		result = d.checkHealth(ctx)
+		cancel()
+		d.mu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, diagnosticsResponse{
+		Health: result.health, CheckedAt: time.Now().UTC().Format(time.RFC3339),
+		Repair: d.repairState(), Revision: result.revision,
+	})
+}
+
+func (d *daemon) repairState() string {
+	d.repairMu.RLock()
+	defer d.repairMu.RUnlock()
+	return d.repair
+}
+
+func (d *daemon) setRepairState(state string) {
+	d.repairMu.Lock()
+	d.repair = state
+	d.repairMu.Unlock()
 }
 
 func checkRoute(ctx context.Context, baseURL, revision string) error {
@@ -634,11 +700,13 @@ func run(ctx context.Context, dir, failCanaryOnce string, autoRepair bool) error
 		_ = os.Remove(socketPath)
 	}()
 	if autoRepair {
+		d.setRepairState("enabled")
 		repairCtx, stop := context.WithCancel(ctx)
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
 			if err := launchrepair.Run(repairCtx, 5*time.Second, requestTimeout, d.repairOnce); err != nil && repairCtx.Err() == nil {
+				d.setRepairState("paused")
 				fmt.Fprintln(os.Stderr, "automatic local repair paused after repeated failures; inspect status and recover explicitly")
 			}
 		}()

@@ -47,6 +47,9 @@ func TestDeploymentHandlerStatusAndExplicitDeploy(t *testing.T) {
 	if len(result.Timeline) != 2 || result.Timeline[0].Stage != "verified" {
 		t.Fatalf("invalid GET timeline: %#v", result.Timeline)
 	}
+	if result.Diagnostics == nil || result.Diagnostics.Health != "healthy" {
+		t.Fatalf("invalid GET diagnostics: %#v", result.Diagnostics)
+	}
 
 	body := `{"action":"deploy","digest":"` + review.Digest + `","revision":"` + review.Scenario.Plan.Intent.Revision + `","artifact":"` + deploymentArtifact + `","target":"local-guest"}`
 	post := deploymentCall(router, review.ID, http.MethodPost, "operator", handler.ScopeAPIWrite, "deploy-1", body)
@@ -166,6 +169,28 @@ func TestDeploymentHandlerRejectsInvalidTimeline(t *testing.T) {
 	}
 }
 
+func TestDeploymentHandlerRejectsInvalidDiagnostics(t *testing.T) {
+	api, review, _, _ := deploymentFixture(t)
+	tests := map[string]deploymentDiagnostics{
+		"health":     {Health: "good", CheckedAt: "2026-12-25T18:00:00Z", Repair: "manual", Alert: "none"},
+		"checked at": {Health: "healthy", CheckedAt: "2026-12-25T12:00:00-06:00", Repair: "manual", Alert: "none"},
+		"repair":     {Health: "healthy", CheckedAt: "2026-12-25T18:00:00Z", Repair: "automatic", Alert: "none"},
+		"alert":      {Health: "healthy", CheckedAt: "2026-12-25T18:00:00Z", Repair: "manual", Alert: "sent"},
+	}
+	for name, diagnostics := range tests {
+		t.Run(name, func(t *testing.T) {
+			router := deploymentRouter(api, func(context.Context, string, launchreview.Review, launchapproval.Receipt, string, string, string) (deploymentResult, error) {
+				result := validDeploymentResult(review, deploymentArtifact)
+				result.Diagnostics = &diagnostics
+				return result, nil
+			})
+			if response := deploymentCall(router, review.ID, http.MethodGet, "operator", handler.ScopeAPIRead, "", ""); response.Code != http.StatusServiceUnavailable {
+				t.Fatalf("invalid diagnostics returned %d: %s", response.Code, response.Body)
+			}
+		})
+	}
+}
+
 func deploymentFixture(t *testing.T) (launchAPI, launchreview.Review, launchapproval.Receipt, string) {
 	t.Helper()
 	cfg, configPath, revision := launchFixture(t)
@@ -261,5 +286,6 @@ func validDeploymentResult(review launchreview.Review, artifact string) deployme
 			{OperationID: "local-operation-1", Stage: "verified", ObservedAt: "2026-12-25T18:00:00Z", Reason: ""},
 			{OperationID: "local-operation-1", Stage: "starting", ObservedAt: "2026-12-25T17:59:00Z", Reason: ""},
 		},
+		Diagnostics: &deploymentDiagnostics{Health: "healthy", CheckedAt: "2026-12-25T18:00:00Z", Repair: "manual", Alert: "none"},
 	}
 }
