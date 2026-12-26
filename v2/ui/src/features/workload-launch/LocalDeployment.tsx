@@ -96,7 +96,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
 
   async function execute(action: LocalDeploymentAction, retryIntent?: DurableIntent) {
     if (!receipt || pendingRef.current || error || (failure && !retryIntent)) return
-    if (!retryIntent && ((action === 'deploy' && (!receipt.canDeploy || isDeployBlocked(receipt))) || (action === 'recover' && !receipt.canRecover))) return
+    if (((action === 'deploy' && (!receipt.canDeploy || isDeployBlocked(receipt))) || (action === 'recover' && !receipt.canRecover))) return
     const before = receipt
     const intent = retryIntent ?? durableIntent(`launch-review:${reviewId}:local-execution:${action}`, {
       reviewId,
@@ -105,7 +105,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
       artifact: receipt.artifact,
       target: receipt.target,
       action,
-      attempt: crypto.randomUUID(),
+      priorOperation: receipt.operationId,
     })
     setConfirming(null)
     pendingRef.current = true
@@ -132,9 +132,17 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
       try {
         const reconciled = await getLocalDeployment({ reviewId, digest, revision })
         setReceipt(reconciled)
+        if (before.artifact !== reconciled.artifact || before.target !== reconciled.target) {
+          setFailure({ kind: 'terminal', message: 'The grant changed. Refresh status and review the new artifact before continuing.' })
+          return
+        }
         if (changedAfterAttempt(before, reconciled)) {
           clearDurableIntent(intent)
           setNotice('The reply was lost, but the execution state was recovered safely without another submission.')
+          return
+        }
+        if (action === 'deploy' ? !reconciled.canDeploy || isDeployBlocked(reconciled) : !reconciled.canRecover) {
+          setFailure({ kind: 'terminal', message: 'The attempt is on hold. Refresh status before continuing.' })
           return
         }
       } catch { /* preserve the original failure and retry key */ }

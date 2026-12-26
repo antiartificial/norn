@@ -48,3 +48,16 @@ clients must show the same active revision and history after reopening.
 Check that revoking the grant denies access. End the lab session, verify that
 the session file is gone and remove only the disposable guest. Retain the
 redacted results and operation IDs.
+
+## Executor version changes
+
+Use a fresh private directory and disposable guest for each rehearsal. The
+current reader accepts previous checkpoints. A write can add attempt identity
+and retiring targets, which the previous strict reader will reject.
+
+To revert the lab binary, stop new submissions and use the current version
+to resolve pending or retiring targets. Verify ownership and save redacted
+evidence before tearing down the disposable guest. Start the older version
+with its own clean fixture. Never remove fields from a checkpoint or attach
+an older reader to a directory written by this version. If recovery cannot
+be verified, keep the guest isolated and preserve state for investigation.

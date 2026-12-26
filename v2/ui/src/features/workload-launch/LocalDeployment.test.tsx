@@ -87,6 +87,39 @@ describe('LocalDeployment', () => {
     expect(new Headers(posts[1][1]?.headers).get('Idempotency-Key')).toBe(new Headers(posts[0][1]?.headers).get('Idempotency-Key'))
   })
 
+  it('reuses the pending key on remount without automatically posting', async () => {
+    const fetch = mockFetch(json(deploymentReceipt()), new TypeError('offline'), json({}, 503),
+      json(deploymentReceipt()), json(deploymentReceipt({ status: 'running', canDeploy: false })))
+    for (let attempt = 0; attempt < 2; attempt++) {
+      render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Deploy to local guest' }))
+      expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(attempt)
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm local deployment' }))
+      if (!attempt) {
+        await screen.findByRole('button', { name: 'Retry same attempt' })
+        cleanup()
+      }
+    }
+    await screen.findByText('running')
+    const posts = fetch.mock.calls.filter(([, init]) => init?.method === 'POST')
+    expect(posts).toHaveLength(2)
+    expect(requestBody(posts[1][1])).toEqual(requestBody(posts[0][1]))
+    const keys = posts.map(([, init]) => new Headers(init?.headers).get('Idempotency-Key'))
+    expect(keys[0]).toBeTruthy()
+    expect(keys[1]).toBe(keys[0])
+  })
+
+  it('withdraws retry if reconciliation reveals a different artifact', async () => {
+    const fetch = mockFetch(json(deploymentReceipt()), new TypeError('offline'),
+      json(deploymentReceipt({ artifact: 'sha256:' + 'b'.repeat(64) })))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Deploy to local guest' }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm local deployment' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('The grant changed')
+    expect(screen.queryByRole('button', { name: 'Retry same attempt' })).not.toBeInTheDocument()
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+  })
+
   it('shows a declared hold without offering a transport retry', async () => {
     mockFetch(json(deploymentReceipt()), json({ error: 'executor hold' }, 409))
     render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
