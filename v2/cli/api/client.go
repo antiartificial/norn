@@ -3311,6 +3311,7 @@ type FleetLifecycleOperation struct {
 	ApprovalChallenge                  *FleetLifecycleApprovalChallenge             `json:"approvalChallenge,omitempty"`
 	ApprovalReviewSelection            *FleetLifecycleApprovalReviewSelection       `json:"approvalReviewSelection,omitempty"`
 	ApprovalReview                     *FleetLifecycleApprovalReview                `json:"approvalReview,omitempty"`
+	ApprovalDenial                     *LifecycleApprovalDenialObservation          `json:"approvalDenial,omitempty"`
 	Inspection                         *FleetExternalRemovalInspection              `json:"inspection,omitempty"`
 	InterruptionInspection             *FleetExternalRemovalInterruptionInspection  `json:"interruptionInspection,omitempty"`
 	InterruptionObservation            *FleetExternalRemovalInterruptionObservation `json:"interruptionObservation,omitempty"`
@@ -3467,6 +3468,7 @@ type FleetLifecycleOperation struct {
 		WorkloadReadiness      string `json:"workloadReadiness"`
 		ReleasesFence          *bool  `json:"releasesFence"`
 	} `json:"scopedTerminalObservation,omitempty"`
+	WorkloadObservation         *FleetLifecycleWorkloadObservation `json:"workloadObservation,omitempty"`
 	ReleasePreflightObservation *struct {
 		VisibleWritableKeyCount       *int   `json:"visibleWritableKeyCount,omitempty"`
 		AttemptID                     string `json:"attemptId"`
@@ -3501,6 +3503,71 @@ type FleetLifecycleOperation struct {
 	} `json:"backendObservation,omitempty"`
 }
 
+// FleetLifecycleWorkloadObservation is historical application evidence. It is
+// not a readiness signal and cannot authorize an effect or release a fence.
+type FleetLifecycleWorkloadObservation struct {
+	SchemaVersion               string `json:"schemaVersion"`
+	OperationID                 string `json:"operationId"`
+	TargetID                    string `json:"targetId"`
+	PlanDigest                  string `json:"planDigest"`
+	PostStateSHA256             string `json:"postStateSha256"`
+	TerminalEvidenceSHA256      string `json:"terminalEvidenceSha256"`
+	ContractSHA256              string `json:"contractSha256"`
+	ObservationSHA256           string `json:"observationSha256"`
+	NonceSHA256                 string `json:"nonceSha256"`
+	ResponseSHA256              string `json:"responseSha256"`
+	ObservedAt                  string `json:"observedAt"`
+	RecordedAt                  string `json:"recordedAt"`
+	ApplicationRequestVerified  *bool  `json:"applicationRequestVerified"`
+	CurrentReadinessEstablished *bool  `json:"currentReadinessEstablished"`
+	AuthorizesApply             *bool  `json:"authorizesApply"`
+	ReleasesFence               *bool  `json:"releasesFence"`
+}
+
+func (o *FleetLifecycleWorkloadObservation) UnmarshalJSON(data []byte) error {
+	required := map[string]bool{
+		"schemaVersion": false, "operationId": false, "targetId": false, "planDigest": false,
+		"postStateSha256": false, "terminalEvidenceSha256": false, "contractSha256": false,
+		"observationSha256": false, "nonceSha256": false, "responseSha256": false,
+		"observedAt": false, "recordedAt": false, "applicationRequestVerified": false,
+		"currentReadinessEstablished": false, "authorizesApply": false, "releasesFence": false,
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('{') {
+		return fmt.Errorf("workload observation must be one JSON object")
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		name, ok := token.(string)
+		seen, allowed := required[name]
+		if !ok || !allowed || seen {
+			return fmt.Errorf("invalid workload observation member %q", name)
+		}
+		required[name] = true
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return err
+		}
+	}
+	if end, err := decoder.Token(); err != nil || end != json.Delim('}') {
+		return fmt.Errorf("unterminated workload observation")
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("workload observation must be one JSON object")
+	}
+	for name, present := range required {
+		if !present {
+			return fmt.Errorf("missing workload observation member %q", name)
+		}
+	}
+	type plain FleetLifecycleWorkloadObservation
+	return json.Unmarshal(data, (*plain)(o))
+}
+
 var lifecycleAttemptIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func validLifecycleAttemptID(value string) bool { return lifecycleAttemptIDPattern.MatchString(value) }
@@ -3524,6 +3591,131 @@ type FleetLifecycleApprovalReview struct {
 	RecordedAt                     string `json:"recordedAt"`
 	RequiresFreshStateVerification *bool  `json:"requiresFreshStateVerification"`
 	AuthorizesApply                *bool  `json:"authorizesApply"`
+}
+
+type LifecycleApprovalDenialEvidence struct {
+	Decision         string `json:"decision"`
+	ChallengeSHA256  string `json:"challengeSha256"`
+	ReviewRunID      uint64 `json:"reviewRunId"`
+	RequestRunID     uint64 `json:"requestRunId"`
+	RepositoryID     uint64 `json:"repositoryId"`
+	EnvironmentID    uint64 `json:"environmentId"`
+	ReviewerID       uint64 `json:"reviewerId"`
+	WorkflowSHA256   string `json:"workflowSha256"`
+	TranscriptSHA256 string `json:"transcriptSha256"`
+	SourceCommit     string `json:"sourceCommit"`
+	ObservedAt       string `json:"observedAt"`
+}
+
+type LifecycleApprovalDenialObservation struct {
+	ContainedAttestation string                          `json:"containedAttestation,omitempty"`
+	SchemaVersion        string                          `json:"schemaVersion"`
+	OperationID          string                          `json:"operationId"`
+	TargetID             string                          `json:"targetId"`
+	Evidence             LifecycleApprovalDenialEvidence `json:"evidence"`
+	RecordedAt           string                          `json:"recordedAt"`
+	AuthorizesApply      bool                            `json:"authorizesApply"`
+	ReleasesFence        bool                            `json:"releasesFence"`
+}
+
+func exactLifecycleJSONObject(data []byte, required, optional map[string]bool, label string) error {
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('{') {
+		return fmt.Errorf("%s must be one JSON object", label)
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		name, ok := token.(string)
+		seen, allowed := required[name]
+		if !allowed {
+			seen, allowed = optional[name]
+		}
+		if !ok || !allowed || seen {
+			return fmt.Errorf("invalid %s member %q", label, name)
+		}
+		if _, requiredMember := required[name]; requiredMember {
+			required[name] = true
+		} else {
+			optional[name] = true
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return err
+		}
+	}
+	if end, err := decoder.Token(); err != nil || end != json.Delim('}') {
+		return fmt.Errorf("unterminated %s", label)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("%s must be one JSON object", label)
+	}
+	for name, present := range required {
+		if !present {
+			return fmt.Errorf("missing %s member %q", label, name)
+		}
+	}
+	return nil
+}
+
+func (e *LifecycleApprovalDenialEvidence) UnmarshalJSON(data []byte) error {
+	required := map[string]bool{
+		"decision": false, "challengeSha256": false, "reviewRunId": false, "requestRunId": false,
+		"repositoryId": false, "environmentId": false, "reviewerId": false, "workflowSha256": false,
+		"transcriptSha256": false, "sourceCommit": false, "observedAt": false,
+	}
+	if err := exactLifecycleJSONObject(data, required, nil, "approval denial evidence"); err != nil {
+		return err
+	}
+	type plain LifecycleApprovalDenialEvidence
+	return json.Unmarshal(data, (*plain)(e))
+}
+
+func (o *LifecycleApprovalDenialObservation) UnmarshalJSON(data []byte) error {
+	required := map[string]bool{
+		"schemaVersion": false, "operationId": false, "targetId": false, "evidence": false,
+		"recordedAt": false, "authorizesApply": false, "releasesFence": false,
+	}
+	optional := map[string]bool{"containedAttestation": false}
+	if err := exactLifecycleJSONObject(data, required, optional, "approval denial observation"); err != nil {
+		return err
+	}
+	type plain LifecycleApprovalDenialObservation
+	if err := json.Unmarshal(data, (*plain)(o)); err != nil {
+		return err
+	}
+	if optional["containedAttestation"] && !validContainedApprovalDenialAttestation(o.ContainedAttestation, o.Evidence) {
+		return fmt.Errorf("invalid contained approval denial attestation")
+	}
+	return nil
+}
+
+// The API verifies the collector signature. The CLI checks the readback
+// envelope for both legacy and target-bound candidate receipts.
+func validContainedApprovalDenialAttestation(value string, evidence LifecycleApprovalDenialEvidence) bool {
+	if len(value) > 220 {
+		return false
+	}
+	parts := strings.Split(value, ".")
+	if len(parts) != 4 || (parts[0] != "v1" && parts[0] != "v2") || len(parts[2]) != 64 || parts[2] == strings.Repeat("0", 64) || len(parts[3]) != 128 ||
+		strings.Trim(parts[2], "0123456789abcdef") != "" || strings.Trim(parts[3], "0123456789abcdef") != "" {
+		return false
+	}
+	requestID, err := strconv.ParseUint(parts[1], 10, 53)
+	return err == nil && requestID != 0 && strconv.FormatUint(requestID, 10) == parts[1] && requestID == evidence.RequestRunID && requestID != evidence.ReviewRunID
+}
+
+func validContainedApprovalDenialTarget(challenge *FleetLifecycleApprovalChallenge) bool {
+	if challenge == nil || challenge.Binding.Target.Provider != "none" || challenge.Binding.Target.ProviderAccount != "isolated-loopback" {
+		return false
+	}
+	const prefix = "contained://qualification/"
+	backendID := strings.TrimPrefix(challenge.Binding.Target.StateBackend, prefix)
+	return backendID != challenge.Binding.Target.StateBackend && validLifecycleAttemptID(backendID) &&
+		backendID[14] == '4' && strings.ContainsRune("89ab", rune(backendID[19])) && backendID != challenge.Binding.OperationID
 }
 
 func validLifecycleApprovalReviewSelection(s *FleetLifecycleApprovalReviewSelection, id, challenge string) bool {
@@ -3797,6 +3989,7 @@ type FleetLifecycleExecutionReturned struct {
 }
 
 var lifecycleDispatchSHA = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var lifecycleWorkloadUTC = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$`)
 var lifecycleCanonicalUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type FleetExternalRemovalExecutionRequest struct {
@@ -4147,6 +4340,9 @@ func (c *Client) WithdrawLifecycleExecution(operation FleetLifecycleOperation) (
 }
 
 func validLifecycleEvidence(result FleetLifecycleOperation) bool {
+	if !validLifecycleWorkloadObservation(result) {
+		return false
+	}
 	if p := result.Progress; p != nil {
 		validCode, _ := regexp.MatchString(`^[a-z][a-z0-9_]{0,63}$`, p.Code)
 		if p.SchemaVersion != "norn.fleet-lifecycle-progress/v1" || !validCode || p.Message == "" || len(p.Message) > 512 || p.AuthorizesApply == nil || *p.AuthorizesApply || p.ReleasesFence == nil || *p.ReleasesFence {
@@ -4449,6 +4645,9 @@ func validLifecycleEvidence(result FleetLifecycleOperation) bool {
 			return false
 		}
 	}
+	if !validLifecycleApprovalDenial(result) {
+		return false
+	}
 	if v := result.LifecycleInterruptionInspection; v != nil {
 		if result.Action == "reconcile_external_removal" || result.AdmissionObservation == nil || !validInterruptionInspection(v, result.ID, result.TargetID, "norn.reviewed-lifecycle-interruption-inspection-") || v.Request.WriterGeneration != result.AdmissionObservation.WriterGeneration || (v.Status == "observed") != (result.LifecycleInterruptionObservation != nil) {
 			return false
@@ -4519,6 +4718,77 @@ func validLifecycleEvidence(result FleetLifecycleOperation) bool {
 	default:
 		return false
 	}
+}
+
+func validLifecycleApprovalDenial(result FleetLifecycleOperation) bool {
+	denial := result.ApprovalDenial
+	if denial == nil {
+		return true
+	}
+	selection := result.ApprovalReviewSelection
+	challenge := result.ApprovalChallenge
+	e := denial.Evidence
+	if challenge == nil {
+		return false
+	}
+	target := challenge.Binding.Target
+	contained := target.Provider == "none" || strings.HasPrefix(target.StateBackend, "contained:")
+	if contained != (denial.ContainedAttestation != "") {
+		return false
+	}
+	if contained && (!validContainedApprovalDenialTarget(challenge) ||
+		result.TargetID == "" || strings.ContainsAny(result.TargetID, "\r\n") ||
+		challenge.Binding.TargetID != result.TargetID || challenge.Binding.OperationID != result.ID ||
+		selection == nil || selection.TargetID != result.TargetID || selection.OperationID != result.ID ||
+		!validContainedApprovalDenialAttestation(denial.ContainedAttestation, e)) {
+		return false
+	}
+	if result.Action == "reconcile_external_removal" || result.Phase != "planned" || selection == nil ||
+		result.ApprovalReview != nil || result.ExecutionRequest != nil || result.AdmissionObservation != nil || result.EffectStart != nil ||
+		denial.SchemaVersion != "norn.fleet-lifecycle-approval-denial/v1" || denial.OperationID != result.ID || denial.TargetID != result.TargetID ||
+		e.Decision != "deny" || e.ChallengeSHA256 != selection.ChallengeSHA256 || e.ChallengeSHA256 != challenge.BindingSHA256 ||
+		e.ReviewRunID != selection.ReviewRunID || e.ReviewRunID == 0 || e.ReviewRunID > 1<<53-1 ||
+		e.RequestRunID == 0 || e.RequestRunID > 1<<53-1 || e.RequestRunID == e.ReviewRunID ||
+		e.RepositoryID != 1344250967 || e.EnvironmentID != 24542354162 || e.ReviewerID != 3674118 ||
+		e.WorkflowSHA256 != "95971883e5e1904ae6ed00077b279d4e8c08a881a0fbfb785f9242fe45748ad7" ||
+		!lifecycleDispatchSHA.MatchString(e.TranscriptSHA256) || e.SourceCommit == "" || e.SourceCommit != result.SourceCommit ||
+		denial.AuthorizesApply || denial.ReleasesFence {
+		return false
+	}
+	if !lifecycleWorkloadUTC.MatchString(e.ObservedAt) || !lifecycleWorkloadUTC.MatchString(denial.RecordedAt) {
+		return false
+	}
+	observedAt, observedErr := time.Parse(time.RFC3339Nano, e.ObservedAt)
+	recordedAt, recordedErr := time.Parse(time.RFC3339Nano, denial.RecordedAt)
+	delta := recordedAt.Sub(observedAt)
+	return observedErr == nil && recordedErr == nil && delta >= -30*time.Second && delta <= 2*time.Minute
+}
+
+func validLifecycleWorkloadObservation(result FleetLifecycleOperation) bool {
+	o := result.WorkloadObservation
+	if o == nil {
+		return true
+	}
+	terminal := result.ScopedTerminalObservation
+	if (result.Action != "install" && result.Action != "change") || result.EffectStart == nil || result.EffectStart.Status != "scope_verified" || result.Plan == nil || terminal == nil || terminal.WorkloadReadiness != "not_checked" ||
+		o.SchemaVersion != "norn.fleet-lifecycle-workload-observation/v1" || o.OperationID != result.ID || o.TargetID != result.TargetID ||
+		o.PlanDigest != result.Plan.Digest || o.PostStateSHA256 != terminal.PostStateSHA256 || o.TerminalEvidenceSHA256 != terminal.TerminalEvidenceSHA256 ||
+		o.ApplicationRequestVerified == nil || !*o.ApplicationRequestVerified || o.CurrentReadinessEstablished == nil || *o.CurrentReadinessEstablished ||
+		o.AuthorizesApply == nil || *o.AuthorizesApply || o.ReleasesFence == nil || *o.ReleasesFence {
+		return false
+	}
+	for _, value := range []string{o.PlanDigest, o.PostStateSHA256, o.TerminalEvidenceSHA256, o.ContractSHA256, o.ObservationSHA256, o.NonceSHA256, o.ResponseSHA256} {
+		if !lifecycleDispatchSHA.MatchString(value) {
+			return false
+		}
+	}
+	if !lifecycleWorkloadUTC.MatchString(o.ObservedAt) || !lifecycleWorkloadUTC.MatchString(o.RecordedAt) || !lifecycleWorkloadUTC.MatchString(terminal.RecordedAt) {
+		return false
+	}
+	observedAt, observedErr := time.Parse(time.RFC3339Nano, o.ObservedAt)
+	recordedAt, recordedErr := time.Parse(time.RFC3339Nano, o.RecordedAt)
+	terminalAt, terminalErr := time.Parse(time.RFC3339Nano, terminal.RecordedAt)
+	return observedErr == nil && recordedErr == nil && terminalErr == nil && !observedAt.Before(terminalAt) && !observedAt.After(recordedAt) && recordedAt.Sub(observedAt) <= 2*time.Minute
 }
 
 func lifecycleReviewScalar(raw string) bool {
@@ -4850,6 +5120,36 @@ func (c *Client) FleetLifecycleDirectory(cursor string) (*FleetLifecycleDirector
 		seen[item.ID] = true
 	}
 	return &result, nil
+}
+
+// A JSON null would otherwise decode as a missing optional pointer. Historical
+// records may omit these observations, but a present member must carry evidence.
+func (o *FleetLifecycleOperation) UnmarshalJSON(data []byte) error {
+	type plain FleetLifecycleOperation
+	var wire struct {
+		plain
+		WorkloadRaw json.RawMessage `json:"workloadObservation"`
+		DenialRaw   json.RawMessage `json:"approvalDenial"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.WorkloadRaw != nil {
+		var observation FleetLifecycleWorkloadObservation
+		if err := json.Unmarshal(wire.WorkloadRaw, &observation); err != nil {
+			return err
+		}
+		wire.plain.WorkloadObservation = &observation
+	}
+	if wire.DenialRaw != nil {
+		var denial LifecycleApprovalDenialObservation
+		if err := json.Unmarshal(wire.DenialRaw, &denial); err != nil {
+			return err
+		}
+		wire.plain.ApprovalDenial = &denial
+	}
+	*o = FleetLifecycleOperation(wire.plain)
+	return nil
 }
 
 func (c *Client) FleetLifecycleOperation(id string) (*FleetLifecycleOperation, error) {

@@ -7,6 +7,7 @@ import (
 	"norn/v2/api/etcdstore"
 	"norn/v2/api/githubapp"
 	"norn/v2/api/handler"
+	"norn/v2/api/internal/containedreview"
 	"norn/v2/api/store"
 )
 
@@ -84,11 +85,16 @@ func registerEtcdFleetTargetRoutes(router chi.Router, cfg *config.Config, identi
 		router.With(targetRegister).Post("/api/v1/fleet/lifecycle/operations/{operationID}/plan-verification/retry", handler.FleetLifecyclePlanVerificationRetry(operations))
 		if cfg.FleetLifecycleApprovalChallengeEnabled {
 			router.With(targetRegister).Post("/api/v1/fleet/lifecycle/operations/{operationID}/approval-challenge", handler.FleetLifecycleApprovalChallenge(operations))
+
 			if cfg.FleetLifecycleApprovalReviewVerifierEnabled {
 				router.With(targetRead).Get("/api/v1/fleet/lifecycle/operations/{operationID}/reviewed-reservation", handler.FleetLifecycleReviewedReservationRead(operations))
 				router.With(targetRegister).Post("/api/v1/fleet/lifecycle/operations/{operationID}/approval-review-selection", handler.FleetLifecycleApprovalReviewSelection(operations))
 				reviewer := etcdManagedTokenAuth(cfg, identities, handler.ScopeFleetLifecycleApprovalReviewVerify)
 				router.With(reviewer).Get("/api/v1/fleet/lifecycle/approval-review-queue", handler.FleetLifecycleApprovalReviewQueue(operations))
+				denialPath := "/api/v1/fleet/lifecycle/operations/{operationID}/approval-denial"
+				denial := handler.FleetLifecycleApprovalDenial(operations)
+				router.With(reviewer).Post(denialPath, denial)
+				router.With(reviewer).Get(denialPath, denial)
 				reviewPath := "/api/v1/fleet/lifecycle/operations/{operationID}/approval-review"
 				router.With(reviewer).Post(reviewPath, handler.FleetLifecycleApprovalReview(operations))
 				router.With(reviewer).Get(reviewPath, handler.FleetLifecycleApprovalReview(operations))
@@ -127,6 +133,13 @@ func registerEtcdFleetTargetRoutes(router chi.Router, cfg *config.Config, identi
 						router.With(terminalVerifier).Get("/api/v1/fleet/lifecycle/operations/{operationID}/reviewed-start-for-terminal", handler.FleetLifecycleTerminalStartRead(operations))
 						router.With(terminalVerifier).Get(terminalPath, handler.FleetLifecycleScopedTerminal(operations))
 						router.With(terminalVerifier).Post(terminalPath, handler.FleetLifecycleScopedTerminal(operations))
+						if cfg.FleetLifecycleWorkloadPinsValid() {
+							workloadVerifier := etcdManagedTokenAuth(cfg, identities, handler.ScopeFleetLifecycleWorkloadVerify)
+							workloadPath := "/api/v1/fleet/lifecycle/operations/{operationID}/workload-observation"
+							workloadHandler := handler.FleetLifecycleWorkloadObservation(operations, cfg.FleetLifecycleWorkloadTargetID, cfg.FleetLifecycleWorkloadContractSHA256)
+							router.With(workloadVerifier).Get(workloadPath, workloadHandler)
+							router.With(workloadVerifier).Post(workloadPath, workloadHandler)
+						}
 					}
 				}
 			}
@@ -144,4 +157,30 @@ func registerEtcdFleetTargetRoutes(router chi.Router, cfg *config.Config, identi
 	}
 	router.With(targetRead).Get("/api/v1/fleet/targets/{targetID}/fence", fleetTargets.Fence)
 	router.With(targetAdmin).Post("/api/v1/fleet/targets/{targetID}/fence/release", fleetTargets.Release)
+}
+
+func registerContainedReviewRoutes(router chi.Router, cfg *config.Config, identities store.IdentityStore, operations *etcdstore.V3OperationStore) {
+	if cfg == nil || !cfg.EnvironmentExplicit || cfg.Environment != "development" || !cfg.FleetLifecyclePlanVerifierEnabled || !cfg.FleetLifecycleApprovalChallengeEnabled {
+		return
+	}
+	targetRead := etcdManagedTokenAuth(cfg, identities, handler.ScopeAPIRead)
+	targetRegister := etcdManagedTokenAuth(cfg, identities, handler.ScopePlatformOperate)
+	if cfg.Profile == "development" && cfg.FleetContainedReviewVerifierEnabled && containedreview.ValidPin(cfg.FleetContainedReviewPublicKey) {
+		scoped := operations.WithContainedReviewPin(cfg.FleetContainedReviewPublicKey)
+		verifier := etcdManagedTokenAuth(cfg, identities, handler.ScopeFleetContainedReviewVerify)
+		const prefix = "/api/v1/fleet/lifecycle/contained"
+		router.With(verifier).Get(prefix+"/approval-review-queue", handler.FleetContainedReviewQueue(scoped))
+		const base = prefix + "/operations/{operationID}"
+		router.With(targetRead).Get(base+"/start-history", handler.FleetContainedStartHistory(scoped))
+		router.With(targetRegister).Post(base+"/approval-review-selection", handler.FleetContainedReviewSelection(scoped))
+		approval := handler.FleetContainedApprovalReview(scoped)
+		denial := handler.FleetContainedApprovalDenial(scoped)
+		router.With(verifier).Get(base+"/approval-review", approval)
+		router.With(verifier).Get(base+"/approval-review/{runID}", approval)
+		router.With(verifier).Post(base+"/approval-review", approval)
+		router.With(verifier).Get(base+"/approval-denial", denial)
+		router.With(verifier).Post(base+"/publish-approval", handler.FleetContainedPublication(scoped, false))
+		router.With(verifier).Post(base+"/publish-denial", handler.FleetContainedPublication(scoped, true))
+		router.With(verifier).Post(base+"/approval-denial", denial)
+	}
 }

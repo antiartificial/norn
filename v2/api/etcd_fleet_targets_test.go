@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"norn/v2/api/internal/containedreview"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -429,13 +431,30 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	operations, err := etcdstore.NewV3OperationStore(client, prefix, uuid.NewString(), signer)
+	storeAuthority := uuid.NewString()
+	operations, err := etcdstore.NewV3OperationStore(client, prefix, storeAuthority, signer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	const secret = "0123456789abcdef0123456789abcdef"
+	secret := uuid.NewString() + uuid.NewString()
+	// Test credentials must be active in this run's registry, including when
+	// a worker reconnects to the authority after an ambiguous publication.
+	identities := etcdstore.NewAuthStore(client, prefix)
+	registerCredential := func(record *store.AccessToken) (string, error) {
+		if err := identities.RecordAccessToken(t.Context(), record); err != nil {
+			return "", err
+		}
+		return handler.SignManagedAccessToken(secret, record)
+	}
 	cfg := &config.Config{APIToken: secret, FleetExternalRemovalVerifierEnabled: true, FleetExternalRemovalExecutionEnabled: true, FleetExternalRemovalExecutionWithdrawalEnabled: true, FleetExternalRemovalStageControllerEnabled: true, FleetExternalRemovalRefreshInputEnabled: true, FleetExternalRemovalTerminalVerifierEnabled: true, FleetExternalRemovalInspectorEnabled: true, FleetExternalRemovalHandoffObservationEnabled: true, FleetExternalRemovalCatalogIntentEnabled: true, FleetExternalRemovalInterruptionInspectorEnabled: true, FleetLifecyclePlanVerifierEnabled: true, FleetLifecyclePlanLauncherEnabled: true, FleetLifecycleApprovalChallengeEnabled: true, FleetLifecycleApprovalReviewVerifierEnabled: true, FleetLifecycleExecutionVerifierEnabled: true, FleetLifecycleExecutionRequestEnabled: true, FleetLifecycleExecutionWithdrawalEnabled: true, FleetLifecycleTerminalVerifierEnabled: true, FleetGitHubRepository: "antiartificial/norn-fleet"}
 	cfg.FleetLifecycleRequestActorEnabled = true
+	cfg.Profile = "development"
+	cfg.FleetContainedReviewVerifierEnabled = true
+	pub, collector, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.FleetContainedReviewPublicKey = hex.EncodeToString(pub)
 	cfg.FleetLifecycleExecutionClaimRetirementEnabled = true
 	cfg.FleetExternalRemovalMarkerRequestEnabled = true
 	cfg.FleetLifecycleStateReviewDiagnosticEnabled = true
@@ -447,14 +466,19 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 	router.Get("/api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		writeEtcdSourceJSON(w, http.StatusOK, etcdFleetCapabilities(cfg, false))
 	})
-	registerEtcdFleetTargetRoutes(router, cfg, activeManagedIdentity{}, operations, nil)
-	registerEtcdExternalRemovalVerifierRoutes(router, cfg, activeManagedIdentity{}, operations)
-	registerEtcdExternalRemovalExecutionRoutes(router, cfg, activeManagedIdentity{}, operations)
-	registerEtcdExternalRemovalTerminalRoutes(router, cfg, activeManagedIdentity{}, operations)
-	registerEtcdExternalRemovalInspectorRoutes(router, cfg, activeManagedIdentity{}, operations)
-	registerEtcdExternalRemovalMarkerRoutes(router, cfg, activeManagedIdentity{}, operations)
-	registerEtcdExternalRemovalInterruptionInspectorRoutes(router, cfg, activeManagedIdentity{}, operations)
-	registerEtcdLifecycleInterruptionInspectorRoutes(router, cfg, activeManagedIdentity{}, operations)
+	registerEtcdFleetTargetRoutes(router, cfg, identities, operations, nil)
+	localCfg := *cfg
+	localCfg.EnvironmentExplicit = true
+	localCfg.Environment = "development"
+	localCfg.FleetGitHubRepository = ""
+	registerContainedReviewRoutes(router, &localCfg, identities, operations)
+	registerEtcdExternalRemovalVerifierRoutes(router, cfg, identities, operations)
+	registerEtcdExternalRemovalExecutionRoutes(router, cfg, identities, operations)
+	registerEtcdExternalRemovalTerminalRoutes(router, cfg, identities, operations)
+	registerEtcdExternalRemovalInspectorRoutes(router, cfg, identities, operations)
+	registerEtcdExternalRemovalMarkerRoutes(router, cfg, identities, operations)
+	registerEtcdExternalRemovalInterruptionInspectorRoutes(router, cfg, identities, operations)
+	registerEtcdLifecycleInterruptionInspectorRoutes(router, cfg, identities, operations)
 	tokens := map[string]string{}
 	token := func(scopes ...string) string {
 		// One stable token per scope set: the actor is the token ID, so a
@@ -466,7 +490,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		signed, err := handler.SignManagedAccessToken(secret, record)
+		signed, err := registerCredential(record)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -535,7 +559,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		disabledConfig := *cfg
 		disabledConfig.FleetTargetRegistrationActorEnabled = false
 		disabledRouter := chi.NewRouter()
-		registerEtcdFleetTargetRoutes(disabledRouter, &disabledConfig, activeManagedIdentity{}, operations, nil)
+		registerEtcdFleetTargetRoutes(disabledRouter, &disabledConfig, identities, operations, nil)
 		if denied := post(other, false, disabledRouter); denied.Code != http.StatusConflict {
 			t.Fatalf("disabled discovery bypassed target precondition: %d %s", denied.Code, denied.Body)
 		}
@@ -575,7 +599,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		disabledConfig := *cfg
 		disabledConfig.FleetLifecycleRequestActorEnabled = false
 		disabledRouter := chi.NewRouter()
-		registerEtcdFleetTargetRoutes(disabledRouter, &disabledConfig, activeManagedIdentity{}, operations, nil)
+		registerEtcdFleetTargetRoutes(disabledRouter, &disabledConfig, identities, operations, nil)
 		discovery := httptest.NewRecorder()
 		disabledRouter.ServeHTTP(discovery, httptest.NewRequest(http.MethodGet, "/api/v1/fleet/lifecycle/request-actor", nil))
 		if discovery.Code != http.StatusNotFound {
@@ -958,7 +982,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lifecycleInspectorToken, err := handler.SignManagedAccessToken(secret, lifecycleInspectorRecord)
+	lifecycleInspectorToken, err := registerCredential(lifecycleInspectorRecord)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1035,7 +1059,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verifierToken, err := handler.SignManagedAccessToken(secret, verifierRecord)
+	verifierToken, err := registerCredential(verifierRecord)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1093,7 +1117,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launcherToken, err := handler.SignManagedAccessToken(secret, launcherRecord)
+	launcherToken, err := registerCredential(launcherRecord)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1120,7 +1144,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lifecycleVerifier, err := handler.SignManagedAccessToken(secret, lifecycleVerifierRecord)
+	lifecycleVerifier, err := registerCredential(lifecycleVerifierRecord)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1207,7 +1231,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherVerifier, err := handler.SignManagedAccessToken(secret, otherVerifierRecord)
+	otherVerifier, err := registerCredential(otherVerifierRecord)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1284,12 +1308,18 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		if queued := call(http.MethodPost, workerStage, "", token(handler.ScopePlatformOperate), nil); queued.Code != http.StatusCreated {
 			t.Fatalf("worker queue: %d %s", queued.Code, queued.Body)
 		}
+		var denialPosts, containedPosts atomic.Int32
 		var droppedClaim atomic.Value
 		var droppedDiagnosticPosts atomic.Int32
 		var droppedRetirementPosts atomic.Int32
 		droppedClaim.Store("")
 		tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost && r.URL.Path == droppedClaim.Load().(string) {
+				if strings.Contains(r.URL.Path, "/lifecycle/contained/") {
+					containedPosts.Add(1)
+				} else if strings.HasSuffix(r.URL.Path, "/approval-denial") {
+					denialPosts.Add(1)
+				}
 				if strings.HasSuffix(r.URL.Path, "/execution-request/retire-claim") {
 					droppedRetirementPosts.Add(1)
 				}
@@ -1581,10 +1611,197 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		approvalToken, err := handler.SignManagedAccessToken(secret, approvalReviewer)
+		approvalToken, err := registerCredential(approvalReviewer)
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Run("contained_approval_scope", func(t *testing.T) {
+			record, err := handler.NewManagedAccessTokenRecord("fleet-contained-review-verifier:qualification", []string{handler.ScopeFleetContainedReviewVerify}, time.Hour, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dedicated, err := registerCredential(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const prefix = "/api/v1/fleet/lifecycle/contained"
+			const queue = prefix + "/approval-review-queue"
+			for _, wrong := range []string{approvalToken, token(handler.ScopePlatformOperate), lifecycleVerifier} {
+				if got := call(http.MethodGet, queue, "", wrong, nil); got.Code == http.StatusOK {
+					t.Fatal("wrong reviewer listed contained queue")
+				}
+			}
+			if got := call(http.MethodGet, "/api/v1/fleet/lifecycle/approval-review-queue", "", dedicated, nil); got.Code == http.StatusOK {
+				t.Fatal("dedicated credential entered provider queue")
+			}
+			if got := call(http.MethodGet, prefix+"/operations/"+other.ID+"/approval-review", "", dedicated, nil); got.Code != http.StatusForbidden {
+				t.Fatalf("provider scope %d", got.Code)
+			}
+			for _, decision := range []string{"approve", "deny"} {
+				t.Run(decision, func(t *testing.T) {
+					const source = "9b10f7a9eeee9c404ee3855b8937912045431194"
+					target, err := operations.RegisterFleetTarget(t.Context(), fleetlifecycle.TargetIdentity{Provider: "none", ProviderAccount: "isolated-loopback", StateBackend: "contained://qualification/" + uuid.NewString()}, []string{"cluster:contained-review-" + decision}, uuid.NewString())
+					if err != nil {
+						t.Fatal(err)
+					}
+					created := call(http.MethodPost, "/api/v1/fleet/lifecycle/requests", "scope-qualification-"+decision, token(handler.ScopePlatformOperate), map[string]string{"targetId": target.TargetID, "action": "install", "sourceCommit": source})
+					var op struct{ ID string }
+					if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &op) != nil || op.ID == "" {
+						t.Fatalf("contained operation: %d %s", created.Code, created.Body)
+					}
+					ctx := t.Context()
+					if _, _, err = operations.SelectLifecyclePlanRun(ctx, op.ID, 123, "operator"); err != nil {
+						t.Fatal(err)
+					}
+					if _, _, err = operations.RequestLifecyclePlanVerification(ctx, op.ID, "operator"); err != nil {
+						t.Fatal(err)
+					}
+					claim, err := operations.ClaimLifecyclePlanVerification(ctx, op.ID, "verifier")
+					if err != nil {
+						t.Fatal(err)
+					}
+					attempt := claim.Claim.AttemptID
+					body, _ := json.Marshal(map[string]any{"schemaVersion": "norn.fleet-lifecycle-plan-review/v1", "action": "install", "planRunId": 123, "verificationAttemptId": attempt, "outcome": "changes", "resources": []string{}, "databaseAddresses": []string{}, "outputs": []map[string]any{{"name": "proof", "sensitive": false, "beforeJson": "null", "afterJson": `"isolated"`}}})
+					hash := sha256.Sum256(body)
+					plan := operator.Plan{Digest: strings.Repeat("a", 64), Account: target.ProviderAccount, SourceCommit: source, State: operator.StateVersion{Absent: true}, ResourceReviewSHA256: hex.EncodeToString(hash[:]), DatabaseScopeSHA256: "cfec9505e45d088b8b8f14db3d3bd709e99965c6e5fa494edd2c8a646e70bc3c", SourceManifestSHA256: "fbbdb40f39a8d260a03b1c9a69332c3b03955d7c55e10006bb069f902427cb83"}
+					var review operator.LifecyclePlanReview
+					if err = json.Unmarshal(body, &review); err != nil {
+						t.Fatal(err)
+					}
+					review.ReviewSHA256 = plan.ResourceReviewSHA256
+					if _, err = operations.RecordVerifiedLifecyclePlan(ctx, op.ID, 1, plan, review); err != nil {
+						t.Fatal(err)
+					}
+					ch, _, err := operations.RequestLifecycleApprovalChallenge(ctx, op.ID, "operator")
+					if err != nil {
+						t.Fatal(err)
+					}
+					base := prefix + "/operations/" + op.ID
+					selection := map[string]any{"reviewRunId": 456, "replacesReviewRunId": 0}
+					genericSelection := "/api/v1/fleet/lifecycle/operations/" + op.ID + "/approval-review-selection"
+					if got := call(http.MethodPost, genericSelection, "", token(handler.ScopePlatformOperate), selection); got.Code != http.StatusForbidden {
+						t.Fatalf("generic selection crossed isolated boundary: %d", got.Code)
+					}
+					if got := call(http.MethodPost, base+"/approval-review-selection", "", dedicated, selection); got.Code == http.StatusCreated {
+						t.Fatal("verifier selected its own decision")
+					}
+					if got := call(http.MethodPost, base+"/approval-review-selection", "", token(handler.ScopePlatformOperate), selection); got.Code != http.StatusCreated {
+						t.Fatalf("selection %d %s", got.Code, got.Body)
+					}
+					history := base + "/start-history"
+					if got := call(http.MethodGet, history, "", dedicated, nil); got.Code != http.StatusForbidden {
+						t.Fatalf("verifier read start history: %d", got.Code)
+					}
+					if got := call(http.MethodGet, history, "", token(handler.ScopeAPIRead), nil); got.Code != http.StatusNotFound || !strings.Contains(got.Body.String(), "contained_history_not_found") {
+						t.Fatalf("unstarted history: %d %s", got.Code, got.Body)
+					}
+					if got := call(http.MethodGet, queue, "", dedicated, nil); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), op.ID) || strings.Contains(got.Body.String(), other.ID) {
+						t.Fatalf("queue %d %s", got.Code, got.Body)
+					}
+					for _, path := range []string{"/approval-review", "/approval-denial"} {
+						for _, method := range []string{http.MethodGet, http.MethodPost} {
+							reply := call(method, "/api/v1/fleet/lifecycle/operations/"+op.ID+path, "", approvalToken, nil)
+							if reply.Code != http.StatusForbidden || !strings.Contains(reply.Body.String(), "lifecycle_review_target_forbidden") {
+								t.Fatalf("generic reviewer %s %s: %d %s", method, path, reply.Code, reply.Body)
+							}
+						}
+					}
+					fixtureKey := write("contained-verifier-"+decision, []byte(dedicated))
+					cmd := exec.CommandContext(ctx, python, filepath.Join(scripts, "test_contained_api_readback.py"), tlsServer.URL, caFile, hex.EncodeToString(caSHA[:]), readTokenFile, op.ID, fixtureKey, decision)
+					var evidence map[string]any
+					out, err := cmd.CombinedOutput()
+					if err != nil || json.Unmarshal(out, &evidence) != nil || evidence["challengeSha256"] != ch.BindingSHA256 || evidence["reviewerId"] != float64(3674118) {
+						t.Fatalf("contained paired review: %v %s", err, out)
+					}
+					path := base + "/approval-review"
+					if decision == "deny" {
+						path = base + "/approval-denial"
+					}
+					if got := call(http.MethodPost, path, "", dedicated, evidence); got.Code != http.StatusConflict {
+						t.Fatalf("publisher alone submitted decision: %d", got.Code)
+					}
+					sign := func() string {
+						raw, _ := json.Marshal(evidence)
+						if decision == "approve" {
+							var typed etcdstore.LifecycleApprovalReviewEvidence
+							if err := json.Unmarshal(raw, &typed); err != nil {
+								t.Fatal(err)
+							}
+							typed.ObservedAt = typed.ObservedAt.UTC()
+							raw, _ = json.Marshal(typed)
+						} else {
+							var typed etcdstore.LifecycleApprovalDenialEvidence
+							if err := json.Unmarshal(raw, &typed); err != nil {
+								t.Fatal(err)
+							}
+							typed.ObservedAt = typed.ObservedAt.UTC()
+							raw, _ = json.Marshal(typed)
+						}
+						signature := ed25519.Sign(collector, containedreview.Message(op.ID, decision, 455, 456, raw))
+						return "v1.455." + cfg.FleetContainedReviewPublicKey + "." + hex.EncodeToString(signature)
+					}
+					submit := func(proof string) *httptest.ResponseRecorder {
+						raw, _ := json.Marshal(evidence)
+						req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+						req.Header.Set("Authorization", "Bearer "+dedicated)
+						req.Header.Set("X-Norn-Contained-Review", proof)
+						result := httptest.NewRecorder()
+						router.ServeHTTP(result, req)
+						return result
+					}
+					proof := sign()
+					evidence["reviewerId"] = 343804920
+					if got := submit(sign()); got.Code == http.StatusCreated {
+						t.Fatal("signed bot self-approval accepted")
+					}
+					evidence["reviewerId"] = 3674118
+					original := evidence["transcriptSha256"]
+					evidence["transcriptSha256"] = strings.Repeat("f", 64)
+					if got := submit(proof); got.Code != http.StatusConflict {
+						t.Fatalf("altered evidence: %d", got.Code)
+					}
+					evidence["transcriptSha256"] = original
+					servicePython := os.Getenv("NORN_TEST_CONTAINED_PYTHON")
+					if servicePython == "" {
+						servicePython = python
+					}
+					seedFile := write("test-collector-"+decision, collector.Seed())
+					defer os.Remove(seedFile)
+					before := containedPosts.Load()
+					droppedClaim.Store(path)
+					serviceCmd := exec.CommandContext(ctx, servicePython, filepath.Join(scripts, "test_contained_api_service.py"), tlsServer.URL, caFile, hex.EncodeToString(caSHA[:]), readTokenFile, op.ID, fixtureKey, decision, seedFile, cfg.FleetContainedReviewPublicKey, source)
+					body, serviceErr := serviceCmd.CombinedOutput()
+					droppedClaim.Store("")
+					if serviceErr != nil || containedPosts.Load() != before+1 {
+						t.Fatalf("contained readback after lost reply (%d posts): %v %s", containedPosts.Load()-before, serviceErr, body)
+					}
+					var receipt struct {
+						OperationID          string `json:"operationId"`
+						ContainedAttestation string `json:"containedAttestation"`
+						AuthorizesApply      bool   `json:"authorizesApply"`
+					}
+					if json.Unmarshal(body, &receipt) != nil || receipt.OperationID != op.ID || receipt.ContainedAttestation == "" || receipt.AuthorizesApply {
+						t.Fatal("wrong paired receipt")
+					}
+					if got := submit(proof); got.Code != http.StatusConflict {
+						t.Fatalf("duplicate decision %d", got.Code)
+					}
+					if decision == "approve" {
+						path += "/456"
+					}
+					if got := call(http.MethodGet, path, "", dedicated, nil); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), receipt.ContainedAttestation) {
+						t.Fatalf("decision readback %d", got.Code)
+					}
+					t.Log("one publication after independent collection, lost response, two exact readbacks")
+					if got := call(http.MethodGet, queue, "", dedicated, nil); got.Code != http.StatusOK || strings.Contains(got.Body.String(), op.ID) {
+						t.Fatalf("resolved item remained queued: %d %s", got.Code, got.Body)
+					}
+					if _, err := operations.ReadReviewedLifecycleReservation(ctx, op.ID); err == nil {
+						t.Fatal("review created a reservation")
+					}
+				})
+			}
+		})
 		approvalReviewPath := "/api/v1/fleet/lifecycle/operations/" + other.ID + "/approval-review"
 		if denied := call(http.MethodPost, approvalReviewPath, "", lifecycleVerifier, map[string]interface{}{}); denied.Code != http.StatusForbidden {
 			t.Fatalf("plan verifier could publish approval review: %d", denied.Code)
@@ -1606,7 +1823,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		executionToken, err := handler.SignManagedAccessToken(secret, executionRecord)
+		executionToken, err := registerCredential(executionRecord)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1630,7 +1847,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		expiredExecutionToken, err := handler.SignManagedAccessToken(secret, expiredExecutionRecord)
+		expiredExecutionToken, err := registerCredential(expiredExecutionRecord)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1638,7 +1855,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		terminalToken, err := handler.SignManagedAccessToken(secret, lifecycleTerminalRecord)
+		terminalToken, err := registerCredential(lifecycleTerminalRecord)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1757,6 +1974,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 			automatic        bool
 			withdraw         bool
 		}{{operator.Install, false, "", false, false}, {operator.Change, false, "", false, false}, {operator.Refresh, false, "", false, false}, {operator.Teardown, false, "", false, false}, {operator.Install, true, "", false, false},
+			{operator.Install, false, "denied", false, false},
 			{operator.Change, false, "claim", false, false}, {operator.Change, false, "protected-vpc", false, false}, {operator.Change, false, "unknown-vpc", false, false}, {operator.Change, false, "reservation", false, false}, {operator.Change, false, "admission", false, false}, {operator.Change, false, "expired-credential", false, false}, {operator.Change, false, "stale-review", false, false},
 			{operator.Install, false, "", true, false}, {operator.Change, false, "", true, false}, {operator.Refresh, false, "", true, false}, {operator.Teardown, false, "", true, false},
 			{operator.Install, false, "marker", true, false}, {operator.Install, false, "dispatch", true, false}, {operator.Install, false, "return", true, false}, {operator.Install, false, "start", true, false},
@@ -1863,6 +2081,22 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 					reviewResource = map[string]interface{}{"address": "digitalocean_droplet.test", "type": "digitalocean_droplet", "change": "delete", "beforeId": "123"}
 					providerStatus = "absent"
 				}
+				var application struct {
+					Outputs map[string]any
+					Pin     string
+				}
+				probe := filepath.Join(scripts, "test_lifecycle_application_authority_qualification.py")
+				negativeProbe := suffix == "install-automatic"
+				if (suffix == "install" || suffix == "change" || negativeProbe) && os.Getenv("NORN_TEST_LIFECYCLE_APPLICATION") == "1" {
+					setup, err := exec.CommandContext(t.Context(), python, probe, "fixture").CombinedOutput()
+					if err != nil || json.Unmarshal(setup, &application) != nil || application.Pin == "" || application.Outputs == nil {
+						t.Fatalf("application fixture: %v %s", err, setup)
+					}
+					postDoc["outputs"] = application.Outputs
+					if preDoc != nil {
+						preDoc["outputs"] = application.Outputs
+					}
+				}
 				preRaw := []byte("{}")
 				state := operator.StateVersion{Absent: true}
 				if preDoc != nil {
@@ -1893,6 +2127,16 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 					}
 					reviewResource["topologyDetails"] = []interface{}{map[string]interface{}{"field": "size", "beforeJson": beforeSize, "afterJson": afterSize}}
 				}
+				outputChanges := map[string]any{}
+				if application.Pin != "" && action == operator.Install {
+					nodes := application.Outputs["nodes"].(map[string]any)["value"]
+					encodedNodes, err := json.Marshal(nodes)
+					if err != nil {
+						t.Fatal(err)
+					}
+					reviewMap["outputs"] = []any{map[string]any{"name": "nodes", "sensitive": false, "beforeJson": "null", "afterJson": string(encodedNodes)}}
+					outputChanges["nodes"] = map[string]any{"actions": []string{"create"}, "before": nil, "after": nodes}
+				}
 				reviewJSON, err := json.Marshal(reviewMap)
 				if err != nil {
 					t.Fatal(err)
@@ -1912,6 +2156,81 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 					t.Fatalf("review select: %d %s", r.Code, r.Body)
 				}
 				evidence := etcdstore.LifecycleApprovalReviewEvidence{ChallengeSHA256: challenge.BindingSHA256, ReviewRunID: 200, RepositoryID: 7, EnvironmentID: 10, ReviewerID: 9, WorkflowSHA256: "95971883e5e1904ae6ed00077b279d4e8c08a881a0fbfb785f9242fe45748ad7", TranscriptSHA256: strings.Repeat("d", 64), SourceCommit: actionPlan.SourceCommit, ObservedAt: time.Now().UTC()}
+				if tc.lostRequestStage == "denied" {
+					deny := etcdstore.LifecycleApprovalDenialEvidence{
+						Decision: "deny", ChallengeSHA256: challenge.BindingSHA256, ReviewRunID: 200, RequestRunID: 199,
+						RepositoryID: 1344250967, EnvironmentID: 24542354162, ReviewerID: 3674118, WorkflowSHA256: evidence.WorkflowSHA256,
+						TranscriptSHA256: evidence.TranscriptSHA256, SourceCommit: evidence.SourceCommit, ObservedAt: time.Now().UTC(),
+					}
+					path := base + "/approval-denial"
+					if reply := call(http.MethodPost, path, "", token(handler.ScopePlatformOperate), deny); reply.Code != http.StatusForbidden {
+						t.Fatalf("operator wrote denial: %d", reply.Code)
+					}
+					if reply := call(http.MethodPost, base+"/approval-review", "", approvalToken, deny); reply.Code != http.StatusBadRequest {
+						t.Fatalf("denial reached approval path: %d", reply.Code)
+					}
+					if reply := call(http.MethodPost, path, "", approvalToken, evidence); reply.Code != http.StatusBadRequest {
+						t.Fatalf("approval reached denial path: %d", reply.Code)
+					}
+					invalid := deny
+					invalid.RequestRunID = deny.ReviewRunID
+					if reply := call(http.MethodPost, path, "", approvalToken, invalid); reply.Code != http.StatusBadRequest {
+						t.Fatalf("self-paired decision: %d", reply.Code)
+					}
+					droppedClaim.Store(path)
+					ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+					output, err := exec.CommandContext(ctx, python, filepath.Join(scripts, "test_lifecycle_denial_authority_qualification.py"), tlsServer.URL, caFile, hex.EncodeToString(caSHA[:]), readTokenFile, approvalTokenFile, root, op.ID, account).CombinedOutput()
+					cancel()
+					droppedClaim.Store("")
+					var published, readBack etcdstore.LifecycleApprovalDenialObservation
+					if err != nil || denialPosts.Load() != 1 || json.Unmarshal(output, &published) != nil {
+						t.Fatalf("lost denial response recovery (%d posts): %v %s", denialPosts.Load(), err, output)
+					}
+					read := call(http.MethodGet, path, "", approvalToken, nil)
+					if read.Code != http.StatusOK || json.Unmarshal(read.Body.Bytes(), &readBack) != nil || published != readBack {
+						t.Fatal("denial readback differs")
+					}
+					deny.ObservedAt = published.Evidence.ObservedAt
+					deny.TranscriptSHA256 = published.Evidence.TranscriptSHA256
+					for _, step := range []struct {
+						path, auth string
+						input      any
+					}{
+						{base + "/approval-review", approvalToken, evidence},
+						{base + "/approval-review-selection", token(handler.ScopePlatformOperate), map[string]any{"reviewRunId": 201, "replacesReviewRunId": 200}},
+						{base + "/execution-request", token(handler.ScopePlatformOperate), nil},
+					} {
+						reply := call(http.MethodPost, step.path, "", step.auth, step.input)
+						if reply.Code != http.StatusConflict {
+							t.Fatalf("expected conflict for %s after denial: %d %s", step.path, reply.Code, reply.Body)
+						}
+					}
+					denied := call(http.MethodGet, base, "", token(handler.ScopeAPIRead), nil)
+					var current struct {
+						Denial    *etcdstore.LifecycleApprovalDenialObservation `json:"approvalDenial"`
+						Approval  json.RawMessage                               `json:"approvalReview"`
+						Execution json.RawMessage                               `json:"executionRequest"`
+						Progress  struct{ Code string }                         `json:"progress"`
+					}
+					if denied.Code != http.StatusOK || json.Unmarshal(denied.Body.Bytes(), &current) != nil ||
+						current.Denial == nil || current.Denial.Evidence != deny || current.Denial.AuthorizesApply || current.Denial.ReleasesFence ||
+						current.Approval != nil || current.Execution != nil || current.Progress.Code != "approval_denied" {
+						t.Fatalf("unexpected denial projection: %d %s", denied.Code, denied.Body)
+					}
+					if binary := os.Getenv("NORN_TEST_CLI_BIN"); binary != "" {
+						t.Run("cli_reads_denial", func(t *testing.T) {
+							host := httptest.NewServer(router)
+							defer host.Close()
+							command := exec.CommandContext(t.Context(), binary, "--api", host.URL, "fleet", "lifecycle", op.ID)
+							command.Env = []string{"HOME=" + t.TempDir(), "NORN_TOKEN=" + token(handler.ScopeAPIRead)}
+							text, err := command.CombinedOutput()
+							if err != nil || !bytes.Contains(text, []byte("Approval denied")) || bytes.Contains(text, []byte("workflow_dispatch")) {
+								t.Fatalf("CLI denial readback: %v %s", err, text)
+							}
+						})
+					}
+					return
+				}
 				if r := call(http.MethodPost, base+"/approval-review", "", approvalToken, evidence); r.Code != http.StatusCreated {
 					t.Fatalf("review observation: %d %s", r.Code, r.Body)
 				}
@@ -1967,7 +2286,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				document := map[string]interface{}{"format_version": "1.2", "terraform_version": "1.10.6", "errored": false, "complete": true, "resource_changes": []interface{}{map[string]interface{}{"address": "digitalocean_droplet.test", "type": "digitalocean_droplet", "mode": "managed", "change": change}}, "output_changes": map[string]interface{}{}}
+				document := map[string]interface{}{"format_version": "1.2", "terraform_version": "1.10.6", "errored": false, "complete": true, "resource_changes": []interface{}{map[string]interface{}{"address": "digitalocean_droplet.test", "type": "digitalocean_droplet", "mode": "managed", "change": change}}, "output_changes": outputChanges}
 				if tc.lostRequestStage == "protected-vpc" || tc.lostRequestStage == "unknown-vpc" {
 					document["resource_changes"] = []interface{}{map[string]interface{}{"address": "digitalocean_loadbalancer.test", "type": "digitalocean_loadbalancer", "mode": "managed", "change": change}}
 				}
@@ -2021,6 +2340,114 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 					(!stoppedBeforeEffect && lostStart && (!strings.Contains(r.Body.String(), `"status":"outcome_unknown"`) || !strings.Contains(r.Body.String(), `"code":"effect_outcome_unconfirmed"`) || strings.Contains(r.Body.String(), `"scopedTerminalObservation"`))) ||
 					(!stoppedBeforeEffect && !lostStart && (!strings.Contains(r.Body.String(), `"status":"scope_verified"`) || !strings.Contains(r.Body.String(), `"code":"scope_verified"`) || !strings.Contains(r.Body.String(), `"workloadReadiness":"not_checked"`))) {
 					t.Fatalf("terminal or uncertain view: %d %s", r.Code, r.Body)
+				}
+				if application.Pin != "" {
+					name := "workload_mtls_lost_response_and_reopen"
+					mode := "valid"
+					if negativeProbe {
+						name = "workload_untrusted_client_no_retry"
+						mode = "untrusted"
+					}
+					t.Run(name, func(t *testing.T) {
+						pinned := *cfg
+						pinned.FleetLifecycleWorkloadTargetID = target.TargetID
+						pinned.FleetLifecycleWorkloadContractSHA256 = application.Pin
+						signed, verifierID := issueObservationCredential(t, identities, observationIssue{endpoints, prefix, secret, handler.ScopeFleetLifecycleWorkloadVerify})
+						reader, readerID := issueObservationCredential(t, identities, observationIssue{endpoints, prefix, secret, handler.ScopeAPIRead})
+						if readerID == verifierID {
+							t.Fatal("workload identities must be distinct")
+						}
+						routes := chi.NewRouter()
+						registerEtcdFleetTargetRoutes(routes, &pinned, identities, operations, nil)
+						checkObservationCredentials(t, client, prefix, &pinned, routes, base, reader, signed, readerID, verifierID)
+						var posts, reads atomic.Int32
+						server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+							if req.URL.Path == base+"/workload-observation" {
+								if req.Method == http.MethodPost {
+									posts.Add(1)
+									response := httptest.NewRecorder()
+									routes.ServeHTTP(response, req)
+									if response.Code != http.StatusCreated {
+										t.Errorf("publication status %d: %s", response.Code, response.Body)
+									}
+									w.WriteHeader(http.StatusServiceUnavailable)
+									return
+								}
+								reads.Add(1)
+							}
+							routes.ServeHTTP(w, req)
+						}))
+						defer server.Close()
+						cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+						pin := sha256.Sum256(cert)
+						identity, err := json.Marshal(map[string]string{"targetId": target.TargetID, "provider": target.Provider, "providerAccount": target.ProviderAccount, "stateBackend": target.StateBackend})
+						if err != nil {
+							t.Fatal(err)
+						}
+						contextProbe, stopProbe := context.WithTimeout(t.Context(), 45*time.Second)
+						defer stopProbe()
+						out, err := exec.CommandContext(contextProbe, python, probe, server.URL, write("probe-ca.pem", cert), hex.EncodeToString(pin[:]), write("probe-reader-"+suffix, []byte(reader)),
+							write("probe-verifier-"+suffix, []byte(signed)), op.ID, write("probe-target", identity), write("probe-post-state", postRaw), postVersion, t.TempDir(), mode).CombinedOutput()
+						if err != nil {
+							t.Fatalf("application challenge failed: %v (%d diagnostic bytes suppressed)", err, len(out))
+						}
+						if negativeProbe {
+							view := call(http.MethodGet, base, "", reader, nil)
+							if posts.Load() != 0 || reads.Load() != 0 || view.Code != http.StatusOK ||
+								bytes.Contains(view.Body.Bytes(), []byte(`"workloadObservation"`)) ||
+								!bytes.Contains(view.Body.Bytes(), []byte(`"workloadReadiness":"not_checked"`)) {
+								t.Fatal("untrusted application client advanced the operation")
+							}
+							return
+						}
+						if posts.Load() != 1 || reads.Load() != 2 {
+							t.Fatalf("unexpected requests: posts %d reads %d", posts.Load(), reads.Load())
+						}
+						reopened, err := etcdstore.NewV3OperationStore(client, prefix, storeAuthority, signer)
+						if err != nil {
+							t.Fatal(err)
+						}
+						fresh := chi.NewRouter()
+						registerEtcdFleetTargetRoutes(fresh, &pinned, etcdstore.NewAuthStore(client, prefix), reopened, nil)
+						get := func(path, bearer string) *httptest.ResponseRecorder {
+							req := httptest.NewRequest(http.MethodGet, path, nil)
+							req.Header.Set("Authorization", "Bearer "+bearer)
+							response := httptest.NewRecorder()
+							fresh.ServeHTTP(response, req)
+							return response
+						}
+						if denied := get(base+"/workload-observation", terminalToken); denied.Code != http.StatusForbidden {
+							t.Fatalf("terminal verifier read observation: %d", denied.Code)
+						}
+						after := get(base, reader)
+						var projection struct {
+							Terminal    json.RawMessage                         `json:"scopedTerminalObservation"`
+							Observation *etcdstore.LifecycleWorkloadObservation `json:"workloadObservation"`
+						}
+						before := projection
+						if json.Unmarshal(r.Body.Bytes(), &before) != nil || before.Observation != nil || len(before.Terminal) == 0 ||
+							after.Code != http.StatusOK || json.Unmarshal(after.Body.Bytes(), &projection) != nil ||
+							!bytes.Equal(before.Terminal, projection.Terminal) || projection.Observation == nil {
+							t.Fatal("retained operation or terminal changed")
+						}
+						o := projection.Observation
+						if !o.ApplicationRequestVerified || o.CurrentReadinessEstablished || o.ReleasesFence || o.AuthorizesApply || o.OperationID != op.ID || o.ContractSHA256 != application.Pin {
+							t.Fatal("observation binding or authority changed")
+						}
+						checkHistoricalClients(t, fresh, reader, *o)
+						if binary := os.Getenv("NORN_TEST_CLI_BIN"); binary != "" {
+							t.Run("cli_reopens_observation", func(t *testing.T) {
+								host := httptest.NewServer(fresh)
+								defer host.Close()
+								command := exec.CommandContext(t.Context(), binary, "--api", host.URL, "fleet", "lifecycle", op.ID)
+								command.Env = []string{"HOME=" + t.TempDir(), "NORN_TOKEN=" + reader}
+								text, err := command.CombinedOutput()
+								if err != nil || !bytes.Contains(text, []byte(o.ResponseSHA256)) || !bytes.Contains(text, []byte("Current application health and readiness are unknown")) {
+									t.Fatalf("CLI did not show historical response: %v %s", err, text)
+								}
+							})
+						}
+					})
 				}
 				if action == operator.Change && tc.automatic && tc.lostRequestStage == "start" && os.Getenv("NORN_TEST_SHARED_INTERRUPTION") == "1" {
 					t.Run("shared_interruption", func(t *testing.T) {
@@ -2258,7 +2685,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		terminalCredential, err := handler.SignManagedAccessToken(secret, terminalRecord)
+		terminalCredential, err := registerCredential(terminalRecord)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2267,7 +2694,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inspectorCredential, err := handler.SignManagedAccessToken(secret, inspectorRecord)
+		inspectorCredential, err := registerCredential(inspectorRecord)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2908,7 +3335,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	terminalToken, err := handler.SignManagedAccessToken(secret, terminalRecord)
+	terminalToken, err := registerCredential(terminalRecord)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2972,7 +3399,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	interruptionToken, err := handler.SignManagedAccessToken(secret, interruptionInspector)
+	interruptionToken, err := registerCredential(interruptionInspector)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3094,7 +3521,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		reviewerToken, err := handler.SignManagedAccessToken(secret, reviewer)
+		reviewerToken, err := registerCredential(reviewer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3204,7 +3631,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		reviewerToken, err := handler.SignManagedAccessToken(secret, reviewer)
+		reviewerToken, err := registerCredential(reviewer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3316,7 +3743,7 @@ func TestEtcdFleetTargetRoutesEtcd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inspectorToken, err := handler.SignManagedAccessToken(secret, inspectorRecord)
+	inspectorToken, err := registerCredential(inspectorRecord)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3526,6 +3953,44 @@ func TestLifecycleDraftRevisionRequiresEveryGate(t *testing.T) {
 			if containsCapability(caps["features"].([]string), feature) != tc.want {
 				t.Fatalf("config %+v capability %s", tc, feature)
 			}
+		}
+	}
+}
+
+func TestContainedReviewRoutesDefaultOff(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		enabled, plan, challenge bool
+		repo                     string
+		want                     bool
+	}{
+		{"disabled", false, true, true, "antiartificial/norn-fleet", false},
+		{"missing_plan", true, false, true, "antiartificial/norn-fleet", false},
+		{"missing_challenge", true, true, false, "antiartificial/norn-fleet", false},
+		{"wrong_repository", true, true, true, "other/repo", false},
+		{"ordinary_repository_cannot_activate_local_routes", true, true, true, "antiartificial/norn-fleet", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := chi.NewRouter()
+			registerEtcdFleetTargetRoutes(r, &config.Config{Profile: "development", FleetContainedReviewPublicKey: strings.Repeat("a", 64), FleetContainedReviewVerifierEnabled: tc.enabled, FleetLifecyclePlanVerifierEnabled: tc.plan, FleetLifecycleApprovalChallengeEnabled: tc.challenge, FleetGitHubRepository: tc.repo}, nil, nil, nil)
+			for _, path := range []string{"approval-review-queue", "operations/" + uuid.NewString() + "/approval-review", "operations/" + uuid.NewString() + "/approval-denial"} {
+				if r.Match(chi.NewRouteContext(), "GET", "/api/v1/fleet/lifecycle/contained/"+path) != tc.want {
+					t.Fatal(path)
+				}
+			}
+			if r.Match(chi.NewRouteContext(), "GET", "/api/v1/fleet/lifecycle/approval-review-queue") {
+				t.Fatal("provider verifier enabled")
+			}
+		})
+	}
+}
+
+func TestContainedReviewRoutesRequireLocalPin(t *testing.T) {
+	for _, tc := range []struct{ profile, pin string }{{"production", strings.Repeat("a", 64)}, {"staging", strings.Repeat("a", 64)}, {"development", ""}, {"development", strings.Repeat("0", 64)}} {
+		r := chi.NewRouter()
+		registerEtcdFleetTargetRoutes(r, &config.Config{Profile: tc.profile, FleetContainedReviewPublicKey: tc.pin, FleetContainedReviewVerifierEnabled: true, FleetLifecyclePlanVerifierEnabled: true, FleetLifecycleApprovalChallengeEnabled: true, FleetGitHubRepository: "antiartificial/norn-fleet"}, nil, nil, nil)
+		if r.Match(chi.NewRouteContext(), "GET", "/api/v1/fleet/lifecycle/contained/approval-review-queue") {
+			t.Fatal("contained review registered with invalid profile or pin")
 		}
 	}
 }

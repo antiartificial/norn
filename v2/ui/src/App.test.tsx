@@ -157,6 +157,31 @@ describe('App shell routing', () => {
     vi.restoreAllMocks()
   })
 
+  it.each([401, 403, 503, 0])('keeps the general shell closed on capability failure %s', async status => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => {
+      calls.push(url)
+      if (!status) throw new TypeError('offline')
+      return new Response('{}', {status})
+    })
+    try {
+      setMemoryAccessToken('expired-test-session')
+      renderApp('/fleet')
+      await screen.findByRole('heading', {name:/Authority unavailable|Open local lifecycle review/})
+      expect(document.querySelector('.norn-shell')).toBeNull()
+      expect(calls).toHaveLength(1)
+      expect(calls[0]).toMatch(/\/api\/v1\/capabilities$/)
+      const clear = screen.queryByRole('button',{name:'Clear local session'})
+      if (clear) {
+        fireEvent.click(clear)
+        await screen.findByRole('heading',{name:'Authority unavailable'})
+        expect(screen.queryByRole('button',{name:'Clear local session'})).toBeNull()
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('persists sidebar collapse and highlights the active route', async () => {
     const { calls } = installFetch()
     renderApp('/apps')
@@ -612,7 +637,7 @@ describe('App shell routing', () => {
   it('keeps lifecycle inspection available when fleet inventory cannot be read', async () => {
     const id = '01234567-89ab-4cde-8123-456789abcdef'
     installFetch({
-      '/api/v1/capabilities': json({ protocolVersion: 1, serverVersion: 'test', features: ['fleet-v1', 'fleet-inventory', 'durable-fleet-capacity-plans', 'fleet-lifecycle-read-v1'], endpoints: {fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}'} }),
+      '/api/v1/capabilities': json({ protocolVersion: 1, serverVersion: 'test', features: ['fleet-v1', 'fleet-inventory', 'durable-fleet-capacity-plans', 'fleet-lifecycle-read-v1'], auth:{scopes:['api:read'],principal:{authenticated:true,subject:'reader',scopes:['api:read']}}, endpoints: {fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}'} }),
       '/api/v1/fleet/node-pools': json({ error: 'inventory unavailable' }, 503),
       [`/api/v1/fleet/lifecycle/operations/${id}`]: json({ schemaVersion:'norn.fleet-lifecycle-operation/v1', id, targetId:'target', action:'refresh', phase:'uncertain', revision:3, sourceCommit:'source', attemptId:'attempt-1' }),
     })
@@ -637,7 +662,7 @@ describe('App shell routing', () => {
       '/api/v1/capabilities':json({protocolVersion:1,serverVersion:'test',
         features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-lifecycle-read-v1','fleet-lifecycle-request-v1','fleet-external-removal-stage-requests-v1'],
         endpoints:{fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}',fleetLifecycleRequest:request,fleetExternalRemovalStageRequests:stage},
-        auth:{principal:{authenticated:true,subject:'operator',scopes:['api:read','platform:operate']}}}),
+        auth:{scopes:['api:read','platform:operate'],principal:{authenticated:true,subject:'operator',scopes:['api:read','platform:operate']}}}),
       [`/api/v1/fleet/lifecycle/operations/${id}`]:json({schemaVersion:'norn.fleet-lifecycle-operation/v1',id,targetId:'target',action:'reconcile_external_removal',phase:'requested',revision:1,sourceCommit:'source'}),
     })
     renderApp('/fleet')
@@ -677,10 +702,16 @@ describe('App shell routing', () => {
       '/api/v1/capabilities':json({protocolVersion:1,serverVersion:'test',
         features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-lifecycle-read-v1','fleet-lifecycle-topology-draft-v1'],
         endpoints:{fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}',fleetLifecycleTopologyDraft:endpoint},
-        auth:{principal:{authenticated:true,subject:'reader',scopes}}}),
+        auth:{scopes:['api:read','platform:operate'],principal:{authenticated:true,subject:'reader',scopes}}}),
       [`/api/v1/fleet/lifecycle/operations/${id}`]:json({schemaVersion:'norn.fleet-lifecycle-operation/v1',id,targetId:'tgt_db6f430350ca86311259b6d18fad75b5c90099ba06cc08961023039c8e0cc801',action:'change',phase:'requested',revision:1,sourceCommit:'b'.repeat(40)}),
     })
     renderApp('/fleet')
+    if (!scopes.includes('api:read')) {
+      await screen.findByText('Connect norn-fleet')
+      expect(screen.queryByLabelText('Operation ID')).toBeNull()
+      expect(screen.queryByRole('heading',{name:'Topology change draft'})).toBeNull()
+      return
+    }
     fireEvent.change(await screen.findByLabelText('Operation ID'),{target:{value:id}})
     fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
     await screen.findByText(/Request record phase:/)
@@ -696,7 +727,7 @@ describe('App shell routing', () => {
     installFetch({
       '/api/v1/capabilities':json({protocolVersion:1,serverVersion:'test',features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-lifecycle-read-v1','fleet-lifecycle-request-v1','fleet-lifecycle-request-actor-v1','fleet-lifecycle-topology-draft-v1','fleet-lifecycle-topology-draft-request-v1'],
         endpoints:{fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}',fleetLifecycleRequest:'/api/v1/fleet/lifecycle/requests',fleetLifecycleRequestActor:actor,fleetLifecycleTopologyDraft:'/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}',fleetLifecycleTopologyDraftRequest:request},
-        auth:{principal:{authenticated:true,subject:'operator',scopes:['api:read','platform:operate']}}}),
+        auth:{scopes:['api:read','platform:operate'],principal:{authenticated:true,subject:'operator',scopes:['api:read','platform:operate']}}}),
       [`/api/v1/fleet/lifecycle/operations/${id}`]:json({schemaVersion:'norn.fleet-lifecycle-operation/v1',id,targetId:'tgt_db6f430350ca86311259b6d18fad75b5c90099ba06cc08961023039c8e0cc801',action:'change',phase:'requested',revision:1,sourceCommit:'b'.repeat(40)}),
     })
     renderApp('/fleet')

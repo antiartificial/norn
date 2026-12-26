@@ -3,6 +3,7 @@ import { Button, ConfirmDialog } from '../../components/ui/index.ts'
 import { ApiError } from '../../lib/api.ts'
 import { clearDurableIntent, durableIntent, type DurableIntent } from '../../lib/durableIntent.ts'
 import { orderedFindings, orderedWorkloads, requiredChecks } from './model.ts'
+import { LocalDeployment } from './LocalDeployment.tsx'
 import { actOnLaunchReview, createLaunchReview, getLatestLaunchRehearsal, getLaunchInbox, getLaunchReview, getLaunchReviews, getLaunchReviewStatus, runLaunchRehearsal, type LaunchReview, type LaunchReviewAction, type LaunchReviewReceipt, type LaunchReviewRequest, type LaunchReviewSummary, type LaunchReviewSummaryStatus, type RehearsalMode, type RehearsalResult } from './reviewApi.ts'
 import type { Intent, Workload } from './types.ts'
 import './guided-launch.css'
@@ -18,7 +19,7 @@ interface SourceDraft {
 
 const initialSource: SourceDraft = { name: '', source: '', environment: 'local', ref: 'main' }
 
-export function GuidedLaunch({ initialReviewId, initialInbox = false }: { initialReviewId?: string; initialInbox?: boolean }) {
+export function GuidedLaunch({ initialReviewId, initialInbox = false, executorEnabled = false }: { initialReviewId?: string; initialInbox?: boolean; executorEnabled?: boolean }) {
   const [source, setSource] = useState(initialSource)
   const [reviewID, setReviewID] = useState(initialReviewId ?? '')
   const [result, setResult] = useState<LaunchReview | null>(null)
@@ -246,6 +247,7 @@ export function GuidedLaunch({ initialReviewId, initialInbox = false }: { initia
         statusRecoveryError={statusRecoveryError}
         recoveryVersion={recoveryVersion}
         adminTarget={adminTarget}
+        executorEnabled={executorEnabled}
       />
     </div>
   )
@@ -380,9 +382,9 @@ function reviewStatusExplanation(status: LaunchReviewSummaryStatus, inbox: boole
     case 'draft': return 'Saved analysis or workload selection can be resumed.'
     case 'pending': return 'Waiting for a separate administrator to decide.'
     case 'approved': return 'Approved for the explicit local dry-run submission only.'
-    case 'rejected': return 'Rejected; open the review to inspect its durable status.'
-    case 'cancelled': return 'Cancelled terminally; it cannot be submitted.'
-    case 'rehearsed': return 'A local simulation exists; this is not deployed runtime evidence.'
+    case 'rejected': return 'Open the review to inspect the rejection.'
+    case 'cancelled': return 'This review is closed. Create a new review to continue.'
+    case 'rehearsed': return 'Dry run recorded. Open the review to check deployment status.'
     case 'unavailable': return 'The summary cannot currently be resumed.'
   }
 }
@@ -409,7 +411,7 @@ interface FailedApprovalAction {
   message: string
 }
 
-function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, statusRecoveryError, recoveryVersion, adminTarget }: {
+function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, statusRecoveryError, recoveryVersion, adminTarget, executorEnabled }: {
   review: LaunchReview | null
   blockers: number
   recoveredReceipt: LaunchReviewReceipt | null
@@ -417,6 +419,7 @@ function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, 
   statusRecoveryError: string | null
   recoveryVersion: number
   adminTarget: { id: string; version: number } | null
+  executorEnabled: boolean
 }) {
   const [enabled, setEnabled] = useState(Boolean(recoveredReceipt))
   const [receipt, setReceipt] = useState<LaunchReviewReceipt | null>(recoveredReceipt)
@@ -548,9 +551,10 @@ function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, 
     }
   }
 
-  return (
+  const showExecution = executorEnabled && !adminTarget && eligible && receiptMatches && !statusError && receipt?.status === 'rehearsed'
+  const approval = (
     <section className="guided-launch-section" aria-labelledby="guided-approval-title">
-      <div className="guided-launch-step"><span>4</span><div><strong id="guided-approval-title">Local approval rehearsal</strong><p>Opt in to approval and dry-run controls. This only rehearses the reviewed local plan; it never deploys or starts a real runner.</p></div></div>
+      <div className="guided-launch-step"><span>4</span><div><strong id="guided-approval-title">Local approval rehearsal</strong><p>Approval allows one simulation. A dry run never deploys or starts a real runner.</p></div></div>
       <label className="guided-launch-opt-in"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> Enable local rehearsal controls</label>
       {!adminTarget && !eligible && <div className="guided-launch-notice" role="note">A reviewed, ready, blocker-free plan with environment <code>local</code> is required.</div>}
       {statusMissing && !receipt && <div className="guided-launch-notice" role="status">This review has no approval status yet.</div>}
@@ -612,6 +616,13 @@ function ApprovalControls({ review, blockers, recoveredReceipt, statusRecovery, 
       />
     </section>
   )
+  return (<>
+    {showExecution ? <details className="guided-completed-review">
+      <summary>Dry run recorded · Review approval and results</summary>
+      {approval}
+    </details> : approval}
+    {showExecution && review && <LocalDeployment key={review.id + review.digest} reviewId={review.id} digest={review.digest} revision={review.scenario.plan.intent.revision} />}
+  </>)
 }
 
 function operatorActionName(action: LaunchReviewAction): 'request' | 'submit' | 'cancel' {

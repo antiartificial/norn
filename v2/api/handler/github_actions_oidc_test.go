@@ -318,3 +318,33 @@ func TestGitHubActionsReleaseBindingPreventsAppRepositoryCrossProduct(t *testing
 		t.Fatal("legacy independent release allowlists authorized a release identity")
 	}
 }
+
+func TestWorkPilotClaims(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	for _, intent := range []string{"apply", "recover"} {
+		ref := "acme/norn-fleet/.github/workflows/" + intent + ".yml@"
+		h := &Handler{cfg: &config.Config{FleetAuthorityOnly: true, Environment: "staging", FleetGitHubPilotRunID: "pilot123456", FleetGitHubConfigPath: "environments/disposable/fleet/nyc3/cluster.yaml", GitHubActionsAllowedRefs: []string{"refs/heads/main"}, GitHubActionsAllowedEvents: []string{"workflow_dispatch", "workflow_run"}, GitHubActionsFleetAllowedRepository: "acme/norn-fleet@101@202", GitHubActionsFleetAllowedEnvironments: []string{"work-pilot"}, GitHubActionsFleetAllowedIntents: []string{"apply", "recover"}, GitHubActionsFleetAllowedWorkflowRefs: []string{ref + sha}}}
+		c := &githubActionsClaims{Repository: "acme/norn-fleet", RepositoryID: "101", RepositoryOwnerID: "202", Environment: "work-pilot", Ref: "refs/heads/main", RefProtected: "true", EventName: "workflow_dispatch", WorkflowRef: ref + "refs/heads/main", WorkflowSHA: sha}
+		r := githubActionsExchangeRequest{Scope: ScopeFleetOperate, Environment: "staging", Intent: intent}
+		ci, err := h.authorizeGitHubActionsClaims(c, r)
+		if err != nil || ci.GitHubEnvironment != "work-pilot" {
+			t.Fatalf("%s: %v", intent, err)
+		}
+		c.EventName = "workflow_run"
+		if _, err := h.authorizeGitHubActionsClaims(c, r); (err == nil) != (intent == "recover") {
+			t.Fatalf("automatic %s: %v", intent, err)
+		}
+		c.EventName = "workflow_dispatch"
+		wrong := r
+		wrong.Intent = map[string]string{"apply": "recover", "recover": "apply"}[intent]
+		if _, err := h.authorizeGitHubActionsClaims(c, wrong); err == nil {
+			t.Fatal("mismatched intent accepted")
+		}
+		for _, env := range []string{"staging", "work-staging", "production"} {
+			c.Environment = env
+			if _, err := h.authorizeGitHubActionsClaims(c, r); err == nil {
+				t.Fatalf("accepted %s", env)
+			}
+		}
+	}
+}

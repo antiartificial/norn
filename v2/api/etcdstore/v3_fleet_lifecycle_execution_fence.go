@@ -48,6 +48,15 @@ func (s *V3OperationStore) reviewedLifecycleReservationKey(id string) string {
 // are pinned in the same transaction. A lost response must be resolved by
 // ReadReviewedLifecycleReservation, never by assuming the fence is free.
 func (s *V3OperationStore) ReserveReviewedLifecycleFence(ctx context.Context, id string) (ReviewedLifecycleReservation, error) {
+	return s.reserveReviewedFence(ctx, id, false)
+}
+
+// This private path is never mounted on a generic verifier endpoint.
+func (s *V3OperationStore) reserveContainedFence(ctx context.Context, id string) (ReviewedLifecycleReservation, error) {
+	return s.reserveReviewedFence(ctx, id, true)
+}
+
+func (s *V3OperationStore) reserveReviewedFence(ctx context.Context, id string, contained bool) (ReviewedLifecycleReservation, error) {
 	var zero ReviewedLifecycleReservation
 	if s == nil || uuid.Validate(id) != nil {
 		return zero, operator.ErrInvalid
@@ -64,7 +73,7 @@ func (s *V3OperationStore) ReserveReviewedLifecycleFence(ctx context.Context, id
 	if err != nil {
 		return zero, err
 	}
-	if challenge.Binding.Plan.TeardownOverlaySHA256 != "" {
+	if ordinaryLifecycleExecutionTarget(challenge.Binding.Target) == contained || challenge.Binding.Plan.TeardownOverlaySHA256 != "" {
 		return zero, ErrLifecycleReservationConflict
 	}
 	targetID := challenge.Binding.TargetID
@@ -98,6 +107,9 @@ func (s *V3OperationStore) ReserveReviewedLifecycleFence(ctx context.Context, id
 	}
 	selected, err := s.ReadLifecycleApprovalReviewSelection(ctx, id)
 	if err != nil || selected != selection {
+		return zero, ErrLifecycleReservationConflict
+	}
+	if contained && s.CheckContainedReviewScope(ctx, id) != nil {
 		return zero, ErrLifecycleReservationConflict
 	}
 	current, err := s.ReadLifecycleApprovalReview(ctx, id)

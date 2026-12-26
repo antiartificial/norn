@@ -9,11 +9,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"norn/v2/api/fleet/lifecycle"
 	"norn/v2/api/fleet/operator"
 	"norn/v2/api/store"
 )
@@ -84,6 +86,17 @@ func (s *V3OperationStore) lifecycleRetiredExecutionClaimKey(id string) string {
 	return s.prefix + "/v3/fleet-lifecycle/execution-retired-claims/" + id
 }
 
+// ordinaryLifecycleExecutionTarget excludes provider-free qualification
+// targets from the ordinary executor lane. Their inert contained binding is
+// evidence only and must never become an ordinary execution request or claim.
+func ordinaryLifecycleExecutionTarget(target lifecycle.TargetIdentity) bool {
+	if strings.EqualFold(strings.TrimSpace(target.Provider), "none") {
+		return false
+	}
+	backend, err := url.Parse(strings.TrimSpace(target.StateBackend))
+	return err == nil && !strings.EqualFold(backend.Scheme, "contained")
+}
+
 func (s *V3OperationStore) ReadLifecycleExecutionRequest(ctx context.Context, id string) (LifecycleExecutionRequestView, error) {
 	var zero LifecycleExecutionRequestView
 	if s == nil || uuid.Validate(id) != nil {
@@ -123,6 +136,9 @@ func (s *V3OperationStore) ReadLifecycleExecutionRequest(ctx context.Context, id
 	challenge, err := s.ReadLifecycleApprovalChallenge(ctx, id)
 	if err != nil {
 		return zero, err
+	}
+	if !ordinaryLifecycleExecutionTarget(challenge.Binding.Target) {
+		return zero, ErrLifecycleIntentConflict
 	}
 	historical, err := s.ReadLifecycleApprovalReviewRun(ctx, id, req.ReviewRunID)
 	if err != nil {
@@ -308,6 +324,9 @@ func (s *V3OperationStore) RequestLifecycleExecution(ctx context.Context, id, ac
 	challenge, err := s.ReadLifecycleApprovalChallenge(ctx, id)
 	if err != nil {
 		return zero, false, err
+	}
+	if !ordinaryLifecycleExecutionTarget(challenge.Binding.Target) {
+		return zero, false, ErrLifecycleIntentConflict
 	}
 	selection, err := s.ReadLifecycleApprovalReviewSelection(ctx, id)
 	if err != nil {

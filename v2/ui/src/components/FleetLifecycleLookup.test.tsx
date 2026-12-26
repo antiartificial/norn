@@ -5,6 +5,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { FleetLifecycleLookup } from './FleetLifecycleLookup.tsx'
 import { apiFetch } from '../lib/api.ts'
+import { validDenialAttestation } from '../lib/lifecycleDenial.ts'
 import { lifecyclePending } from '../lib/lifecyclePending.ts'
 import { durableIntent } from '../lib/durableIntent.ts'
 
@@ -15,6 +16,99 @@ const stagingTarget = (targetId:string) => ({targetId,provider:'digitalocean',pr
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); localStorage.clear(); session.version = 0 })
 
 describe('lifecycle lookup', () => {
+  it('reads a confirmed contained qualification bot request only on explicit refresh', async () => {
+    vi.stubGlobal('crypto',webcrypto)
+    const id='01234567-89ab-4cde-8123-456789abcdef', targetId='target'
+    const binding={schemaVersion:'norn.fleet-lifecycle-approval-binding/v1',operationId:id,targetId,target:{provider:'none',providerAccount:'isolated-loopback',stateBackend:'contained://qualification/11234567-89ab-4cde-8123-456789abcdef'},action:'install',sourceCommit:'b'.repeat(40),planRunId:123,verificationAttemptId:'21234567-89ab-4cde-8123-456789abcdef',plan:{digest:'plan',account:'isolated-loopback',sourceCommit:'b'.repeat(40),resourceReviewSha256:'review',databaseScopeSha256:'scope',state:{absent:true,lineage:'',serial:0,backendVersion:'',snapshotSha256:''}}}
+    const digest=createHash('sha256').update(JSON.stringify(binding)).digest('hex')
+    const challenge={schemaVersion:'norn.fleet-lifecycle-approval-challenge/v1',binding,bindingJson:JSON.stringify(binding),bindingSha256:digest,requestedBy:'operator',requestedAt:'now',requiresFreshStateVerification:true,approved:false,authorizesApply:false}
+    const record={schemaVersion:'norn.fleet-lifecycle-operation/v1',id,targetId,action:'install',phase:'planned',revision:2,sourceCommit:'b'.repeat(40),approvalChallenge:challenge,plan:binding.plan,
+      planSelection:{schemaVersion:'norn.fleet-lifecycle-plan-selection/v1',operationId:id,targetId,action:'install',sourceCommit:binding.sourceCommit,planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},
+      planVerification:{request:{schemaVersion:'norn.fleet-lifecycle-plan-verification-request/v1',operationId:id,targetId,planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},claim:{schemaVersion:'norn.fleet-lifecycle-plan-verification-claim/v1',operationId:id,planRunId:123,attemptId:binding.verificationAttemptId,generation:1,claimedBy:'verifier',claimedAt:'now',authorizesApply:false},status:'review_recorded',authorizesApply:false},
+      lifecyclePlanReview:{schemaVersion:'norn.fleet-lifecycle-plan-review/v1',reviewSha256:'review',action:'install',planRunId:123,verificationAttemptId:binding.verificationAttemptId,outcome:'no_changes',resources:[],outputs:[],databaseAddresses:[]},
+    }
+    mocked.mockImplementation(async path => path.endsWith('/bot-request') ? {operationId:id,targetId,challengeSha256:digest,requestRunId:123,observedUnixMicros:456,signature:'c'.repeat(128)} : record)
+    render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}})}><FleetLifecycleLookup canReadContainedBotRequest /></QueryClientProvider>)
+    fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:id}});fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    expect(await screen.findByRole('button',{name:'Refresh bot request status'})).toBeInTheDocument()
+    expect(mocked.mock.calls.some(([path])=>path.endsWith('/bot-request'))).toBe(false)
+    fireEvent.click(screen.getByRole('button',{name:'Refresh bot request status'}))
+    expect(await screen.findByText(/waiting for an independent human decision/)).toHaveTextContent('not approval and does not authorize execution')
+    expect(screen.queryByText('c'.repeat(128))).not.toBeInTheDocument()
+    expect(mocked).toHaveBeenCalledWith(`/api/v1/fleet/lifecycle/contained/operations/${id}/bot-request`)
+    expect(mocked.mock.calls.find(([path])=>path.endsWith('/bot-request'))?.[1]).toBeUndefined()
+    expect(screen.queryByLabelText(/run ID/i)).not.toBeInTheDocument()
+  })
+
+  it('rejects malformed contained bot status without false confirmation', async () => {
+    vi.stubGlobal('crypto',webcrypto)
+    const id='01234567-89ab-4cde-8123-456789abcdef', targetId='target'
+    const binding={schemaVersion:'norn.fleet-lifecycle-approval-binding/v1',operationId:id,targetId,target:{provider:'none',providerAccount:'isolated-loopback',stateBackend:'contained://qualification/11234567-89ab-4cde-8123-456789abcdef'},action:'install',sourceCommit:'b'.repeat(40),planRunId:123,verificationAttemptId:'21234567-89ab-4cde-8123-456789abcdef',plan:{digest:'plan',account:'isolated-loopback',sourceCommit:'b'.repeat(40),resourceReviewSha256:'review',databaseScopeSha256:'scope',state:{absent:true,lineage:'',serial:0,backendVersion:'',snapshotSha256:''}}}
+    const digest=createHash('sha256').update(JSON.stringify(binding)).digest('hex')
+    const challenge={schemaVersion:'norn.fleet-lifecycle-approval-challenge/v1',binding,bindingJson:JSON.stringify(binding),bindingSha256:digest,requestedBy:'operator',requestedAt:'now',requiresFreshStateVerification:true,approved:false,authorizesApply:false}
+    mocked.mockImplementation(async path => path.endsWith('/bot-request') ? {operationId:id,targetId,challengeSha256:digest,requestRunId:0,observedUnixMicros:456,signature:'c'.repeat(128)} : {schemaVersion:'norn.fleet-lifecycle-operation/v1',id,targetId,action:'install',phase:'planned',revision:2,sourceCommit:'b'.repeat(40),approvalChallenge:challenge,plan:binding.plan,
+      planSelection:{schemaVersion:'norn.fleet-lifecycle-plan-selection/v1',operationId:id,targetId,action:'install',sourceCommit:binding.sourceCommit,planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},
+      planVerification:{request:{schemaVersion:'norn.fleet-lifecycle-plan-verification-request/v1',operationId:id,targetId,planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},claim:{schemaVersion:'norn.fleet-lifecycle-plan-verification-claim/v1',operationId:id,planRunId:123,attemptId:binding.verificationAttemptId,generation:1,claimedBy:'verifier',claimedAt:'now',authorizesApply:false},status:'review_recorded',authorizesApply:false},
+      lifecyclePlanReview:{schemaVersion:'norn.fleet-lifecycle-plan-review/v1',reviewSha256:'review',action:'install',planRunId:123,verificationAttemptId:binding.verificationAttemptId,outcome:'no_changes',resources:[],outputs:[],databaseAddresses:[]},
+    })
+    render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}})}><FleetLifecycleLookup canReadContainedBotRequest /></QueryClientProvider>)
+    fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:id}});fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Refresh bot request status'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be confirmed for this operation and challenge')
+    expect(screen.queryByText(/waiting for an independent human decision/)).not.toBeInTheDocument()
+  })
+
+  it('reads exact non-authorizing local start history only on manual request', async () => {
+    vi.stubGlobal('crypto',webcrypto)
+    const id='01234567-89ab-4cde-8123-456789abcdef', targetId=`tgt_${'1'.repeat(64)}`, source='b'.repeat(40), planDigest='2'.repeat(64)
+    const plan={digest:planDigest,account:'isolated-loopback',sourceManifestSha256:'6'.repeat(64),sourceCommit:source,resourceReviewSha256:'4'.repeat(64),databaseScopeSha256:'5'.repeat(64),state:{absent:true,lineage:'',serial:0,backendVersion:'',snapshotSha256:''}}
+    const binding={schemaVersion:'norn.fleet-lifecycle-approval-binding/v1',operationId:id,targetId,target:{provider:'none',providerAccount:'isolated-loopback',stateBackend:'contained://qualification/11234567-89ab-4cde-8123-456789abcdef'},action:'install',sourceCommit:source,planRunId:123,verificationAttemptId:'21234567-89ab-4cde-8123-456789abcdef',plan}
+    const challengeSha256=createHash('sha256').update(JSON.stringify(binding)).digest('hex')
+    const record={schemaVersion:'norn.fleet-lifecycle-operation/v1',id,targetId,action:'install',phase:'planned',revision:4,
+      planSelection:{schemaVersion:'norn.fleet-lifecycle-plan-selection/v1',operationId:id,targetId,action:'install',sourceCommit:source,planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},
+      planVerification:{request:{schemaVersion:'norn.fleet-lifecycle-plan-verification-request/v1',operationId:id,targetId,planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},claim:{schemaVersion:'norn.fleet-lifecycle-plan-verification-claim/v1',operationId:id,planRunId:123,attemptId:binding.verificationAttemptId,generation:1,claimedBy:'verifier',claimedAt:'now',authorizesApply:false},status:'review_recorded',authorizesApply:false},
+      lifecyclePlanReview:{schemaVersion:'norn.fleet-lifecycle-plan-review/v1',reviewSha256:plan.resourceReviewSha256,action:'install',planRunId:123,verificationAttemptId:binding.verificationAttemptId,outcome:'no_changes',resources:[],outputs:[],databaseAddresses:[]},
+sourceCommit:source,plan,
+      approvalChallenge:{schemaVersion:'norn.fleet-lifecycle-approval-challenge/v1',binding,bindingJson:JSON.stringify(binding),bindingSha256:challengeSha256,requestedBy:'operator',requestedAt:'2026-12-26T10:00:00Z',requiresFreshStateVerification:true,approved:false,authorizesApply:false},
+      approvalReviewSelection:{schemaVersion:'norn.fleet-lifecycle-approval-review-selection/v1',operationId:id,targetId,challengeSha256,reviewRunId:456,replacesReviewRunId:0,requestedBy:'operator',requestedAt:'2026-12-26T10:01:00Z',authorizesApply:false},
+      approvalReview:{challengeSha256,reviewRunId:456,githubRunUrl:'https://github.com/antiartificial/norn-fleet/actions/runs/456',observedAt:'2026-12-26T10:02:00Z',recordedAt:'2026-12-26T10:03:00Z',requiresFreshStateVerification:true,authorizesApply:false}}
+    const containedBinding={operationId:id,targetId,backend:`contained://${targetId}`,stateBackend:binding.target.stateBackend,sourceCommit:source,planDigest,challengeSha256,reviewRunId:456,fenceGeneration:7,authorityEpoch:8}
+    const attempt={binding:containedBinding,invocationId:'31234567-89ab-4cde-8123-456789abcdef',executorId:'41234567-89ab-4cde-8123-456789abcdef',gatewayGeneration:9,gatewayHolder:'51234567-89ab-4cde-8123-456789abcdef',preflightSha256:'6'.repeat(64),gatewaySha256:'7'.repeat(64),expiresAt:'2026-12-26T10:10:00Z'}
+    const phase=(schemaVersion:string,recordedAt:string,startedAt:string)=>({gateway:{grant:{targetId,operationId:id,generation:9,holder:attempt.gatewayHolder,grantSha256:'8'.repeat(64)},revision:0,admittedAt:'2026-12-26T10:04:00Z',expiresAt:'2026-12-26T10:10:00Z',observedAt:recordedAt,startedAt},grantSha256:'8'.repeat(64),schemaVersion,attempt,bindingSha256:'9'.repeat(64),recordedAt,authorizesApply:false,releasesFence:false})
+    const history={schemaVersion:'norn.contained-lifecycle-start-history/v1',operationId:id,admission:phase('norn.contained-lifecycle-admission/v1','2026-12-26T10:04:01Z','0001-01-01T00:00:00Z'),start:phase('norn.contained-lifecycle-start/v1','2026-12-26T10:04:02Z','0001-01-01T00:00:00Z'),observed:phase('norn.contained-lifecycle-start-observation/v1','2026-12-26T10:04:03Z','2026-12-26T10:04:02Z'),authorizesApply:false,releasesFence:false}
+    mocked.mockImplementation(async path => path.endsWith('/start-history') ? history : record)
+    render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}})}><FleetLifecycleLookup canReadContainedStartHistory /></QueryClientProvider>)
+    fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:id}});fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    const button=await screen.findByRole('button',{name:'Check local start history'})
+    expect(mocked.mock.calls.some(([path])=>path.endsWith('/start-history'))).toBe(false)
+    fireEvent.click(button)
+    expect(await screen.findByText(/Historical-only independent observation/)).toHaveTextContent('does not authorize apply, prove completion, establish workload readiness, or release a fence')
+    expect(mocked).toHaveBeenCalledWith(`/api/v1/fleet/lifecycle/contained/operations/${id}/start-history`)
+    expect(mocked.mock.calls.find(([path])=>path.endsWith('/start-history'))?.[1]).toBeUndefined()
+    containedBinding.stateBackend='contained://qualification/91234567-89ab-4cde-8123-456789abcdef'
+    fireEvent.click(button)
+    expect(await screen.findByText(/Local start history could not be verified/)).toBeInTheDocument()
+    expect(screen.queryByText(/Historical-only independent observation/)).toBeNull()
+  })
+
+  it('rejects start history whose phases do not share the exact attempt', async () => {
+    vi.stubGlobal('crypto',webcrypto)
+    const id='01234567-89ab-4cde-8123-456789abcdef', targetId=`tgt_${'1'.repeat(64)}`, source='b'.repeat(40), planDigest='2'.repeat(64)
+    const plan={digest:planDigest,account:'isolated-loopback',sourceManifestSha256:'6'.repeat(64),sourceCommit:source,resourceReviewSha256:'4'.repeat(64),databaseScopeSha256:'5'.repeat(64),state:{absent:true,lineage:'',serial:0,backendVersion:'',snapshotSha256:''}}
+    const binding={schemaVersion:'norn.fleet-lifecycle-approval-binding/v1',operationId:id,targetId,target:{provider:'none',providerAccount:'isolated-loopback',stateBackend:'contained://qualification/11234567-89ab-4cde-8123-456789abcdef'},action:'install',sourceCommit:source,planRunId:123,verificationAttemptId:'21234567-89ab-4cde-8123-456789abcdef',plan}
+    const challengeSha256=createHash('sha256').update(JSON.stringify(binding)).digest('hex')
+    const record={schemaVersion:'norn.fleet-lifecycle-operation/v1',id,targetId,action:'install',phase:'planned',revision:4,
+      planSelection:{schemaVersion:'norn.fleet-lifecycle-plan-selection/v1',operationId:id,targetId,action:'install',sourceCommit:source,planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},
+      planVerification:{request:{schemaVersion:'norn.fleet-lifecycle-plan-verification-request/v1',operationId:id,targetId,planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},claim:{schemaVersion:'norn.fleet-lifecycle-plan-verification-claim/v1',operationId:id,planRunId:123,attemptId:binding.verificationAttemptId,generation:1,claimedBy:'verifier',claimedAt:'now',authorizesApply:false},status:'review_recorded',authorizesApply:false},
+      lifecyclePlanReview:{schemaVersion:'norn.fleet-lifecycle-plan-review/v1',reviewSha256:plan.resourceReviewSha256,action:'install',planRunId:123,verificationAttemptId:binding.verificationAttemptId,outcome:'no_changes',resources:[],outputs:[],databaseAddresses:[]},
+sourceCommit:source,plan,approvalChallenge:{schemaVersion:'norn.fleet-lifecycle-approval-challenge/v1',binding,bindingJson:JSON.stringify(binding),bindingSha256:challengeSha256,requestedBy:'operator',requestedAt:'now',requiresFreshStateVerification:true,approved:false,authorizesApply:false},approvalReviewSelection:{schemaVersion:'norn.fleet-lifecycle-approval-review-selection/v1',operationId:id,targetId,challengeSha256,reviewRunId:456,replacesReviewRunId:0,requestedBy:'operator',requestedAt:'now',authorizesApply:false},approvalReview:{challengeSha256,reviewRunId:456,githubRunUrl:'https://github.com/antiartificial/norn-fleet/actions/runs/456',observedAt:'now',recordedAt:'now',requiresFreshStateVerification:true,authorizesApply:false}}
+    mocked.mockImplementation(async path => path.endsWith('/start-history') ? {schemaVersion:'norn.contained-lifecycle-start-history/v1',operationId:id,admission:{},start:{},authorizesApply:false,releasesFence:false} : record)
+    render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}})}><FleetLifecycleLookup canReadContainedStartHistory /></QueryClientProvider>)
+    fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:id}});fireEvent.click(screen.getByRole('button',{name:'Open operation'}));fireEvent.click(await screen.findByRole('button',{name:'Check local start history'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be verified for this active reviewed operation')
+    expect(screen.queryByText(/Historical-only independent observation/)).not.toBeInTheDocument()
+  })
+
   it('prepares a separate change request from a confirmed topology draft',async()=>{
     vi.stubGlobal('crypto',webcrypto)
     const id='01234567-89ab-4cde-8123-456789abcdef', draft='11234567-89ab-4cde-8123-456789abcdef'
@@ -577,6 +671,11 @@ describe('lifecycle lookup', () => {
     fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:id}}); fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
     expect(await screen.findByText(/launcher reported a GitHub run; independent verification is still required/)).toBeInTheDocument()
     expect(screen.getByRole('link',{name:'123'})).toHaveAttribute('href','https://github.com/antiartificial/norn-fleet/actions/runs/123')
+    expect(screen.getByLabelText('Protected plan run ID')).toHaveValue('123')
+    expect(mocked.mock.calls.some(([,options])=>options?.method==='POST')).toBe(false)
+    fireEvent.change(screen.getByLabelText('Protected plan run ID'),{target:{value:'456'}})
+    expect(screen.getByLabelText('Protected plan run ID')).toHaveValue('456')
+    expect(mocked.mock.calls.some(([,options])=>options?.method==='POST')).toBe(false)
     expect(screen.queryByRole('link',{name:'GitHub plan workflow'})).not.toBeInTheDocument()
   })
 
@@ -886,6 +985,53 @@ describe('lifecycle lookup', () => {
     expect(await screen.findByText(/verification has not been requested/)).toBeInTheDocument()
     expect(mocked).toHaveBeenCalledWith('/api/v1/fleet/lifecycle/operations/op-1/plan-selection',expect.objectContaining({method:'POST',body:'{"planRunId":123}'}))
   })
+  it('uses contained local planning actions without target guidance or protected-run claims', async () => {
+    const record={schemaVersion:'norn.fleet-lifecycle-operation/v1',id:'op-1',targetId:'target',action:'install',phase:'requested',revision:1,sourceCommit:'source'}
+    const selected={schemaVersion:'norn.fleet-lifecycle-plan-selection/v1',operationId:'op-1',targetId:'target',action:'install',sourceCommit:'source',planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false}
+    const verification={request:{schemaVersion:'norn.fleet-lifecycle-plan-verification-request/v1',operationId:'op-1',targetId:'target',planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},status:'queued',authorizesApply:false}
+    let current: typeof record & {planSelection?:typeof selected;planVerification?:typeof verification}=record
+    mocked.mockImplementation(async (path,options) => {
+      if (path.endsWith('/plan-selection') && options?.method==='POST') { current={...record,planSelection:selected}; return selected }
+      if (path.endsWith('/plan-verification') && options?.method==='POST') { current={...current,planVerification:verification}; return verification }
+      return current
+    })
+    render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}})}><FleetLifecycleLookup canSelectPlan canVerifyPlan canChallenge /></QueryClientProvider>)
+    fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:'op-1'}});fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    fireEvent.change(await screen.findByLabelText('Local run ID'),{target:{value:'9007199254740992'}})
+    fireEvent.click(screen.getByRole('button',{name:'Select local plan run'}))
+    expect(mocked.mock.calls.filter(([path,options])=>path.endsWith('/plan-selection') && options?.method==='POST')).toHaveLength(0)
+    fireEvent.change(screen.getByLabelText('Local run ID'),{target:{value:'123'}})
+    fireEvent.click(screen.getByRole('button',{name:'Select local plan run'}))
+    expect(await screen.findByRole('button',{name:'Request local plan verification'})).toBeInTheDocument()
+    expect(screen.getByText(/irreversible selection records disposable local evidence/)).toHaveTextContent('does not approve, execute, or identify a protected GitHub run')
+    expect(mocked.mock.calls.some(([path])=>path.includes('/fleet/targets/'))).toBe(false)
+    expect(screen.queryAllByRole('link').some(link=>link.getAttribute('href')?.includes('github.com'))).toBe(false)
+    fireEvent.click(screen.getByRole('button',{name:'Request local plan verification'}))
+    expect(await screen.findByText(/Plan verification queued/)).toBeInTheDocument()
+  })
+  it('fails closed before a contained local planning mutation after the session changes', async () => {
+    mocked.mockResolvedValue({schemaVersion:'norn.fleet-lifecycle-operation/v1',id:'op-1',targetId:'target',action:'install',phase:'requested',revision:1,sourceCommit:'source'})
+    render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}})}><FleetLifecycleLookup canSelectPlan canVerifyPlan canChallenge /></QueryClientProvider>)
+    fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:'op-1'}});fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    fireEvent.change(await screen.findByLabelText('Local run ID'),{target:{value:'123'}})
+    session.version++
+    fireEvent.click(screen.getByRole('button',{name:'Select local plan run'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent('selection could not be confirmed')
+    expect(mocked.mock.calls.filter(([,options])=>options?.method==='POST')).toHaveLength(0)
+  })
+  it('labels the contained local challenge as non-authorizing local evidence', async () => {
+    const attempt='11111111-1111-4111-8111-111111111111'
+    const plan={digest:'plan',account:'isolated-loopback',sourceCommit:'a'.repeat(40),resourceReviewSha256:'review',databaseScopeSha256:'scope',state:{absent:true,lineage:'',serial:0,backendVersion:'',snapshotSha256:''}}
+    const record={schemaVersion:'norn.fleet-lifecycle-operation/v1',id:'op-1',targetId:'target',action:'install',phase:'planned',revision:2,sourceCommit:plan.sourceCommit,plan,
+      planSelection:{schemaVersion:'norn.fleet-lifecycle-plan-selection/v1',operationId:'op-1',targetId:'target',action:'install',sourceCommit:plan.sourceCommit,planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},
+      planVerification:{request:{schemaVersion:'norn.fleet-lifecycle-plan-verification-request/v1',operationId:'op-1',targetId:'target',planRunId:123,requestedBy:'operator',requestedAt:'now',authorizesApply:false},claim:{schemaVersion:'norn.fleet-lifecycle-plan-verification-claim/v1',operationId:'op-1',planRunId:123,attemptId:attempt,generation:1,claimedBy:'verifier',claimedAt:'now',authorizesApply:false},status:'review_recorded',authorizesApply:false},
+      lifecyclePlanReview:{schemaVersion:'norn.fleet-lifecycle-plan-review/v1',reviewSha256:'review',action:'install',planRunId:123,verificationAttemptId:attempt,outcome:'no_changes',resources:[],outputs:[],databaseAddresses:[]}}
+    mocked.mockResolvedValue(record)
+    render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><FleetLifecycleLookup canSelectPlan canVerifyPlan canChallenge /></QueryClientProvider>)
+    fireEvent.change(screen.getByLabelText('Operation ID'),{target:{value:'op-1'}});fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    expect(await screen.findByRole('button',{name:'Request local approval challenge'})).toBeInTheDocument()
+    expect(screen.queryByText(/protected GitHub review/)).not.toBeInTheDocument()
+  })
   it.each(['success','lost','unconfirmed'])('withdraws only an unclaimed reviewed execution request (%s)', async outcome => {
     const id='op-1', targetId='target', attempt='22222222-2222-4222-8222-222222222222', source='a'.repeat(40)
     const plan={digest:'plan',account:'account',sourceCommit:source,state:{absent:true,lineage:'',serial:0,backendVersion:'',snapshotSha256:''},resourceReviewSha256:'review',databaseScopeSha256:'scope',sourceManifestSha256:'c'.repeat(64)}
@@ -954,8 +1100,9 @@ describe('lifecycle lookup', () => {
   })
   it.each(['success','lost','unconfirmed'])('prepares an explicitly unapproved handoff (execution response=%s)', async executionOutcome => {
     const attempt='22222222-2222-4222-8222-222222222222'
+    let withProbe=false
     const source='a'.repeat(40),account='17f40050233d1cd4962b44050e82a0dd01f8dff7'
-    const plan={digest:'plan',account,sourceCommit:source,state:{absent:true,lineage:'',serial:0,backendVersion:'',snapshotSha256:''},resourceReviewSha256:'review',databaseScopeSha256:'scope',sourceManifestSha256:'c'.repeat(64)}
+    const plan={digest:'d'.repeat(64),account,sourceCommit:source,state:{absent:true,lineage:'',serial:0,backendVersion:'',snapshotSha256:''},resourceReviewSha256:'review',databaseScopeSha256:'scope',sourceManifestSha256:'c'.repeat(64)}
     const binding={schemaVersion:'norn.fleet-lifecycle-approval-binding/v1',operationId:'op-1',targetId:'target',target:{provider:'digitalocean',providerAccount:account,stateBackend:'s3://norn-work-fleet-state/staging/nyc3/terraform.tfstate'},action:'install',sourceCommit:source,planRunId:123,verificationAttemptId:attempt,plan}
     Object.defineProperty(globalThis.crypto,'subtle',{value:webcrypto.subtle,configurable:true})
     const challenge={schemaVersion:'norn.fleet-lifecycle-approval-challenge/v1',binding,bindingJson:JSON.stringify(binding),bindingSha256:createHash('sha256').update(JSON.stringify(binding)).digest('hex'),requestedBy:'operator',requestedAt:'now',requiresFreshStateVerification:true,approved:false,authorizesApply:false}
@@ -965,7 +1112,7 @@ describe('lifecycle lookup', () => {
     let preflightCode='executor_unavailable'
     const selection={schemaVersion:'norn.fleet-lifecycle-approval-review-selection/v1',operationId:'op-1',targetId:'target',challengeSha256:challenge.bindingSha256,reviewRunId:200,replacesReviewRunId:0,requestedBy:'operator',requestedAt:'now',authorizesApply:false}
     const approvalReview={challengeSha256:challenge.bindingSha256,reviewRunId:200,githubRunUrl:'https://github.com/antiartificial/norn-fleet/actions/runs/200',observedAt:'now',recordedAt:'now',requiresFreshStateVerification:true,authorizesApply:false}
-    const execution={request:{schemaVersion:'norn.fleet-lifecycle-execution-request/v1',operationId:'op-1',targetId:'target',action:'install',planDigest:'plan',challengeSha256:challenge.bindingSha256,reviewRunId:200,requestedBy:'operator',requestedAt:'now',authorizesApply:false},status:'queued',reviewCurrent:true,authorizesApply:false}
+    const execution={request:{schemaVersion:'norn.fleet-lifecycle-execution-request/v1',operationId:'op-1',targetId:'target',action:'install',planDigest:'d'.repeat(64),challengeSha256:challenge.bindingSha256,reviewRunId:200,requestedBy:'operator',requestedAt:'now',authorizesApply:false},status:'queued',reviewCurrent:true,authorizesApply:false}
     mocked.mockImplementation(async (path, options) => {
       if(options?.method==='POST' && path.endsWith('/approval-challenge')){ready=true;return challenge}
       if(options?.method==='POST' && path.endsWith('/approval-review-selection')){expect(options.body).toBe('{"reviewRunId":200,"replacesReviewRunId":0}');selected=true;return selection}
@@ -976,7 +1123,13 @@ describe('lifecycle lookup', () => {
         if(executionOutcome==='lost') throw new Error('inspection response lost')
         return lifecycleInspection
       }
-      return {...record,...(lifecycleInspection?{lifecycleInterruptionInspection:lifecycleInspection}:{}),...(lifecycleObservation?{lifecycleInterruptionObservation:lifecycleObservation}:{}),...(ready?{approvalChallenge:challenge}:{}),...(selected?{approvalReviewSelection:selection}:{}),...(verified?{approvalReview}: {}),...(executionQueued?{executionRequest:executionClaimed?{...execution,status:'dispatch_unconfirmed',claim:{schemaVersion:'norn.fleet-lifecycle-execution-claim/v1',operationId:'op-1',attemptId:'11111111-1111-4111-8111-111111111111',claimedBy:'controller',claimedAt:'now',authorizesApply:false}}:execution}:{}),...(preflightObserved?{executionPreflight:{schemaVersion:'norn.fleet-lifecycle-execution-preflight/v1',operationId:'op-1',targetId:'target',challengeSha256:challenge.bindingSha256,reviewRunId:200,code:preflightCode.startsWith('containment_')?'isolation_unconfirmed':preflightCode.startsWith('load_balancer_vpc_')?'protected_scope_unconfirmed':preflightCode,...((preflightCode.startsWith('containment_') || preflightCode.startsWith('load_balancer_vpc_'))?{detail:preflightCode}:{}),reportedBy:'controller',recordedAt:'now',authorizesApply:false}}:{}),...(reserved?{reservationObservation:{status:'held',observedAt:'now',fenceGeneration:1,authorityEpoch:1,authorizesApply:false}}:{}),...(admitted?{executionDispatch:{schemaVersion:'norn.fleet-lifecycle-execution-dispatch/v1',operationId:'op-1',targetId:'target',attemptId:'11111111-1111-4111-8111-111111111111',planDigest:'plan',bindingSha256:'a'.repeat(64),writerGeneration:1,recordedBy:'controller',recordedAt:'now',deliveryConfirmed:false,authorizesApply:false}}:{}),...(admitted?{admissionObservation:{recordedAt:'now',journalAdmittedAt:'now',journalExpiresAt:'later',observedAt:'now',writerGeneration:1,backendFenceHeldAtObservation:true,expired:false,authorizesApply:false}}:{}),...(started?{terminalDiagnostic:{schemaVersion:'norn.fleet-lifecycle-terminal-diagnostic/v1',operationId:'op-1',targetId:'target',attemptId:'11111111-1111-4111-8111-111111111111',bindingSha256:'a'.repeat(64),writerGeneration:1,code:'verification_unconfirmed',reportedBy:'terminal-verifier',recordedAt:'now',releasesFence:false,authorizesApply:false}}:{}),...(started?{executionReturned:{schemaVersion:'norn.fleet-lifecycle-execution-returned/v1',operationId:'op-1',targetId:'target',attemptId:'11111111-1111-4111-8111-111111111111',planDigest:'plan',bindingSha256:'a'.repeat(64),writerGeneration:1,reportedBy:'controller',recordedAt:'now',scopeVerified:false,workloadReadiness:'not_checked',releasesFence:false,authorizesApply:false}}:{}),...(started?{effectStart:{status:scoped?'scope_verified':'outcome_unknown',recordedAt:'now',fenceGeneration:1,authorityEpoch:1,preflightSha256:'f'.repeat(64)}}:{}),...(scoped?{scopedTerminalObservation:{recordedAt:'now',postLineage:'lineage',postSerial:1,postBackendVersionId:'v2',postStateSha256:'a'.repeat(64),terminalEvidenceSha256:'b'.repeat(64),workloadReadiness:'not_checked',releasesFence:false}}:{})}
+      return {...record,...(lifecycleInspection?{lifecycleInterruptionInspection:lifecycleInspection}:{}),...(lifecycleObservation?{lifecycleInterruptionObservation:lifecycleObservation}:{}),...(ready?{approvalChallenge:challenge}:{}),...(selected?{approvalReviewSelection:selection}:{}),...(verified?{approvalReview}: {}),...(executionQueued?{executionRequest:executionClaimed?{...execution,status:'dispatch_unconfirmed',claim:{schemaVersion:'norn.fleet-lifecycle-execution-claim/v1',operationId:'op-1',attemptId:'11111111-1111-4111-8111-111111111111',claimedBy:'controller',claimedAt:'now',authorizesApply:false}}:execution}:{}),...(preflightObserved?{executionPreflight:{schemaVersion:'norn.fleet-lifecycle-execution-preflight/v1',operationId:'op-1',targetId:'target',challengeSha256:challenge.bindingSha256,reviewRunId:200,code:preflightCode.startsWith('containment_')?'isolation_unconfirmed':preflightCode.startsWith('load_balancer_vpc_')?'protected_scope_unconfirmed':preflightCode,...((preflightCode.startsWith('containment_') || preflightCode.startsWith('load_balancer_vpc_'))?{detail:preflightCode}:{}),reportedBy:'controller',recordedAt:'now',authorizesApply:false}}:{}),...(reserved?{reservationObservation:{status:'held',observedAt:'now',fenceGeneration:1,authorityEpoch:1,authorizesApply:false}}:{}),...(admitted?{executionDispatch:{schemaVersion:'norn.fleet-lifecycle-execution-dispatch/v1',operationId:'op-1',targetId:'target',attemptId:'11111111-1111-4111-8111-111111111111',planDigest:'d'.repeat(64),bindingSha256:'a'.repeat(64),writerGeneration:1,recordedBy:'controller',recordedAt:'now',deliveryConfirmed:false,authorizesApply:false}}:{}),...(admitted?{admissionObservation:{recordedAt:'now',journalAdmittedAt:'now',journalExpiresAt:'later',observedAt:'now',writerGeneration:1,backendFenceHeldAtObservation:true,expired:false,authorizesApply:false}}:{}),...(started?{terminalDiagnostic:{schemaVersion:'norn.fleet-lifecycle-terminal-diagnostic/v1',operationId:'op-1',targetId:'target',attemptId:'11111111-1111-4111-8111-111111111111',bindingSha256:'a'.repeat(64),writerGeneration:1,code:'verification_unconfirmed',reportedBy:'terminal-verifier',recordedAt:'now',releasesFence:false,authorizesApply:false}}:{}),...(started?{executionReturned:{schemaVersion:'norn.fleet-lifecycle-execution-returned/v1',operationId:'op-1',targetId:'target',attemptId:'11111111-1111-4111-8111-111111111111',planDigest:'d'.repeat(64),bindingSha256:'a'.repeat(64),writerGeneration:1,reportedBy:'controller',recordedAt:'now',scopeVerified:false,workloadReadiness:'not_checked',releasesFence:false,authorizesApply:false}}:{}),...(started?{effectStart:{status:scoped?'scope_verified':'outcome_unknown',recordedAt:'now',fenceGeneration:1,authorityEpoch:1,preflightSha256:'f'.repeat(64)}}:{}),...(scoped?{...(withProbe?{workloadObservation:{
+        schemaVersion:'norn.fleet-lifecycle-workload-observation/v1', operationId:'op-1',targetId:'target',planDigest:plan.digest,
+        postStateSha256:'a'.repeat(64),terminalEvidenceSha256:'b'.repeat(64),contractSha256:'c'.repeat(64),
+        observationSha256:'d'.repeat(64),nonceSha256:'e'.repeat(64),responseSha256:'f'.repeat(64),
+        observedAt:'2026-01-01T00:00:01Z',recordedAt:'2026-01-01T00:00:02Z',applicationRequestVerified:true,
+        currentReadinessEstablished:false,authorizesApply:false,releasesFence:false,
+      }}:{}),scopedTerminalObservation:{recordedAt:'2026-01-01T00:00:00Z',postLineage:'lineage',postSerial:1,postBackendVersionId:'v2',postStateSha256:'a'.repeat(64),terminalEvidenceSha256:'b'.repeat(64),workloadReadiness:'not_checked',releasesFence:false}}:{})}
     })
     mocked.mockResolvedValueOnce({...record,phase:'failed'})
     render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><FleetLifecycleLookup canChallenge canRetryPlan canSelectReview canRequestExecution canInspectLifecycleInterruption /></QueryClientProvider>)
@@ -1007,6 +1160,28 @@ describe('lifecycle lookup', () => {
     fireEvent.change(screen.getByLabelText('GitHub review run ID'),{target:{value:'200'}})
     fireEvent.click(screen.getByRole('button',{name:'Select review run'}))
     expect(await screen.findByText(/selected; independent verification is not yet recorded/)).toBeInTheDocument()
+    const denied = {
+      schemaVersion:'norn.fleet-lifecycle-approval-denial/v1',operationId:'op-1',targetId:'target',
+      recordedAt:'2026-12-23T12:00:01Z',authorizesApply:false,releasesFence:false,
+      evidence:{decision:'deny',challengeSha256:challenge.bindingSha256,reviewRunId:200,requestRunId:199,
+        repositoryId:1344250967,environmentId:24542354162,reviewerId:3674118,
+        workflowSha256:'95971883e5e1904ae6ed00077b279d4e8c08a881a0fbfb785f9242fe45748ad7',
+        transcriptSha256:'a'.repeat(64),sourceCommit:source,observedAt:'2026-12-23T12:00:00Z'},
+    }
+    const rejected = {...record,approvalChallenge:challenge,approvalReviewSelection:selection,approvalDenial:denied}
+    mocked.mockResolvedValueOnce({...rejected,approvalDenial:{...denied,containedAttestation:'v2.199.'+'1'.repeat(64)+'.'+'2'.repeat(128)}})
+    fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent('invalid lifecycle evidence')
+    expect(screen.queryByText(/Denied at/)).not.toBeInTheDocument()
+    mocked.mockResolvedValueOnce(rejected)
+    fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    expect(await screen.findByText(/Denied at/)).toHaveTextContent('Execution is blocked')
+    expect(screen.queryByLabelText('GitHub review run ID')).not.toBeInTheDocument()
+    expect(screen.queryByRole('link',{name:'protected GitHub review'})).not.toBeInTheDocument()
+    expect(screen.queryByRole('button',{name:'Request execution'})).not.toBeInTheDocument()
+    mocked.mockResolvedValueOnce({...rejected,approvalReview})
+    fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent('invalid lifecycle evidence')
     verified=true
     fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
     expect(await screen.findByText(/independently verified at now/)).toHaveTextContent('does not authorize execution')
@@ -1087,7 +1262,7 @@ describe('lifecycle lookup', () => {
     expect(await screen.findByText(/Lifecycle interruption inspection.*queued/)).toBeInTheDocument()
     expect(screen.queryByText(/The lifecycle interruption inspection request could not be confirmed/)).not.toBeInTheDocument()
     lifecycleInspection={...lifecycleInspection,status:'observed',claim:{schemaVersion:'norn.reviewed-lifecycle-interruption-inspection-claim/v1',operationId:'op-1',attemptId:lifecycleInspection.request.attemptId,claimedBy:'inspector',claimedAt:'now',authorizesRelease:false}}
-    lifecycleObservation={schemaVersion:'norn.reviewed-lifecycle-interruption-observation/v1',operationId:'op-1',targetId:'target',fenceGeneration:1,authorityEpoch:1,planDigest:'plan',inspectedBy:'inspector',recordedAt:'now',authorizesApply:false,authorizesRetry:false,releasesFence:false,workloadReadiness:'not_checked',evidence:{attemptId:lifecycleInspection.request.attemptId,bindingSha256:'b'.repeat(64),writerGeneration:1,writerHolder:'holder',authorityStartObserved:false,journalStartObserved:false,authorityTerminalObserved:false,journalCompletionObserved:false,observationsConsistent:true,stateRelation:'matches_reviewed_state',observedStateSha256:'',observedBackendVersionId:'',nextAction:'inspect_unconfirmed_start',targetFenceHeld:true,backendFenceHeld:true,observedAt:'now'}}
+    lifecycleObservation={schemaVersion:'norn.reviewed-lifecycle-interruption-observation/v1',operationId:'op-1',targetId:'target',fenceGeneration:1,authorityEpoch:1,planDigest:'d'.repeat(64),inspectedBy:'inspector',recordedAt:'now',authorizesApply:false,authorizesRetry:false,releasesFence:false,workloadReadiness:'not_checked',evidence:{attemptId:lifecycleInspection.request.attemptId,bindingSha256:'b'.repeat(64),writerGeneration:1,writerHolder:'holder',authorityStartObserved:false,journalStartObserved:false,authorityTerminalObserved:false,journalCompletionObserved:false,observationsConsistent:true,stateRelation:'matches_reviewed_state',observedStateSha256:'',observedBackendVersionId:'',nextAction:'inspect_unconfirmed_start',targetFenceHeld:true,backendFenceHeld:true,observedAt:'now'}}
     fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
     expect(await screen.findByText(/Next inspection: inspect the authority and execution journal for a possible start/)).toHaveTextContent('does not authorize a retry')
     lifecycleObservation={...lifecycleObservation,evidence:{...lifecycleObservation.evidence,authorityStartObserved:true,authorityTerminalObserved:true,journalStartObserved:false,observationsConsistent:true,nextAction:'inspect_terminal_and_journal'}}
@@ -1113,6 +1288,11 @@ describe('lifecycle lookup', () => {
     expect((await screen.findByText(/Reviewed state and provider scope verified/)).parentElement).toHaveTextContent('Workload readiness has not been checked')
     expect(screen.queryByText(/Terminal verification could not be confirmed/)).not.toBeInTheDocument()
     expect(screen.queryByText(/effect outcome unknown/i)).not.toBeInTheDocument()
+    withProbe=true
+    fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    expect(await screen.findByText(/The application answered a verified request/)).toHaveTextContent('Current health is unknown')
+    expect(screen.queryByText(/Workload readiness has not been checked/)).not.toBeInTheDocument()
+    withProbe=false
     started=false; reserved=false; admitted=false; scoped=false; executionQueued=false; preflightObserved=false; lifecycleInspection=undefined; lifecycleObservation=undefined
     challenge.bindingSha256='f'.repeat(64)
     selection.challengeSha256=challenge.bindingSha256
@@ -1555,5 +1735,49 @@ describe('lifecycle lookup', () => {
     const posts = mocked.mock.calls.filter(([path]) => path === '/api/v1/fleet/lifecycle/requests')
     expect(posts).toHaveLength(2)
     expect((posts[0][1]?.headers as Record<string, string>)['Idempotency-Key']).toBe((posts[1][1]?.headers as Record<string, string>)['Idempotency-Key'])
+  })
+})
+
+it('hides the old directory immediately while a new session loads', async () => {
+  mocked.mockReset()
+  const id = '01234567-89ab-4cde-8123-456789abcdef'
+  const entry = {id, targetId:'tgt_'+'a'.repeat(64), action:'refresh', createdAt:'2026-12-23T12:00:00Z'}
+  mocked.mockResolvedValueOnce({schemaVersion:'norn.fleet-lifecycle-directory/v1', items:[entry], nextCursor:''})
+    .mockImplementationOnce(() => new Promise<never>(() => {}))
+  const client = new QueryClient()
+  const view = () => <QueryClientProvider client={client}><FleetLifecycleLookup canBrowse /></QueryClientProvider>
+  const {rerender} = render(view())
+  const name = new RegExp(id)
+  expect(await screen.findByRole('button',{name})).toBeVisible()
+  session.version++
+  rerender(view())
+  expect(screen.queryByRole('button',{name})).toBeNull()
+  await waitFor(() => expect(mocked).toHaveBeenCalledTimes(2))
+})
+
+describe('denial attestation scope', () => {
+  const id = '01234567-89ab-4cde-8123-456789abcdef'
+  const backend = '91234567-89ab-4cde-8123-456789abcdef'
+  const target = {provider:'none',providerAccount:'isolated-loopback',stateBackend:'contained://qualification/'+backend}
+  const evidence = {requestRunId:199,reviewRunId:200}
+  const proof = 'v2.199.'+'1'.repeat(64)+'.'+'2'.repeat(128)
+  it('accepts either archived proof version only for a bound contained denial', () => {
+    for (const containedAttestation of [proof,proof.replace('v2','v1')]) {
+      expect(validDenialAttestation(id,target,{evidence,containedAttestation})).toBe(true)
+      expect(validDenialAttestation(id,stagingTarget('target'),{evidence,containedAttestation})).toBe(false)
+    }
+    expect(validDenialAttestation(id,stagingTarget('target'),{evidence})).toBe(true)
+    expect(validDenialAttestation(id,target,{evidence})).toBe(false)
+    expect(validDenialAttestation(backend,target,{evidence,containedAttestation:proof})).toBe(false)
+    for (const edit of [{provider:'other'},{providerAccount:'other'},{stateBackend:target.stateBackend.replace('4cde','5cde')}]) {
+      expect(validDenialAttestation(id,{...target,...edit},{evidence,containedAttestation:proof})).toBe(false)
+    }
+  })
+  it('rejects malformed, noncanonical and mismatched denial proofs', () => {
+    for (const containedAttestation of ['',proof.slice(1),proof.slice(0,-1),proof.replace('v2','v3'),
+      proof.replace('199','0199'),proof.replace('199','198'),proof.replace('1'.repeat(64),'0'.repeat(64)),proof+'\n']) {
+      expect(validDenialAttestation(id,target,{evidence,containedAttestation})).toBe(false)
+    }
+    expect(validDenialAttestation(id,target,{evidence:{...evidence,reviewRunId:199},containedAttestation:proof})).toBe(false)
   })
 })

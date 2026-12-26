@@ -654,6 +654,20 @@ func interruptionGuidance(action string) string {
 	}
 }
 
+func printLifecycleWorkloadObservation(w io.Writer, observation *api.FleetLifecycleWorkloadObservation, clean func(string) string) {
+	if observation == nil {
+		return
+	}
+	fmt.Fprintf(w, "Historical application response: verified at %s and recorded at %s; the application answered for the scoped evidence then.\n", clean(observation.ObservedAt), clean(observation.RecordedAt))
+	fmt.Fprintf(w, "Workload evidence: plan %s; post-state %s; terminal %s; contract %s; observation %s; nonce %s; response %s.\n", clean(observation.PlanDigest), clean(observation.PostStateSHA256), clean(observation.TerminalEvidenceSHA256), clean(observation.ContractSHA256), clean(observation.ObservationSHA256), clean(observation.NonceSHA256), clean(observation.ResponseSHA256))
+	fmt.Fprintln(w, "Current application health and readiness are unknown. This historical evidence does not authorize apply or release either fence.")
+}
+
+func printLifecycleApprovalDenial(w io.Writer, denial *api.LifecycleApprovalDenialObservation, clean func(string) string) {
+	fmt.Fprintf(w, "Approval denied at %s and recorded at %s. This denial does not authorize execution or retry, establish freshness, widen scope, or release either fence.\n", clean(denial.Evidence.ObservedAt), clean(denial.RecordedAt))
+	fmt.Fprintf(w, "Denial evidence: decision %s; request run %d; selected review run %d.\n", clean(denial.Evidence.Decision), denial.Evidence.RequestRunID, denial.Evidence.ReviewRunID)
+}
+
 func renderFleetLifecycle(w io.Writer, operationID string) error {
 	op, err := client.FleetLifecycleOperation(operationID)
 	if err != nil {
@@ -668,7 +682,9 @@ func renderFleetLifecycle(w io.Writer, operationID string) error {
 		}, value)
 	}
 	fmt.Fprintf(w, "Operation: %s\nTarget: %s\nAction: %s\nRequest record phase: %s\nRevision: %d\nSource: %s\n", clean(op.ID), clean(op.TargetID), clean(op.Action), clean(op.Phase), op.Revision, clean(op.SourceCommit))
-	if op.Progress != nil {
+	if op.ApprovalDenial != nil {
+		fmt.Fprintln(w, "At this authority read: Approval denied.")
+	} else if op.Progress != nil {
 		fmt.Fprintf(w, "At this authority read: %s\n", clean(op.Progress.Message))
 	}
 	if op.EffectStart != nil {
@@ -741,7 +757,7 @@ func renderFleetLifecycle(w io.Writer, operationID string) error {
 		} else {
 			fmt.Fprintln(w, "The current target reservation could not be verified. Inspect the fence before any action.")
 		}
-		if op.Action != "reconcile_external_removal" && op.EffectStart == nil {
+		if op.Action != "reconcile_external_removal" && op.EffectStart == nil && op.ApprovalDenial == nil {
 			fmt.Fprintln(w, "Review selection is locked while the target reservation exists or cannot be confirmed.")
 		}
 	}
@@ -750,7 +766,11 @@ func renderFleetLifecycle(w io.Writer, operationID string) error {
 		if op.EffectStart.Status == "outcome_unknown" {
 			fmt.Fprintln(w, "Effect outcome is unknown. Inspect the journal, fence, provider and state evidence before any retry.")
 		} else if op.EffectStart.Status == "scope_verified" {
-			fmt.Fprintln(w, "Reviewed state and provider scope verified at the terminal observation; current state may have changed. Workload readiness has not been checked; this does not release either fence.")
+			if op.WorkloadObservation == nil {
+				fmt.Fprintln(w, "Reviewed state and provider scope verified at the terminal observation; current state may have changed. Workload readiness has not been checked; this does not release either fence.")
+			} else {
+				fmt.Fprintln(w, "Reviewed state and provider scope verified at the terminal observation; current state may have changed. Workload readiness remains not checked; a historical application response is shown below, but current health is unknown. This does not release either fence.")
+			}
 		} else if op.TerminalObservation != nil && op.TerminalObservation.ContractReport != nil {
 			fmt.Fprintln(w, "Post-state and provider absence verified at the terminal observation; current state may have changed. The terminal verifier reported the Fleet contract check passed for the reviewed plan and post-state. This does not release the fence or prove protected destroy.")
 		} else {
@@ -768,11 +788,12 @@ func renderFleetLifecycle(w io.Writer, operationID string) error {
 	if op.ScopedTerminalObservation != nil {
 		fmt.Fprintf(w, "Verified post-state: %s serial %d version %s\nTerminal evidence: %s\n", clean(op.ScopedTerminalObservation.PostLineage), op.ScopedTerminalObservation.PostSerial, clean(op.ScopedTerminalObservation.PostBackendVersionID), clean(op.ScopedTerminalObservation.TerminalEvidenceSHA256))
 	}
+	printLifecycleWorkloadObservation(w, op.WorkloadObservation, clean)
 	if op.BackendObservation != nil {
 		fmt.Fprintf(w, "Backend journal: recorded %s; fence held when observed %s (generation %d). This is not a current fence status.\n", clean(op.BackendObservation.JournalCompletedAt), clean(op.BackendObservation.RecordedAt), op.BackendObservation.WriterGeneration)
 	}
 	if challenge := op.ApprovalChallenge; challenge != nil {
-		if op.EffectStart == nil {
+		if op.EffectStart == nil && op.ApprovalDenial == nil {
 			fmt.Fprintf(w, "Approval challenge: %s\nThis challenge does not authorize execution. Fresh state verification is required before execution.\n", clean(challenge.BindingSHA256))
 			printLifecycleReviewGuidance(w, challenge)
 		} else {
@@ -781,7 +802,9 @@ func renderFleetLifecycle(w io.Writer, operationID string) error {
 	}
 	if selected := op.ApprovalReviewSelection; selected != nil {
 		fmt.Fprintf(w, "GitHub review run %d (https://github.com/antiartificial/norn-fleet/actions/runs/%d): ", selected.ReviewRunID, selected.ReviewRunID)
-		if op.ApprovalReview == nil {
+		if denial := op.ApprovalDenial; denial != nil {
+			printLifecycleApprovalDenial(w, denial, clean)
+		} else if op.ApprovalReview == nil {
 			fmt.Fprintln(w, "selected; independent verification is not yet recorded. Check the GitHub review and verifier.")
 		} else if op.EffectStart == nil {
 			fmt.Fprintf(w, "independently verified at %s. Fresh state verification is required; this does not authorize execution.\n", clean(op.ApprovalReview.ObservedAt))
@@ -1511,7 +1534,11 @@ var fleetLifecycleRequestCmd = &cobra.Command{
 			if op.EffectStart.Status == "outcome_unknown" {
 				fmt.Fprintln(cmd.OutOrStdout(), "Start recorded; effect outcome is unknown. Inspect the journal, fence, provider and state evidence before any retry.")
 			} else if op.EffectStart.Status == "scope_verified" {
-				fmt.Fprintln(cmd.OutOrStdout(), "Reviewed state and provider scope verified at the terminal observation; current state may have changed. Workload readiness is not checked; this receipt does not release either fence.")
+				if op.WorkloadObservation == nil {
+					fmt.Fprintln(cmd.OutOrStdout(), "Reviewed state and provider scope verified at the terminal observation; current state may have changed. Workload readiness is not checked; this receipt does not release either fence.")
+				} else {
+					fmt.Fprintf(cmd.OutOrStdout(), "Reviewed state and provider scope verified at the terminal observation; current state may have changed. The application answered at %s for the recorded scoped evidence, but current health and readiness are unknown. This receipt does not authorize apply or release either fence.\n", clean(op.WorkloadObservation.ObservedAt))
+				}
 			} else if op.TerminalObservation != nil && op.TerminalObservation.ContractReport != nil {
 				fmt.Fprintln(cmd.OutOrStdout(), "Post-state and provider absence verified at the terminal observation; current state may have changed. The terminal verifier reported the Fleet contract check passed for the reviewed plan and post-state. This does not release the fence or prove protected destroy.")
 			} else {

@@ -172,6 +172,94 @@ func TestFixtureWorkerProbeUsesFreshChallenge(t *testing.T) {
 	}
 }
 
+func TestFixtureWorkRequiresExclusiveEntitlementAndHoldsSharedLock(t *testing.T) {
+	files, err := Files("endpoint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.go"), files["main.go"], 0600); err != nil {
+		t.Fatal(err)
+	}
+	const workTest = `package main
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+)
+
+const validWorkerID = "norn-lab-shared-0123456789abcdef-w"
+
+type lockCheckingWriter struct {
+	t *testing.T
+	lockPath string
+	output bytes.Buffer
+}
+
+func (w *lockCheckingWriter) Write(value []byte) (int, error) {
+	lock, err := os.Open(w.lockPath)
+	if err != nil { w.t.Fatal(err) }
+	defer lock.Close()
+	err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if !errors.Is(err, syscall.EWOULDBLOCK) { w.t.Fatalf("exclusive lock while printing: %v", err) }
+	return w.output.Write(value)
+}
+
+func TestWork(t *testing.T) {
+	revision = "` + fixtureRevision + `"
+	root := t.TempDir()
+	lockPath := filepath.Join(root, "lock")
+	ownerPath := filepath.Join(root, "owner")
+	if err := os.WriteFile(lockPath, nil, 0600); err != nil { t.Fatal(err) }
+
+	tests := []struct {
+		name string
+		workerID string
+		owner []byte
+		writeOwner bool
+		wantSuccess bool
+	}{
+		{name: "matching entitlement", workerID: validWorkerID, owner: []byte(validWorkerID), writeOwner: true, wantSuccess: true},
+		{name: "missing worker id", owner: []byte(validWorkerID), writeOwner: true},
+		{name: "different worker id", workerID: "norn-lab-shared-fedcba9876543210-w", owner: []byte(validWorkerID), writeOwner: true},
+		{name: "owner newline", workerID: validWorkerID, owner: []byte(validWorkerID + "\n"), writeOwner: true},
+		{name: "uppercase hex", workerID: "norn-lab-shared-0123456789abcdeF-w", owner: []byte("norn-lab-shared-0123456789abcdeF-w"), writeOwner: true},
+		{name: "wrong suffix", workerID: "norn-lab-shared-0123456789abcdef-r", owner: []byte("norn-lab-shared-0123456789abcdef-r"), writeOwner: true},
+		{name: "missing owner", workerID: validWorkerID},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if test.writeOwner {
+				if err := os.WriteFile(ownerPath, test.owner, 0600); err != nil { t.Fatal(err) }
+			} else if err := os.Remove(ownerPath); err != nil && !errors.Is(err, os.ErrNotExist) { t.Fatal(err) }
+			writer := &lockCheckingWriter{t: t, lockPath: lockPath}
+			err := runWorkAt(lockPath, ownerPath, test.workerID, writer)
+			if test.wantSuccess {
+				if err != nil { t.Fatal(err) }
+				if got := writer.output.String(); got != revision + "\n" { t.Fatalf("output: %q", got) }
+			} else if err == nil || writer.output.Len() != 0 {
+				t.Fatalf("denied work: err=%v output=%q", err, writer.output.String())
+			}
+		})
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(root, "main_test.go"), []byte(workTest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command("go", "test", "main.go", "main_test.go")
+	command.Dir = root
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	if err := command.Run(); err != nil {
+		t.Fatalf("test work entitlement: %v: %s", err, stderr.String())
+	}
+}
+
 func buildFixture(t *testing.T) string {
 	t.Helper()
 	files, err := Files("combined")

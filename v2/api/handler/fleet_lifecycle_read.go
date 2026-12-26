@@ -252,9 +252,11 @@ func projectLifecycleExecutionPreflight(observation etcdstore.LifecycleExecution
 }
 
 type fleetLifecycleView struct {
+	WorkloadObservation *etcdstore.LifecycleWorkloadObservation `json:"workloadObservation,omitempty"`
 	operator.Operation
 	RequestActorSHA256                 string                                                 `json:"requestActorSha256,omitempty"`
 	Progress                           *fleetLifecycleProgressView                            `json:"progress,omitempty"`
+	ApprovalDenial                     *etcdstore.LifecycleApprovalDenialObservation          `json:"approvalDenial,omitempty"`
 	ApprovalReviewSelection            *etcdstore.LifecycleApprovalReviewSelection            `json:"approvalReviewSelection,omitempty"`
 	ApprovalReview                     *fleetLifecycleApprovalReviewView                      `json:"approvalReview,omitempty"`
 	ApprovalChallenge                  *etcdstore.LifecycleApprovalChallenge                  `json:"approvalChallenge,omitempty"`
@@ -288,6 +290,24 @@ type fleetLifecycleView struct {
 	ApprovalRequest                    *etcdstore.ExternalRemovalApprovalRequest              `json:"approvalRequest,omitempty"`
 	AdmissionObservation               *fleetLifecycleAdmissionView                           `json:"admissionObservation,omitempty"`
 	StageRequests                      []etcdstore.ExternalRemovalStageView                   `json:"stageRequests,omitempty"`
+}
+
+type lifecycleWorkloadReader interface {
+	ReadLifecycleWorkloadObservation(context.Context, string) (etcdstore.LifecycleWorkloadObservation, error)
+}
+
+func projectWorkloadObservation(ctx context.Context, reader lifecycleWorkloadReader, action operator.Action, terminal etcdstore.ReviewedLifecycleTerminalReceipt) (*etcdstore.LifecycleWorkloadObservation, error) {
+	observation, err := reader.ReadLifecycleWorkloadObservation(ctx, terminal.OperationID)
+	if errors.Is(err, etcdstore.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if (action != operator.Install && action != operator.Change) || !observation.MatchesTerminal(terminal) {
+		return nil, etcdstore.ErrLifecycleIntentConflict
+	}
+	return &observation, nil
 }
 
 func lifecycleView(ctx context.Context, reader lifecycleMarkerReader, operation operator.Operation) (fleetLifecycleView, error) {
@@ -459,6 +479,21 @@ func lifecycleView(ctx context.Context, reader lifecycleMarkerReader, operation 
 			}
 		}
 	}
+	if denied, ok := reader.(lifecycleDenialReader); ok && operation.Action != operator.ReconcileExternal && view.ApprovalReviewSelection != nil {
+		receipt, err := denied.ReadLifecycleApprovalDenial(ctx, operation.ID)
+		if err == nil {
+			selected := view.ApprovalReviewSelection
+			if view.ApprovalReview != nil || view.ExecutionRequest != nil || operation.Phase != operator.Planned ||
+				receipt.OperationID != operation.ID || receipt.TargetID != operation.TargetID || receipt.Evidence.SourceCommit != operation.SourceCommit ||
+				receipt.Evidence.ChallengeSHA256 != selected.ChallengeSHA256 || receipt.Evidence.ReviewRunID != selected.ReviewRunID ||
+				receipt.Evidence.Decision != "deny" || receipt.AuthorizesApply || receipt.ReleasesFence || receipt.RecordedAt.IsZero() {
+				return fleetLifecycleView{}, etcdstore.ErrLifecycleIntentConflict
+			}
+			view.ApprovalDenial = &receipt
+		} else if !errors.Is(err, etcdstore.ErrNotFound) {
+			return fleetLifecycleView{}, err
+		}
+	}
 	if stageReader, ok := reader.(interface {
 		ReadExternalRemovalStage(context.Context, string, string) (etcdstore.ExternalRemovalStageView, error)
 	}); ok && operation.Action == operator.ReconcileExternal {
@@ -561,6 +596,12 @@ func lifecycleView(ctx context.Context, reader lifecycleMarkerReader, operation 
 				}
 				view.EffectStart.Status = "scope_verified"
 				view.ScopedTerminalObservation = &fleetLifecycleScopedTerminalView{RecordedAt: terminal.RecordedAt, PostLineage: terminal.Evidence.PostLineage, PostSerial: terminal.Evidence.PostSerial, PostBackendVersionID: terminal.Evidence.PostBackendVersionID, PostStateSHA256: terminal.Evidence.PostStateSHA256, TerminalEvidenceSHA256: terminal.Evidence.TerminalEvidenceSHA256, WorkloadReadiness: "not_checked"}
+				if observations, ok := reader.(lifecycleWorkloadReader); ok {
+					view.WorkloadObservation, err = projectWorkloadObservation(ctx, observations, operation.Action, terminal)
+					if err != nil {
+						return fleetLifecycleView{}, err
+					}
+				}
 			}
 		}
 		if interruptionReader, ok := reader.(interface {

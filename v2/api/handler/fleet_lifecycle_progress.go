@@ -214,6 +214,9 @@ func lifecycleProgress(v fleetLifecycleView) *fleetLifecycleProgressView {
 			return result("reservation_observed", "The target reservation was observed held. Inspect the review and prepare the protected approval handoff.")
 		}
 	} else {
+		if v.ApprovalDenial != nil {
+			return result("approval_denied", "The reviewer denied this plan. Execution is blocked. Start a new operation for any revised plan.")
+		}
 		if v.ApprovalReview != nil {
 			return result("approval_observed", "A protected review was observed. Fresh state checks, admission and fencing remain required.")
 		}

@@ -876,6 +876,9 @@ func TestReviewedLifecycleFenceBindsReviewAndExcludesOtherWriters(t *testing.T) 
 	if reopened, e := h.s.ReadReviewedLifecycleTerminal(h.ctx(), op.ID); e != nil || reopened != terminal {
 		t.Fatalf("terminal readback: %+v %v", reopened, e)
 	}
+	t.Run("separate authenticated workload observation", func(t *testing.T) {
+		verifyWorkloadEvidence(t, h, terminal, ids[1-winner])
+	})
 	// Verified scope is evidence about this action. A second approved operation
 	// on the same environment still needs independently authorized release.
 	held, _, err := h.s.GetFleetTargetFence(h.ctx(), target.TargetID)

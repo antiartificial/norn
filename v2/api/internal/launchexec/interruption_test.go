@@ -292,3 +292,60 @@ func TestDuplicateSubmitAfterLostResponseDoesNotRestartActors(t *testing.T) {
 	}
 	assertInterruptionEvent(t, restarted, "verified", "", candidate.OperationID, 0)
 }
+
+func TestCandidateCannotReuseActorAcrossRoles(t *testing.T) {
+	runner, actors, baseline := interruptionRunner(t)
+
+	for _, candidate := range []cp.Target{
+		func() cp.Target {
+			candidate := interruptionTarget("b", 24002)
+			candidate.Worker = baseline.Endpoint
+			return candidate
+		}(),
+		func() cp.Target {
+			candidate := interruptionTarget("b", 24002)
+			candidate.Endpoint = baseline.Worker
+			return candidate
+		}(),
+		func() cp.Target {
+			candidate := interruptionTarget("b", 24002)
+			candidate.Worker = candidate.Endpoint
+			return candidate
+		}(),
+	} {
+		starts := actors.starts
+		if err := runner.Run(t.Context(), candidate, ""); err == nil {
+			t.Fatal("candidate with duplicate role actor was accepted")
+		}
+		if actors.starts != starts {
+			t.Fatal("rejected candidate started an actor")
+		}
+		assertInterruptionCheckpoint(t, runner, "verified", baseline, cp.Target{})
+		assertInterruptionActors(t, actors, baseline, false)
+	}
+}
+
+func TestRetirementResumesAfterFirstRoleWasRemoved(t *testing.T) {
+	runner, actors, baseline := interruptionRunner(t)
+	runner.RetirePrevious = true
+	candidate := interruptionTarget("b", 24002)
+	actors.failRemove[baseline.Endpoint] = true
+
+	if err := runner.Run(t.Context(), candidate, ""); err == nil {
+		t.Fatal("interrupted retirement reported success")
+	}
+	if _, ok := actors.live[baseline.Worker]; ok {
+		t.Fatal("first retired role remains live")
+	}
+	if _, ok := actors.live[baseline.Endpoint]; !ok {
+		t.Fatal("failed retired role was lost")
+	}
+
+	delete(actors.failRemove, baseline.Endpoint)
+	restarted := Runner{Dir: runner.Dir, App: runner.App, Runtime: actors, Route: actors, RetirePrevious: true}
+	if err := restarted.Recover(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertInterruptionCheckpoint(t, restarted, "verified", candidate, cp.Target{})
+	assertInterruptionActors(t, actors, candidate, false)
+}

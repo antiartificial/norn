@@ -89,7 +89,7 @@ export function AppsPage() {
           })}
         </div>
       )}
-		<CreateAppModal open={creating} busy={createApp.isPending} error={createApp.error instanceof Error ? createApp.error.message : null} onClose={() => !createApp.isPending && setCreating(false)} onCreate={(input) => createApp.mutate(input)} />
+		<CreateAppModal key={ctx.sessionEpoch} executorEnabled={ctx.capabilities?.features.includes('launch-executor-local-v1')} open={creating} busy={createApp.isPending} error={createApp.error instanceof Error ? createApp.error.message : null} onClose={() => !createApp.isPending && setCreating(false)} onCreate={(input) => createApp.mutate(input)} />
 		<ConfirmDialog
 			open={enableCandidate !== null}
 			title="Enable deployments?"

@@ -218,7 +218,7 @@ func (s *V3OperationStore) RequestLifecycleApprovalChallenge(ctx context.Context
 	}
 	key := s.lifecycleApprovalChallengeKey(id)
 	compares = append(compares, clientv3.Compare(clientv3.CreateRevision(key), "=", 0))
-	txn, err := s.kv.Txn(ctx).If(compares...).Then(clientv3.OpPut(key, string(proof))).Commit()
+	txn, err := s.kv.Txn(ctx).If(planningConditions(ctx, compares...)...).Then(clientv3.OpPut(key, string(proof))).Commit()
 	if err != nil {
 		return zero, false, &store.AcceptanceIndeterminateError{Err: err}
 	}

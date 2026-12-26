@@ -4,7 +4,8 @@ import { Button, Modal } from './ui/index.ts'
 
 export interface CreateAppInput { name: string; kind: 'endpoint' | 'worker'; port?: number }
 
-export function CreateAppModal({ open, busy, error, onClose, onCreate }: {
+export function CreateAppModal({ open, busy, error, onClose, onCreate, executorEnabled }: {
+  executorEnabled?: boolean
   open: boolean
   busy: boolean
   error: string | null
@@ -35,7 +36,7 @@ export function CreateAppModal({ open, busy, error, onClose, onCreate }: {
         <button type="button" aria-pressed={mode === 'guided'} className={mode === 'guided' ? 'active' : ''} onClick={() => setMode('guided')}><strong>Guided launch</strong><span>Analyze a repository and review the plan</span></button>
         <button type="button" aria-pressed={mode === 'blank'} className={mode === 'blank' ? 'active' : ''} onClick={() => setMode('blank')}><strong>Blank draft</strong><span>Create a disabled InfraSpec shell</span></button>
       </div>
-      {mode === 'guided' ? <GuidedLaunch /> : <form id="create-app-form" className="create-app-form" onSubmit={submit}>
+      {mode === 'guided' ? <GuidedLaunch executorEnabled={executorEnabled} /> : <form id="create-app-form" className="create-app-form" onSubmit={submit}>
         <p className="create-app-intro">Start with a safe InfraSpec. Deployment is off until you explicitly enable it after adding source and build settings.</p>
         <label htmlFor="create-app-name">Name</label>
         <input id="create-app-name" autoFocus autoComplete="off" required pattern="[a-z0-9][a-z0-9-]*" value={name} onChange={(event) => setName(event.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))} placeholder="orders-api" />

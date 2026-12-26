@@ -226,7 +226,9 @@ func TestLaunchJournalLockHolder(t *testing.T) {
 			return err
 		}
 		state.ActiveRevision = "must-not-publish"
-		select {}
+		// A bare select can trigger Go deadlock detection before the parent kills us.
+		time.Sleep(time.Minute)
+		return errors.New("parent did not terminate lock holder")
 	}); err != nil {
 		t.Fatal(err)
 	}

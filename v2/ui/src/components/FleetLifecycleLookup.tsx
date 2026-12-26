@@ -3,9 +3,12 @@ import { useMutation, useMutationState, useQuery, useQueryClient } from '@tansta
 import { apiAuthority, apiFetch, apiSessionVersion } from '../lib/api.ts'
 import { clearDurableIntent, durableIntent, retainedDurableIntents, type DurableIntent } from '../lib/durableIntent.ts'
 import { clearLifecyclePending, lifecyclePending, markLifecyclePending, type LifecyclePendingKind } from '../lib/lifecyclePending.ts'
+import { validDenialAttestation } from '../lib/lifecycleDenial.ts'
+import { validWorkloadObservation, type WorkloadObservation } from '../lib/lifecycleWorkload.ts'
 import { FleetTopologyDraft } from './FleetTopologyDraft.tsx'
 
 type LifecycleRecord = {
+  workloadObservation?: WorkloadObservation
   schemaVersion: string; id: string; targetId: string; action: string; phase: string; revision: number; sourceCommit: string
   requestActorSha256?: string
   progress?: {schemaVersion:string; code:string; message:string; authorizesApply:boolean; releasesFence:boolean}
@@ -34,6 +37,16 @@ type LifecycleRecord = {
   terminalObservation?: { recordedAt: string; postLineage: string; postSerial: number; postVersion?:number; postBackendVersionId: string; postStateSha256: string; firstProviderZeroSha256?:string; secondProviderZeroSha256?:string; terminalEvidenceSha256: string; receiptReleasesFence: boolean; protectedDestroyPerformed: boolean; contractReport?: {status:string;planJsonSha256:string;postStateSha256:string;instanceCount:number} }
   scopedTerminalObservation?: { recordedAt:string; postLineage:string; postSerial:number; postBackendVersionId:string; postStateSha256:string; terminalEvidenceSha256:string; workloadReadiness:string; releasesFence:boolean }
   approvalReviewSelection?: { schemaVersion:string; operationId:string; targetId:string; challengeSha256:string; reviewRunId:number; replacesReviewRunId:number; requestedBy:string; requestedAt:string; authorizesApply:boolean }
+  approvalDenial?: {
+    containedAttestation?: string
+    schemaVersion: string; operationId: string; targetId: string; recordedAt: string
+    authorizesApply: boolean; releasesFence: boolean
+    evidence: {
+      decision: string; challengeSha256: string; reviewRunId: number; requestRunId: number
+      repositoryId: number; environmentId: number; reviewerId: number; workflowSha256: string
+      transcriptSha256: string; sourceCommit: string; observedAt: string
+    }
+  }
   approvalReview?: { challengeSha256:string; reviewRunId:number; githubRunUrl:string; observedAt:string; recordedAt:string; requiresFreshStateVerification:boolean; authorizesApply:boolean }
   approvalChallenge?: { schemaVersion: string; binding: { schemaVersion: string; operationId: string; targetId: string; target: {provider:string;providerAccount:string;stateBackend:string}; action: string; sourceCommit: string; planRunId: number; verificationAttemptId: string; plan: {digest:string;account:string;sourceCommit:string;resourceReviewSha256:string;databaseScopeSha256:string;sourceManifestSha256?:string;teardownOverlaySha256?:string;state:{absent?:boolean;lineage:string;serial:number;backendVersion:string;snapshotSha256:string}} }; bindingJson:string; bindingSha256:string; requestedBy:string; requestedAt:string; requiresFreshStateVerification:boolean; approved:boolean; authorizesApply:boolean }
   inspection?: { request: { schemaVersion: string; operationId: string; targetId: string; attemptId: string; replacesAttemptId: string; writerGeneration: number; requestedBy: string; requestedAt: string; authorizesRelease: boolean }; claim?: { schemaVersion: string; operationId: string; attemptId: string; claimedBy: string; claimedAt: string; authorizesRelease: boolean }; failure?: { operationId: string; attemptId: string; code: string; reportedBy: string; recordedAt: string; authorizesRelease: boolean }; status: 'queued' | 'inspection_unconfirmed' | 'inspection_failed' | 'publication_unconfirmed' | 'observed'; authorizesRelease: boolean }
@@ -46,6 +59,108 @@ type LifecycleRecord = {
   backendObservation?: { recordedAt: string; journalCompletedAt: string; writerGeneration: number; backendFenceHeldAtObservation: boolean; receiptReleasesFence: boolean }
 }
 
+type ContainedBotRequest = {
+  operationId: string
+  targetId: string
+  challengeSha256: string
+  requestRunId: number
+  observedUnixMicros: number
+  signature: string
+}
+
+function validContainedBotRequest(value: unknown, expected: {operationId:string; targetId:string; challengeSha256:string}): value is ContainedBotRequest {
+  if (!value || typeof value !== 'object') return false
+  const fields = Object.keys(value)
+  if (fields.length !== 6 || fields.some(field => !['operationId','targetId','challengeSha256','requestRunId','observedUnixMicros','signature'].includes(field))) return false
+  const operationId=Reflect.get(value,'operationId'), targetId=Reflect.get(value,'targetId'), challengeSha256=Reflect.get(value,'challengeSha256')
+  const requestRunId=Reflect.get(value,'requestRunId'), observedUnixMicros=Reflect.get(value,'observedUnixMicros'), signature=Reflect.get(value,'signature')
+  return operationId === expected.operationId && targetId === expected.targetId && challengeSha256 === expected.challengeSha256 &&
+    Number.isSafeInteger(requestRunId) && Number(requestRunId) > 0 && Number.isSafeInteger(observedUnixMicros) && Number(observedUnixMicros) > 0 &&
+    typeof signature === 'string' && /^[0-9a-f]{128}$/.test(signature)
+}
+
+type ContainedStartHistory = {
+  schemaVersion: string
+  operationId: string
+  admission: Record<string, unknown>
+  start?: Record<string, unknown>
+  observed?: Record<string, unknown>
+  authorizesApply: false
+  releasesFence: false
+}
+
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const sha256 = /^[0-9a-f]{64}$/
+const targetID = /^tgt_[0-9a-f]{64}$/
+
+function exactObject(value: unknown, fields: string[]): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field))
+}
+
+function validTime(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && Number.isFinite(Date.parse(value))
+}
+
+function validContainedStartHistory(value: unknown, expected: {
+  stateBackend: string
+  operationId: string; targetId: string; sourceCommit: string; planDigest: string
+  challengeSha256: string; reviewRunId: number
+}): value is ContainedStartHistory {
+  const historyFields = ['schemaVersion','operationId','admission','authorizesApply','releasesFence']
+  if (!exactObject(value, [...historyFields, ...('start' in (value && typeof value === 'object' ? value : {}) ? ['start'] : []), ...('observed' in (value && typeof value === 'object' ? value : {}) ? ['observed'] : [])]) ||
+      value.schemaVersion !== 'norn.contained-lifecycle-start-history/v1' || value.operationId !== expected.operationId ||
+      value.authorizesApply !== false || value.releasesFence !== false || (value.observed !== undefined && value.start === undefined)) return false
+
+  const phases = [value.admission, value.start, value.observed].filter((phase): phase is unknown => phase !== undefined)
+  const schemas = ['norn.contained-lifecycle-admission/v1','norn.contained-lifecycle-start/v1','norn.contained-lifecycle-start-observation/v1']
+  let attemptJSON = ''
+  let previousRecorded = 0
+  let admittedAt = ''
+  let expiresAt = ''
+  for (let index = 0; index < phases.length; index += 1) {
+    const phase = phases[index]
+    if (!exactObject(phase, ['gateway','grantSha256','schemaVersion','attempt','bindingSha256','recordedAt','authorizesApply','releasesFence']) ||
+        phase.schemaVersion !== schemas[index] || !sha256.test(String(phase.grantSha256)) || !sha256.test(String(phase.bindingSha256)) ||
+        phase.authorizesApply !== false || phase.releasesFence !== false || !validTime(phase.recordedAt)) return false
+    if (!exactObject(phase.attempt, ['binding','invocationId','executorId','gatewayGeneration','gatewayHolder','preflightSha256','gatewaySha256','expiresAt']) ||
+        !uuidV4.test(String(phase.attempt.invocationId)) || !uuidV4.test(String(phase.attempt.executorId)) || !uuidV4.test(String(phase.attempt.gatewayHolder)) ||
+        !Number.isSafeInteger(phase.attempt.gatewayGeneration) || Number(phase.attempt.gatewayGeneration) < 1 || !sha256.test(String(phase.attempt.preflightSha256)) ||
+        !sha256.test(String(phase.attempt.gatewaySha256)) || !validTime(phase.attempt.expiresAt)) return false
+    const binding = phase.attempt.binding
+    if (!exactObject(binding, ['operationId','targetId','backend','stateBackend','sourceCommit','planDigest','challengeSha256','reviewRunId','fenceGeneration','authorityEpoch']) ||
+        binding.stateBackend !== expected.stateBackend || binding.operationId !== expected.operationId || binding.targetId !== expected.targetId || binding.backend !== `contained://${expected.targetId}` ||
+        !/^contained:\/\/qualification\/[0-9a-f-]{36}$/.test(String(binding.stateBackend)) || binding.sourceCommit !== expected.sourceCommit ||
+        binding.planDigest !== expected.planDigest || binding.challengeSha256 !== expected.challengeSha256 || binding.reviewRunId !== expected.reviewRunId ||
+        !Number.isSafeInteger(binding.fenceGeneration) || Number(binding.fenceGeneration) < 1 || !Number.isSafeInteger(binding.authorityEpoch) || Number(binding.authorityEpoch) < 1) return false
+    const gateway = phase.gateway
+    if (!exactObject(gateway, ['grant','revision','admittedAt','expiresAt','observedAt','startedAt']) || gateway.revision !== 0 ||
+        !validTime(gateway.admittedAt) || !validTime(gateway.expiresAt) || !validTime(gateway.observedAt) || !validTime(gateway.startedAt)) return false
+    const grant = gateway.grant
+    if (!exactObject(grant, ['targetId','operationId','generation','holder','grantSha256']) || grant.targetId !== expected.targetId ||
+        grant.operationId !== expected.operationId || !Number.isSafeInteger(grant.generation) || Number(grant.generation) < 1 ||
+        grant.generation !== phase.attempt.gatewayGeneration || grant.holder !== phase.attempt.gatewayHolder || grant.grantSha256 !== phase.grantSha256 ||
+        !targetID.test(String(grant.targetId)) || !uuidV4.test(String(grant.holder))) return false
+    const currentAttempt = JSON.stringify(phase.attempt)
+    const recorded = Date.parse(phase.recordedAt)
+    const gatewayAdmitted = Date.parse(gateway.admittedAt)
+    const gatewayExpires = Date.parse(gateway.expiresAt)
+    const gatewayObserved = Date.parse(gateway.observedAt)
+    const gatewayStarted = Date.parse(gateway.startedAt)
+    if ((index > 0 && currentAttempt !== attemptJSON) || recorded <= previousRecorded ||
+        gatewayAdmitted > gatewayObserved || gatewayExpires < Date.parse(phase.attempt.expiresAt) ||
+        (index < 2 && gateway.startedAt !== '0001-01-01T00:00:00Z') ||
+        (index === 1 && gatewayObserved <= previousRecorded) ||
+        (index === 2 && (gatewayStarted < previousRecorded || gatewayStarted > gatewayObserved)) ||
+        (index > 0 && (gateway.admittedAt !== admittedAt || gateway.expiresAt !== expiresAt))) return false
+    attemptJSON = currentAttempt
+    previousRecorded = recorded
+    admittedAt = String(gateway.admittedAt)
+    expiresAt = String(gateway.expiresAt)
+  }
+  return phases.length >= 1
+}
+
 function safeTargetBackend(value: unknown): boolean {
   if (typeof value !== 'string' || !value) return false
   try { const url = new URL(value); return !!url.host && !url.username && !url.password && !url.search && !url.hash }
@@ -56,6 +171,7 @@ const workStagingAccount = '17f40050233d1cd4962b44050e82a0dd01f8dff7'
 const workStagingBackend = 's3://norn-work-fleet-state/staging/nyc3/terraform.tfstate'
 
 function validEvidence(record: LifecycleRecord, retrySupported: boolean): boolean {
+  if (!record || !validWorkloadObservation(record)) return false
   if (record.progress && (record.progress.schemaVersion!=='norn.fleet-lifecycle-progress/v1' || !/^[a-z][a-z0-9_]{0,63}$/.test(record.progress.code) || typeof record.progress.message!=='string' || !record.progress.message || record.progress.message.length>512 || record.progress.authorizesApply!==false || record.progress.releasesFence!==false)) return false
   if (record.plan?.teardownOverlaySha256 !== undefined && (record.action !== 'teardown' || !/^[0-9a-f]{64}$/.test(record.plan.teardownOverlaySha256))) return false
   if (record.plan?.sourceManifestSha256 !== undefined && !/^[0-9a-f]{64}$/.test(record.plan.sourceManifestSha256)) return false
@@ -142,6 +258,24 @@ function validEvidence(record: LifecycleRecord, retrySupported: boolean): boolea
   }
   const selectedReview = record.approvalReviewSelection
   if (selectedReview && (!challenge || selectedReview.schemaVersion !== 'norn.fleet-lifecycle-approval-review-selection/v1' || selectedReview.operationId !== record.id || selectedReview.targetId !== record.targetId || selectedReview.challengeSha256 !== challenge.bindingSha256 || !Number.isSafeInteger(selectedReview.reviewRunId) || selectedReview.reviewRunId < 1 || !Number.isSafeInteger(selectedReview.replacesReviewRunId) || selectedReview.replacesReviewRunId < 0 || selectedReview.reviewRunId === selectedReview.replacesReviewRunId || !selectedReview.requestedBy || !selectedReview.requestedAt || selectedReview.authorizesApply !== false)) return false
+  const denial = record.approvalDenial
+  if (denial !== undefined) {
+    const evidence = denial?.evidence
+    if (!denial || !evidence || !selectedReview || !challenge ||
+        !validDenialAttestation(record.id, challenge.binding.target, denial) ||
+        record.phase !== 'planned' || record.approvalReview ||
+        record.executionRequest || record.reservationObservation || record.admissionObservation || record.effectStart ||
+        denial.schemaVersion !== 'norn.fleet-lifecycle-approval-denial/v1' ||
+        denial.operationId !== record.id || denial.targetId !== record.targetId ||
+        denial.authorizesApply !== false || denial.releasesFence !== false ||
+        evidence.decision !== 'deny' || evidence.sourceCommit !== record.sourceCommit ||
+        evidence.challengeSha256 !== selectedReview.challengeSha256 || evidence.reviewRunId !== selectedReview.reviewRunId ||
+        !Number.isSafeInteger(evidence.requestRunId) || evidence.requestRunId < 1 || evidence.requestRunId === evidence.reviewRunId ||
+        evidence.repositoryId !== 1344250967 || evidence.environmentId !== 24542354162 || evidence.reviewerId !== 3674118 ||
+        evidence.workflowSha256 !== '95971883e5e1904ae6ed00077b279d4e8c08a881a0fbfb785f9242fe45748ad7' ||
+        !/^[a-f0-9]{64}$/.test(evidence.transcriptSha256) || !Number.isFinite(Date.parse(evidence.observedAt)) ||
+        !Number.isFinite(Date.parse(denial.recordedAt))) return false
+  }
   const verifiedReview = record.approvalReview
   if (verifiedReview && (!selectedReview || verifiedReview.challengeSha256 !== selectedReview.challengeSha256 || verifiedReview.reviewRunId !== selectedReview.reviewRunId || verifiedReview.githubRunUrl !== `https://github.com/antiartificial/norn-fleet/actions/runs/${selectedReview.reviewRunId}` || !verifiedReview.observedAt || !verifiedReview.recordedAt || verifiedReview.requiresFreshStateVerification !== true || verifiedReview.authorizesApply !== false)) return false
   const reservation = record.reservationObservation
@@ -225,7 +359,7 @@ function interruptionNext(e: {authorityTerminalObserved:boolean; journalStartObs
   return guidance[action] ?? 'inspect the operation and journal; recorded guidance is unrecognized'
 }
 
-export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = false, canRequest = false, canBindRequestActor = false, canRegisterTarget = false, canBindTargetActor = false, canRequestStages = false, canRequestRefreshInputs = false, canRequestExecution = false, canWithdrawExecution = false, canRetireClaim = false, canRequestExternalExecution = false, canWithdrawExternalExecution = false, canLaunchPlan = false, canSelectPlan = false, canVerifyPlan = false, canRetryPlan = false, canInspect = false, canInspectInterruption = false, canInspectLifecycleInterruption = false, canChallenge = false, canSelectReview = false, canReadTopologyDraft = false, canRequestTopologyDraft = false, canReadTopologyRequests = false, topologyDiagnosticAvailable = false, topologyDirectoryAvailable = false, topologyRevisionAvailable = false, topologyRevisionRequestAvailable = false, canRequestTopologyRevision = false }: { canBrowse?: boolean; canBrowseTargets?: boolean; canRequest?: boolean; canBindRequestActor?: boolean; canRegisterTarget?: boolean; canBindTargetActor?: boolean; canRequestStages?: boolean; canRequestRefreshInputs?: boolean; canRequestExecution?: boolean; canWithdrawExecution?: boolean; canRetireClaim?: boolean; canRequestExternalExecution?: boolean; canWithdrawExternalExecution?: boolean; canLaunchPlan?: boolean; canSelectPlan?: boolean; canVerifyPlan?: boolean; canRetryPlan?: boolean; canInspect?: boolean; canInspectInterruption?: boolean; canInspectLifecycleInterruption?: boolean; canChallenge?: boolean; canSelectReview?: boolean; canReadTopologyDraft?: boolean; canRequestTopologyDraft?: boolean; canReadTopologyRequests?: boolean; topologyDiagnosticAvailable?: boolean; topologyDirectoryAvailable?: boolean; topologyRevisionAvailable?: boolean; topologyRevisionRequestAvailable?: boolean; canRequestTopologyRevision?: boolean }) {
+export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = false, canRequest = false, canBindRequestActor = false, canRegisterTarget = false, canBindTargetActor = false, canRequestStages = false, canRequestRefreshInputs = false, canRequestExecution = false, canWithdrawExecution = false, canRetireClaim = false, canRequestExternalExecution = false, canWithdrawExternalExecution = false, canLaunchPlan = false, canSelectPlan = false, canVerifyPlan = false, canRetryPlan = false, canInspect = false, canInspectInterruption = false, canInspectLifecycleInterruption = false, canChallenge = false, canReadContainedBotRequest = false, canReadContainedStartHistory = false, canSelectReview = false, canReadTopologyDraft = false, canRequestTopologyDraft = false, canReadTopologyRequests = false, topologyDiagnosticAvailable = false, topologyDirectoryAvailable = false, topologyRevisionAvailable = false, topologyRevisionRequestAvailable = false, canRequestTopologyRevision = false }: { canBrowse?: boolean; canBrowseTargets?: boolean; canRequest?: boolean; canBindRequestActor?: boolean; canRegisterTarget?: boolean; canBindTargetActor?: boolean; canRequestStages?: boolean; canRequestRefreshInputs?: boolean; canRequestExecution?: boolean; canWithdrawExecution?: boolean; canRetireClaim?: boolean; canRequestExternalExecution?: boolean; canWithdrawExternalExecution?: boolean; canLaunchPlan?: boolean; canSelectPlan?: boolean; canVerifyPlan?: boolean; canRetryPlan?: boolean; canInspect?: boolean; canInspectInterruption?: boolean; canInspectLifecycleInterruption?: boolean; canChallenge?: boolean; canReadContainedBotRequest?: boolean; canReadContainedStartHistory?: boolean; canSelectReview?: boolean; canReadTopologyDraft?: boolean; canRequestTopologyDraft?: boolean; canReadTopologyRequests?: boolean; topologyDiagnosticAvailable?: boolean; topologyDirectoryAvailable?: boolean; topologyRevisionAvailable?: boolean; topologyRevisionRequestAvailable?: boolean; canRequestTopologyRevision?: boolean }) {
   const queryClient = useQueryClient()
   const [, setPendingVersion] = useState(0)
   const [pendingStorageFailure, setPendingStorageFailure] = useState(false)
@@ -253,14 +387,22 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
   const [targetHistory, setTargetHistory] = useState<string[]>([])
   const [input, setInput] = useState('')
   const [selected, setSelected] = useState('')
-  const [planRun, setPlanRun] = useState('')
-  const [reviewRun, setReviewRun] = useState('')
+  const [planDraft, setPlanDraft] = useState<{key:string; value:string}>()
+  const [reviewDraft, setReviewDraft] = useState<{key:string; value:string}>()
   type TargetEntry = {targetId:string; provider:string; providerAccount:string; stateBackend:string; aliases:string[]; createdAt:string}
+  const authority = apiAuthority()
+  const sessionVersion = apiSessionVersion()
+  const sameSession = () => authority === apiAuthority() && sessionVersion === apiSessionVersion()
+  const localContainedPlanning = canSelectPlan && canVerifyPlan && canChallenge && !canRequest
+  const checkReadSession = () => {
+    if (!sameSession()) throw new Error('Session changed. Reopen the lifecycle request.')
+  }
   const targets = useQuery({
-    queryKey:['fleet','targets-directory',apiAuthority(),targetCursor], enabled:canBrowseTargets, retry:false,
+    queryKey:['fleet','targets-directory',authority, sessionVersion,targetCursor], enabled:canBrowseTargets, retry:false,
     queryFn:async () => {
       const page=await apiFetch<{schemaVersion:string;items:TargetEntry[];nextCursor:string}>(`/api/v1/fleet/targets${targetCursor ? `?cursor=${encodeURIComponent(targetCursor)}` : ''}`)
       if(page.schemaVersion!=='norn.fleet-target-directory/v1' || !Array.isArray(page.items) || page.items.length>50 || typeof page.nextCursor!=='string' || (page.nextCursor!=='' && (page.items.length!==50 || !/^[A-Za-z0-9_-]{1,256}$/.test(page.nextCursor))) || new Set(page.items.map(item=>item.targetId)).size!==page.items.length || page.items.some(item=>!/^tgt_[0-9a-f]{64}$/.test(item.targetId) || !item.provider || !item.providerAccount || !safeTargetBackend(item.stateBackend) || !item.createdAt || !Array.isArray(item.aliases) || new Set(item.aliases).size!==item.aliases.length || item.aliases.some(alias=>typeof alias!=='string' || !/^(cluster|environment):.+/.test(alias)))) throw new Error('The authority returned an invalid target directory.')
+      checkReadSession()
       return page
     },
   })
@@ -268,20 +410,22 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
     mutationFn:async (item:TargetEntry) => {
       const current=await apiFetch<TargetEntry>(`/api/v1/fleet/targets/${encodeURIComponent(item.targetId)}`)
       if(current.targetId!==item.targetId || current.provider!==item.provider || current.providerAccount!==item.providerAccount || current.stateBackend!==item.stateBackend || !Array.isArray(current.aliases) || item.aliases.some(alias=>!current.aliases.includes(alias))) throw new Error('The target identity could not be confirmed.')
+      checkReadSession()
       return current
     },
-    onSuccess:current=>{ registerTarget.reset(); setDraftHandoff(null); setTarget(current.targetId) },
+    onSuccess:current=>{ if (!sameSession()) return; registerTarget.reset(); setDraftHandoff(null); setTarget(current.targetId) },
   })
   const directory = useQuery({
-    queryKey: ['fleet', 'lifecycle-directory', apiAuthority(), directoryCursor], enabled: canBrowse, retry: false,
+    queryKey: ['fleet', 'lifecycle-directory', authority, sessionVersion, directoryCursor], enabled: canBrowse, retry: false,
     queryFn: async () => {
       const page = await apiFetch<{schemaVersion:string; items:{id:string; targetId:string; action:string; createdAt:string}[]; nextCursor:string}>(`/api/v1/fleet/lifecycle/operations${directoryCursor ? `?cursor=${encodeURIComponent(directoryCursor)}` : ''}`)
       if (page.schemaVersion !== 'norn.fleet-lifecycle-directory/v1' || !Array.isArray(page.items) || page.items.length > 50 || new Set(page.items.map(item => item.id)).size !== page.items.length || typeof page.nextCursor !== 'string' || (page.nextCursor !== '' && (page.items.length !== 50 || page.nextCursor !== page.items[page.items.length-1].id)) || page.items.some(item => !/^[0-9a-f-]{36}$/.test(item.id) || !/^tgt_[0-9a-f]{64}$/.test(item.targetId) || !['install','change','refresh','teardown','reconcile_external_removal'].includes(item.action) || !item.createdAt)) throw new Error('The authority returned an invalid operation directory.')
+      checkReadSession()
       return page
     },
   })
   const result = useQuery({
-    queryKey: ['fleet', 'lifecycle', apiAuthority(), selected], enabled: selected.length > 0, retry: false, refetchInterval: 5000,
+    queryKey: ['fleet', 'lifecycle', authority, sessionVersion, selected], enabled: selected.length > 0, retry: false, refetchInterval: 5000,
     queryFn: async () => {
       const record = await apiFetch<LifecycleRecord>(`/api/v1/fleet/lifecycle/operations/${encodeURIComponent(selected)}`)
       if (record.schemaVersion !== 'norn.fleet-lifecycle-operation/v1' || record.id !== selected || !record.phase || !record.revision) throw new Error('The authority returned an invalid lifecycle record.')
@@ -292,6 +436,7 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
         const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
         if (hex !== record.approvalChallenge.bindingSha256) throw new Error('The authority returned an invalid approval challenge digest.')
       }
+      checkReadSession()
       return record
     },
   })
@@ -398,15 +543,31 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
       const response=await apiFetch<NonNullable<LifecycleRecord['approvalReviewSelection']>>(`/api/v1/fleet/lifecycle/operations/${encodeURIComponent(id)}/approval-review-selection`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reviewRunId:run,replacesReviewRunId:prior})})
       if(response.operationId!==id || response.reviewRunId!==run || response.replacesReviewRunId!==prior || response.authorizesApply!==false) throw new Error('Review selection did not match the request.')
     },
-    onSuccess:()=>setReviewRun(''),
+    onSuccess:()=>setReviewDraft(undefined),
     onSettled:()=>{void result.refetch()},
   })
   const challengeRequest = useMutation({
     mutationFn: async (id:string) => {
+      checkReadSession()
       const response=await apiFetch<NonNullable<LifecycleRecord['approvalChallenge']>>(`/api/v1/fleet/lifecycle/operations/${encodeURIComponent(id)}/approval-challenge`,{method:'POST'})
+      checkReadSession()
       if (response.binding?.operationId!==id || response.approved!==false || response.authorizesApply!==false || response.requiresFreshStateVerification!==true) throw new Error('Approval challenge did not match the operation.')
     },
     onSettled: () => { void result.refetch() },
+  })
+  const containedBotStatus = useMutation({
+    mutationFn: async (expected: {operationId:string; targetId:string; challengeSha256:string; session:number; authority:string}) => {
+      const response: unknown = await apiFetch(`/api/v1/fleet/lifecycle/contained/operations/${encodeURIComponent(expected.operationId)}/bot-request`)
+      if (apiSessionVersion() !== expected.session || apiAuthority() !== expected.authority || !validContainedBotRequest(response, expected)) throw new Error('The bot request status did not match this approval handoff.')
+      return {requestRunId:response.requestRunId}
+    },
+  })
+  const containedStartHistory = useMutation({
+    mutationFn: async (expected: {stateBackend:string; operationId:string; targetId:string; sourceCommit:string; planDigest:string; challengeSha256:string; reviewRunId:number; session:number; authority:string}) => {
+      const response: unknown = await apiFetch(`/api/v1/fleet/lifecycle/contained/operations/${encodeURIComponent(expected.operationId)}/start-history`)
+      if (apiSessionVersion() !== expected.session || apiAuthority() !== expected.authority || !validContainedStartHistory(response, expected)) throw new Error('The contained start history did not match this reviewed operation.')
+      return response
+    },
   })
   const executionRequest = useMutation({
     mutationKey:['fleet-lifecycle',apiAuthority(),'execution-request'], gcTime:Infinity,
@@ -462,14 +623,18 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
   })
   const planSelection = useMutation({
     mutationFn: async ({ id, runId }: { id: string; runId: number }) => {
+      checkReadSession()
       const response = await apiFetch<NonNullable<LifecycleRecord['planSelection']>>(`/api/v1/fleet/lifecycle/operations/${encodeURIComponent(id)}/plan-selection`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({planRunId:runId}) })
+      checkReadSession()
       if (response.operationId !== id || response.planRunId !== runId || response.authorizesApply !== false) throw new Error('Selection response did not match the request.')
     },
     onSettled: () => { void result.refetch() },
   })
   const planVerification = useMutation({
     mutationFn: async (id: string) => {
+      checkReadSession()
       const response=await apiFetch<NonNullable<LifecycleRecord['planVerification']>>(`/api/v1/fleet/lifecycle/operations/${encodeURIComponent(id)}/plan-verification`,{method:'POST'})
+      checkReadSession()
       if (response.request?.operationId!==id || response.authorizesApply!==false) throw new Error('Verification response did not match the request.')
     },
     onSettled: () => { void result.refetch() },
@@ -502,9 +667,15 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
     setTargetInputError(''); registerTarget.mutate(body)
   }
   const record = result.data
+  const reportedRun = record?.planLaunch?.status === 'dispatch_reported' ? record.planLaunch.report?.runId : undefined
+  const planKey = JSON.stringify([record?.id, record?.planLaunch?.claim?.attemptId, reportedRun])
+  const planRun = planDraft?.key === planKey ? planDraft.value : String(reportedRun ?? '')
+  useEffect(() => { containedBotStatus.reset(); containedStartHistory.reset() }, [authority, sessionVersion, selected, record?.approvalChallenge?.bindingSha256, canReadContainedBotRequest, canReadContainedStartHistory])
+  const reviewKey = JSON.stringify([record?.id, record?.approvalChallenge?.bindingSha256, record?.approvalReviewSelection?.reviewRunId])
+  const reviewRun = reviewDraft?.key === reviewKey ? reviewDraft.value : ''
   const planTarget = useQuery({
     queryKey: ['fleet', 'manual-plan-target', apiAuthority(), record?.id, record?.targetId],
-    enabled: !!record && (canSelectPlan || canLaunchPlan) && record.action !== 'reconcile_external_removal' && record.phase === 'requested' && !record.planSelection && !record.planLaunch &&
+    enabled: !localContainedPlanning && !!record && (canSelectPlan || canLaunchPlan) && record.action !== 'reconcile_external_removal' && record.phase === 'requested' && !record.planSelection && !record.planLaunch &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(record.id) &&
       /^tgt_[0-9a-f]{64}$/.test(record.targetId),
     retry: false,
@@ -521,6 +692,36 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
   const stagingReview = !!record && !!reviewBinding && reviewBinding.targetId === record.targetId &&
     reviewBinding.target.provider === 'digitalocean' && reviewBinding.target.providerAccount === workStagingAccount &&
     reviewBinding.target.stateBackend === workStagingBackend && /^[0-9a-f]{40}$/.test(reviewBinding.sourceCommit)
+  const containedQualification = (!!record && !!reviewBinding && record.action === 'install' &&
+    reviewBinding.operationId === record.id && reviewBinding.targetId === record.targetId &&
+    reviewBinding.target.provider === 'none' && reviewBinding.target.providerAccount === 'isolated-loopback' &&
+    /^contained:\/\/qualification\/[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(reviewBinding.target.stateBackend) &&
+    record.phase === 'planned' &&
+    /^[0-9a-f]{64}$/.test(record.approvalChallenge?.bindingSha256 ?? '') && !record.approvalReviewSelection)
+  const containedBotExpected = !result.isError && containedQualification && record?.approvalChallenge ? {
+    session: apiSessionVersion(), authority: apiAuthority(), operationId: record.id,
+    targetId: record.targetId, challengeSha256: record.approvalChallenge.bindingSha256,
+  } : undefined
+  const containedBotForRecord = !!record && containedBotStatus.variables?.operationId === record.id &&
+    containedBotStatus.variables.session === apiSessionVersion() && containedBotStatus.variables.authority === apiAuthority() && containedBotStatus.variables.targetId === record.targetId && containedBotStatus.variables.challengeSha256 === record.approvalChallenge?.bindingSha256
+  const containedHistoryExpected = !result.isError && record && reviewBinding && record.plan && record.approvalChallenge && record.approvalReviewSelection && record.approvalReview && !record.approvalDenial &&
+    record.action === 'install' && record.phase === 'planned' && reviewBinding.operationId === record.id && reviewBinding.targetId === record.targetId &&
+    reviewBinding.target.provider === 'none' && reviewBinding.target.providerAccount === 'isolated-loopback' &&
+    /^contained:\/\/qualification\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(reviewBinding.target.stateBackend) &&
+    reviewBinding.sourceCommit === record.sourceCommit && reviewBinding.plan.digest === record.plan.digest && reviewBinding.plan.sourceCommit === record.sourceCommit &&
+    record.approvalReviewSelection.operationId === record.id && record.approvalReviewSelection.targetId === record.targetId &&
+    record.approvalReviewSelection.challengeSha256 === record.approvalChallenge.bindingSha256 && record.approvalReviewSelection.replacesReviewRunId === 0 &&
+    record.approvalReviewSelection.reviewRunId === record.approvalReview.reviewRunId && record.approvalReview.challengeSha256 === record.approvalChallenge.bindingSha256 &&
+    record.approvalReview.authorizesApply === false && record.approvalReview.requiresFreshStateVerification === true ? {
+      session: apiSessionVersion(), authority: apiAuthority(), operationId: record.id, targetId: record.targetId,
+      sourceCommit: record.sourceCommit, planDigest: record.plan.digest, challengeSha256: record.approvalChallenge.bindingSha256,
+      reviewRunId: record.approvalReview.reviewRunId, stateBackend: reviewBinding.target.stateBackend,
+    } : undefined
+  const containedHistoryForRecord = !!record && containedStartHistory.variables?.operationId === record.id &&
+    containedStartHistory.variables.session === apiSessionVersion() && containedStartHistory.variables.authority === apiAuthority() &&
+    containedStartHistory.variables.stateBackend === reviewBinding?.target.stateBackend && containedStartHistory.variables.targetId === record.targetId && containedStartHistory.variables.sourceCommit === record.sourceCommit &&
+    containedStartHistory.variables.planDigest === record.plan?.digest && containedStartHistory.variables.challengeSha256 === record.approvalChallenge?.bindingSha256 &&
+    containedStartHistory.variables.reviewRunId === record.approvalReview?.reviewRunId
   const externalReview = record?.approvalRequest?.binding
   const stagingExternalReview = !!record && !!externalReview && externalReview.targetId === record.targetId &&
     externalReview.accountId === workStagingAccount && record.plan?.account === workStagingAccount &&
@@ -559,7 +760,6 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
     if (record.reservationObservation?.status === 'held' && !record.approvalRequest && !alreadyRequested('approval-request')) offeredStages.push({stage:'approval-request',label:'Request approval preparation'})
     if (record.reservationObservation?.status === 'held' && record.approvalRequest?.binding.spacesWriterKeySHA256 && record.approvalRequest?.binding.sourceManifestSHA256 && !record.admissionObservation && !alreadyRequested('admit')) offeredStages.push({stage:'admit',label:'Request admission check'})
   }
-  const authority = apiAuthority()
   type RetainedSetup = {scope:string; key:string; request:string} & ({kind:'target'; account:string; backend:string; alias:string} | {kind:'operation'; targetId:string; action:string; source:string})
   const retainedSetup = retainedDurableIntents(`${authority}:fleet-`).flatMap<RetainedSetup>(item => {
     try {
@@ -709,10 +909,13 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
       <p>Request record phase: <strong>{record.phase}</strong> · {record.action} · revision {record.revision}</p>
       {canReadTopologyDraft && record.action==='change' && record.targetId==='tgt_db6f430350ca86311259b6d18fad75b5c90099ba06cc08961023039c8e0cc801' && <FleetTopologyDraft key={`${record.id}:${record.targetId}:${record.sourceCommit}`} binding={{operationId:record.id,targetId:record.targetId,sourceCommit:record.sourceCommit}} diagnosticAvailable={topologyDiagnosticAvailable} directoryAvailable={topologyDirectoryAvailable} revisionAvailable={topologyRevisionAvailable} revisionRequestAvailable={topologyRevisionRequestAvailable} canRequestRevision={canRequestTopologyRevision} canReadRequests={canReadTopologyRequests} canRequest={canRequestTopologyDraft && record.phase==='requested' && record.revision===1 && !record.planSelection} disabled={result.isFetching || result.isError || request.isPending || selectTarget.isPending || registerTarget.isPending} onPrepareChange={canRequest ? binding=>{request.reset();selectTarget.reset();registerTarget.reset();setTarget(binding.targetId);setAction('change');setSource('');setDraftHandoff({...binding,session:apiSessionVersion(),authority:apiAuthority()});sourceInput.current?.focus()} : undefined} />}
         {record.plan?.teardownOverlaySha256 && !record.executionRequest && !record.effectStart && <p role="status">Execution with this teardown source overlay is not yet qualified.</p>}
-      {canChallenge && record.phase === 'planned' && record.lifecyclePlanReview && !record.lifecyclePlanReview.resources.some(row => row.change === 'unknown') && !record.approvalChallenge && <button type="button" disabled={(challengeForRecord && challengeRequest.isPending) || result.isError || result.isFetching} onClick={() => challengeRequest.mutate(record.id)}>{(challengeForRecord && challengeRequest.isPending) ? 'Preparing review…' : 'Prepare approval handoff'}</button>}
+      {canChallenge && record.phase === 'planned' && record.lifecyclePlanReview && !record.lifecyclePlanReview.resources.some(row => row.change === 'unknown') && !record.approvalChallenge && <button type="button" disabled={(challengeForRecord && challengeRequest.isPending) || result.isError || result.isFetching} onClick={() => challengeRequest.mutate(record.id)}>{(challengeForRecord && challengeRequest.isPending) ? 'Requesting…' : localContainedPlanning ? 'Request local approval challenge' : 'Prepare approval handoff'}</button>}
+      {localContainedPlanning && record.approvalChallenge && !record.effectStart && <p>This is disposable local review evidence only. It is not approval, does not identify or launch a protected GitHub run, and does not enable execution.</p>}
       {(challengeForRecord && challengeRequest.isError) && <p role="alert">The approval handoff could not be confirmed. Reopen the operation before retrying.</p>}
-      {record.approvalChallenge && <div><h4>Approval handoff</h4><p>Challenge <code>{record.approvalChallenge.bindingSha256}</code> binds this plan and state to the selected account and backend. {record.effectStart ? 'This is the historical review binding for the recorded start.' : 'The challenge itself is not approval; state must be checked again before execution.'}</p>{!record.effectStart && (stagingReview ? <p>When the existing enable variables allow it, use two separate <code>workflow_dispatch</code> runs of the <a href="https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-lifecycle-review.yml" target="_blank" rel="noreferrer">protected GitHub review</a> in <code>antiartificial/norn-fleet</code> (repository ID <code>1344250967</code>). Both runs must target protected main at the same SHA <code>{record.approvalChallenge.binding.sourceCommit}</code>; this client has not verified main. First, <code>norn-work-staging-fleet[bot]</code> (ID <code>343804920</code>) dispatches required lowercase hex64 <code>binding_sha256={record.approvalChallenge.bindingSha256}</code>, <code>decision=request</code>, and <code>request_run_id=0</code>. Require attempt 1, a successful <code>validate</code> job, matching bot actor and triggering_actor, and run name <code>lifecycle-review-request-0-{record.approvalChallenge.bindingSha256}</code>. Then <code>antiartificial</code> (ID <code>3674118</code>) must independently and manually dispatch the same workflow with the same digest, <code>decision=approve</code> or <code>deny</code>, and <code>request_run_id</code> set to the positive decimal bot request run ID. Require attempt 1, a successful <code>validate</code> job, matching human actor and triggering_actor, the same main SHA, and run name <code>lifecycle-review-&lt;decision&gt;-&lt;bot-request-run-id&gt;-{record.approvalChallenge.bindingSha256}</code>. Submit only the human decision run ID below; never submit the bot request run. This is not an environment approval and does not execute anything.</p> : <p>Work-staging review guidance is unavailable for this target or source revision. Confirm the appropriate protected review path.</p>)}
-        {record.approvalReviewSelection && <p role="status">Review run <a href={`https://github.com/antiartificial/norn-fleet/actions/runs/${record.approvalReviewSelection.reviewRunId}`} target="_blank" rel="noreferrer">{record.approvalReviewSelection.reviewRunId}</a>: {record.approvalReview ? `independently verified at ${record.approvalReview.observedAt}.${record.effectStart?.status === 'scope_verified' ? ' The reviewed scope was verified; workload readiness remains unchecked.' : record.effectStart ? ' The start outcome is unconfirmed.' : ' This does not authorize execution; fresh state verification is required.'}` : 'selected; independent verification is not yet recorded. Check the GitHub review and verifier.'}</p>}
+      {record.approvalChallenge && <div><h4>Approval handoff</h4><p>Challenge <code>{record.approvalChallenge.bindingSha256}</code> binds this plan and state to the selected account and backend. {record.effectStart ? 'This is the historical review binding for the recorded start.' : 'The challenge itself is not approval; state must be checked again before execution.'}</p>{!record.effectStart && !record.approvalDenial && !localContainedPlanning && !containedQualification && (stagingReview ? <p>When the existing enable variables allow it, use two separate <code>workflow_dispatch</code> runs of the <a href="https://github.com/antiartificial/norn-fleet/actions/workflows/work-staging-lifecycle-review.yml" target="_blank" rel="noreferrer">protected GitHub review</a> in <code>antiartificial/norn-fleet</code> (repository ID <code>1344250967</code>). Both runs must target protected main at the same SHA <code>{record.approvalChallenge.binding.sourceCommit}</code>; this client has not verified main. First, <code>norn-work-staging-fleet[bot]</code> (ID <code>343804920</code>) dispatches required lowercase hex64 <code>binding_sha256={record.approvalChallenge.bindingSha256}</code>, <code>decision=request</code>, and <code>request_run_id=0</code>. Require attempt 1, a successful <code>validate</code> job, matching bot actor and triggering_actor, and run name <code>lifecycle-review-request-0-{record.approvalChallenge.bindingSha256}</code>. Then <code>antiartificial</code> (ID <code>3674118</code>) must independently and manually dispatch the same workflow with the same digest, <code>decision=approve</code> or <code>deny</code>, and <code>request_run_id</code> set to the positive decimal bot request run ID. Require attempt 1, a successful <code>validate</code> job, matching human actor and triggering_actor, the same main SHA, and run name <code>lifecycle-review-&lt;decision&gt;-&lt;bot-request-run-id&gt;-{record.approvalChallenge.bindingSha256}</code>. Submit only the human decision run ID below; never submit the bot request run. This is not an environment approval and does not execute anything.</p> : <p>Work-staging review guidance is unavailable for this target or source revision. Confirm the appropriate protected review path.</p>)}
+        {canReadContainedBotRequest && containedBotExpected && !record.effectStart && !record.approvalDenial && <div><h5>Review request</h5><p>Check whether the bot requested review for this local installation.</p><button type="button" disabled={(containedBotForRecord && containedBotStatus.isPending) || result.isFetching || result.isError} onClick={() => containedBotStatus.mutate(containedBotExpected)}>{containedBotForRecord && containedBotStatus.isPending ? 'Refreshing bot request…' : 'Refresh bot request status'}</button>{containedBotForRecord && containedBotStatus.isError && <p role="alert">The bot request could not be confirmed for this operation and challenge. No human decision is shown.</p>}{containedBotForRecord && containedBotStatus.isSuccess && <p role="status">Bot request run <code>{containedBotStatus.data.requestRunId}</code> was confirmed by the API for this operation and signed challenge. It is waiting for an independent human decision. A request is not approval and does not authorize execution.</p>}</div>}
+        {canReadContainedStartHistory && containedHistoryExpected && <div><h5>Local start history</h5><p>Read independently verified historical start observations for this exact contained attempt.</p><button type="button" disabled={(containedHistoryForRecord && containedStartHistory.isPending) || result.isFetching || result.isError} onClick={() => containedStartHistory.mutate(containedHistoryExpected)}>{containedHistoryForRecord && containedStartHistory.isPending ? 'Checking local start history…' : 'Check local start history'}</button>{containedHistoryForRecord && containedStartHistory.isError && <p role="alert">Local start history could not be verified for this active reviewed operation. No start observation is shown.</p>}{containedHistoryForRecord && containedStartHistory.isSuccess && <p role="status">Historical-only independent observation: admission recorded{containedStartHistory.data.start ? ', start recorded' : ''}{containedStartHistory.data.observed ? ', post-start observation recorded' : ''}. This does not authorize apply, prove completion, establish workload readiness, or release a fence.</p>}</div>}
+        {record.approvalReviewSelection && <p role="status">Review run <a href={`https://github.com/antiartificial/norn-fleet/actions/runs/${record.approvalReviewSelection.reviewRunId}`} target="_blank" rel="noreferrer">{record.approvalReviewSelection.reviewRunId}</a>: {record.approvalDenial ? `Denied at ${record.approvalDenial.evidence.observedAt}. Execution is blocked. Start a new operation for a revised plan.` : record.approvalReview ? `independently verified at ${record.approvalReview.observedAt}.${record.effectStart?.status === 'scope_verified' ? ' The reviewed scope was verified. Current workload health is unknown.' : record.effectStart ? ' The start outcome is unconfirmed.' : ' This does not authorize execution; fresh state verification is required.'}` : 'selected; independent verification is not yet recorded. Check the GitHub review and verifier.'}</p>}
         {canRequestExecution && record.phase === 'planned' && record.approvalReview && record.plan?.sourceManifestSha256 && !record.plan?.teardownOverlaySha256 && !record.executionRequest && !record.effectStart && <><button type="button" disabled={(executionStatus === 'pending') || (executionStatus === 'success') || (executionStatus === 'error') || executionPending !== 'clear' || externalPending !== 'clear' || result.isFetching || result.isError} onClick={() => startTracked('execution',record,() => executionRequest.mutate(record))}>{(executionStatus === 'pending') ? 'Requesting…' : 'Request execution'}</button><p>This queues a controller request for this reviewed plan. Fresh state checks, protected admission and fencing are still required before any effect.</p></>}
         {canRequestExecution && record.approvalReview && !record.plan?.sourceManifestSha256 && !record.executionRequest && !record.effectStart && <p role="status">This review lacks an initialized source manifest. Inspect any held fences before creating a new operation and approval.</p>}
         {(executionStatus === 'success') && !record.executionRequest && <p role="status">Execution request returned; waiting for authority readback. Reopen the operation if it does not appear.</p>}
@@ -727,27 +930,27 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
         {record.executionDispatch && !record.effectStart && <p role="status">Dispatch prepared at {record.executionDispatch.recordedAt}; delivery and effect are unconfirmed. Inspect the executor and journal before any recovery. Do not resend.</p>}
         {record.executionRequest?.status === 'queued' && record.executionPreflight && <p role="status">Last controller check at {record.executionPreflight.recordedAt}: {({review_unconfirmed:'the reviewed approval could not be verified',broker_unavailable:'the admission listener could not be reached',containment_unavailable:'the verifier reported that continuous writer and credential-issuer containment is unavailable',containment_unconfirmed:'the controller could not confirm whether the containment implementation is available',isolation_unconfirmed:'executor identity and writer isolation could not be confirmed',load_balancer_vpc_unknown:'the verifier reported a load balancer VPC association was unknown or missing; inspect the reviewed plan and its source',load_balancer_vpc_protected:'the verifier reported a load balancer association with a protected VPC; inspect the reviewed plan and management scope',protected_scope_unconfirmed:'protected management resources could not be verified against the plan; inspect management-scope evidence and the plan\'s VPC and tag associations; the cause was not reported',executor_unavailable:'executor readiness could not be confirmed; check the executor listener and its readiness checks',executor_not_ready:'the executor reported it was not ready; check its runtime and containment readiness',source_unconfirmed:'the protected source could not be verified',state_unconfirmed:'the reviewed state could not be verified',authority_changed:'the authority or registered target could not be confirmed against the controller configuration, or changed during the check'})[record.executionPreflight.detail ?? record.executionPreflight.code]}. This is a historical observation; reopen the operation for current progress.</p>}
         {record.reservationObservation && !record.effectStart && <p>Review selection is locked while the target reservation exists or cannot be confirmed.</p>}
-        {canSelectReview && stagingReview && !record.effectStart && !record.reservationObservation && <form onSubmit={event=>{event.preventDefault();const run=Number(reviewRun);const prior=record.approvalReviewSelection?.reviewRunId ?? 0;if(Number.isSafeInteger(run) && run>0 && run!==prior) reviewSelection.mutate({id:record.id,run,prior})}}><label>GitHub review run ID <input inputMode="numeric" pattern="[0-9]+" value={reviewRun} onChange={event=>setReviewRun(event.currentTarget.value)} required /></label>{' '}<button type="submit" disabled={(reviewForRecord && reviewSelection.isPending) || result.isError || result.isFetching}>{(reviewForRecord && reviewSelection.isPending) ? 'Selecting…' : record.approvalReviewSelection ? 'Select replacement review' : 'Select review run'}</button><p>Selection queues read-only verification. A replacement names the current run and fences its late result.</p></form>}
+        {canSelectReview && stagingReview && !record.approvalDenial && !record.effectStart && !record.reservationObservation && <form onSubmit={event=>{event.preventDefault();const run=Number(reviewRun);const prior=record.approvalReviewSelection?.reviewRunId ?? 0;if(Number.isSafeInteger(run) && run>0 && run!==prior) reviewSelection.mutate({id:record.id,run,prior})}}><label>GitHub review run ID <input inputMode="numeric" pattern="[0-9]+" value={reviewRun} onChange={event=>setReviewDraft({key:reviewKey, value:event.currentTarget.value})} required /></label>{' '}<button type="submit" disabled={(reviewForRecord && reviewSelection.isPending) || result.isError || result.isFetching}>{(reviewForRecord && reviewSelection.isPending) ? 'Selecting…' : record.approvalReviewSelection ? 'Select replacement review' : 'Select review run'}</button><p>Selection queues read-only verification. A replacement names the current run and fences its late result.</p></form>}
         {(reviewForRecord && reviewSelection.isError) && <p role="alert">The review selection could not be confirmed. Reopen the operation before retrying.</p>}
       </div>}
-      {record.planSelection && <p role="status">Protected plan run <a href={`https://github.com/antiartificial/norn-fleet/actions/runs/${record.planSelection.planRunId}`} target="_blank" rel="noreferrer">{record.planSelection.planRunId}</a> selected at {record.planSelection.requestedAt}. {record.lifecyclePlanReview ? 'The review is recorded below.' : record.planVerification ? 'Verification status is shown below.' : 'Selection is recorded; verification has not been requested.'} This does not approve or apply the plan.</p>}
+      {record.planSelection && <p role="status">{localContainedPlanning ? <>Local run <code>{record.planSelection.planRunId}</code></> : <>Protected plan run <a href={`https://github.com/antiartificial/norn-fleet/actions/runs/${record.planSelection.planRunId}`} target="_blank" rel="noreferrer">{record.planSelection.planRunId}</a></>} selected at {record.planSelection.requestedAt}. {record.lifecyclePlanReview ? 'The review is recorded below.' : record.planVerification ? 'Verification status is shown below.' : 'Selection is recorded; verification has not been requested.'} {localContainedPlanning ? 'This irreversible selection records disposable local evidence only; it does not approve, execute, or identify a protected GitHub run.' : 'This does not approve or apply the plan.'}</p>}
       {canLaunchPlan && record.action !== 'reconcile_external_removal' && record.phase === 'requested' && !record.planSelection && !record.planLaunch && (manualStagingTarget ? <button type="button" disabled={(launchStatus === 'pending') || (launchStatus === 'success') || (launchStatus === 'error') || launchPending !== 'clear' || result.isError || result.isFetching} onClick={() => startTracked('plan-launch',record,() => planLaunch.mutate(record))}>{(launchStatus === 'pending') ? 'Requesting…' : 'Request plan launch'}</button> : <p>{planTarget.isFetching ? 'Checking the registered target for plan launch…' : 'Plan launch is unavailable until the work-staging target is confirmed.'}</p>)}
-      {(canLaunchPlan || canSelectPlan) && record.action !== 'reconcile_external_removal' && record.phase === 'requested' && !record.planSelection && !record.planLaunch && !manualStagingTarget && !planTarget.isFetching && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(record.id) && /^tgt_[0-9a-f]{64}$/.test(record.targetId) && <button type="button" onClick={() => void planTarget.refetch()}>Recheck registered target</button>}
+      {!localContainedPlanning && (canLaunchPlan || canSelectPlan) && record.action !== 'reconcile_external_removal' && record.phase === 'requested' && !record.planSelection && !record.planLaunch && !manualStagingTarget && !planTarget.isFetching && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(record.id) && /^tgt_[0-9a-f]{64}$/.test(record.targetId) && <button type="button" onClick={() => void planTarget.refetch()}>Recheck registered target</button>}
       {(launchStatus === 'success') && !record.planLaunch && <p role="status">Launch request returned; waiting for authority readback. Reopen the operation if it does not appear.</p>}
       {(launchStatus === 'error') && !record.planLaunch && <p role="alert">The plan launch request could not be confirmed. Reopen the operation before retrying.</p>}
       {record.planLaunch && <p role="status">{record.planLaunch.status === 'queued' ? 'Plan launch queued; waiting for the controller.' : record.planLaunch.status === 'dispatch_unconfirmed' ? 'Plan launch claimed; dispatch is unconfirmed. Check GitHub and the controller before starting another run.' : record.planLaunch.status === 'dispatch_reported' ? 'The launcher reported a GitHub run; independent verification is still required.' : 'A plan run has been selected; selection alone does not establish which dispatch created it.'}{record.planLaunch.report && <> Reported run <a href={`https://github.com/antiartificial/norn-fleet/actions/runs/${record.planLaunch.report.runId}`} target="_blank" rel="noreferrer">{record.planLaunch.report.runId}</a>.</>}{record.planLaunch.claim && <> Attempt <code>{record.planLaunch.claim.attemptId}</code>.</>}</p>}
       {record.planVerification?.diagnostic && <p role="status">At {record.planVerification.diagnostic.recordedAt}, {record.planVerification.diagnostic.code === 'plan_state_review_required' ? 'the verifier reported a state change requiring separate review, such as drift, an import, a resource move or a deposed instance. Full source and state verification did not complete. No plan review or approval was recorded; inspect the protected plan. This report does not authorize a state change.' : record.planVerification.diagnostic.code === 'plan_inputs_changed' ? 'the verifier reported that an input changed during plan verification. No plan review or approval was recorded. Inspect the operation, target, source and current state before preparing another plan.' : 'the verifier reported that the candidate has failed, unresolved or unsupported checks. Full source and state verification did not complete. Inspect the protected plan and create a new operation with a corrected plan; this is not approval.'}</p>}
       {record.planVerification && <p role="status">{record.planVerification.status === 'queued' ? 'Plan verification queued; waiting for the verifier.' : record.planVerification.status === 'retry_queued' ? 'Retry queued; the previous verification attempt is fenced.' : record.planVerification.status === 'review_recorded' ? 'Verified plan review recorded.' : record.planVerification.diagnostic ? 'No verified plan review was recorded.' : 'Verifier claimed the request; dispatch or review is unconfirmed. Reopen this operation and inspect the verifier before retrying.'}</p>}
-      {canVerifyPlan && record.planSelection && !record.planVerification && record.phase === 'requested' && <button type="button" disabled={(verificationForRecord && planVerification.isPending) || result.isError || result.isFetching} onClick={() => planVerification.mutate(record.id)}>{(verificationForRecord && planVerification.isPending) ? 'Requesting…' : 'Request plan verification'}</button>}
+      {canVerifyPlan && record.planSelection && !record.planVerification && record.phase === 'requested' && <button type="button" disabled={(verificationForRecord && planVerification.isPending) || result.isError || result.isFetching} onClick={() => planVerification.mutate(record.id)}>{(verificationForRecord && planVerification.isPending) ? 'Requesting…' : localContainedPlanning ? 'Request local plan verification' : 'Request plan verification'}</button>}
       {record.planVerification?.claim?.attemptId && <p>Verification attempt {record.planVerification.claim.generation}: <code>{record.planVerification.claim.attemptId}</code></p>}
       {canRetryPlan && record.planVerification?.status === 'dispatch_unconfirmed' && !record.planVerification.diagnostic && record.planVerification.claim?.attemptId && <button type="button" disabled={(retryForRecord && planRetry.isPending) || result.isError || result.isFetching} onClick={() => planRetry.mutate({id:record.id, attemptId:record.planVerification!.claim!.attemptId!})}>{(retryForRecord && planRetry.isPending) ? 'Requesting retry…' : 'Retry plan verification'}</button>}
       {(retryForRecord && planRetry.isError && !(record.planVerification?.status === 'retry_queued' && record.planVerification.retry?.previousAttemptId === planRetry.variables?.attemptId) && record.planVerification?.claimedRetry?.previousAttemptId !== planRetry.variables?.attemptId) && <p role="alert">The retry could not be confirmed. Reopen the operation before taking another action.</p>}
       {(verificationForRecord && planVerification.isError) && <p role="alert">The verification request could not be confirmed. Reopen the operation before retrying.</p>}
       {canSelectPlan && record.action !== 'reconcile_external_removal' && record.phase === 'requested' && !record.planSelection && <div>
         <h4>Prepare a plan</h4>
-        {!record.planLaunch && launchPending === 'clear' && !(launchStatus === 'pending') && !(launchStatus === 'success') && !(launchStatus === 'error') && !result.isError && !result.isFetching && (planTarget.isFetching ? <p>Checking the registered target for plan guidance…</p> : manualStagingTarget && /^[0-9a-f]{40}$/.test(record.sourceCommit) && ['install','change','refresh','teardown'].includes(record.action) ? <p>No plan has been selected or dispatched by Norn. For this confirmed work-staging target, once the protected workflow is published and configured, open the <a href="https://github.com/antiartificial/norn-fleet/actions/workflows/plan.yml" target="_blank" rel="noreferrer">GitHub plan workflow</a>. Run it only if protected main currently points to source revision <code>{record.sourceCommit}</code>; this client has not verified main. Set <code>fleet_environment</code> to <code>staging/nyc3</code>, <code>lifecycle_operation_id</code> to <code>{record.id}</code>, and <code>lifecycle_action</code> to <code>{record.action}</code>. If main has moved, inspect the operation before creating a request for the intended revision.</p> : <p>Plan creation guidance is unavailable for this operation. Confirm its identity and target with the authority.</p>)}
-        <p>After the run succeeds, enter its run ID below. Selection is permanent for this operation; it does not approve or apply the plan. Request verification next.</p>
-        <form onSubmit={event => { event.preventDefault(); const id=Number(planRun); if (Number.isSafeInteger(id) && id>0) planSelection.mutate({id:record.id,runId:id}) }}><label>Protected plan run ID <input inputMode="numeric" pattern="[0-9]+" value={planRun} onChange={event => setPlanRun(event.currentTarget.value)} required /></label>{' '}<button type="submit" disabled={(selectionForRecord && planSelection.isPending) || result.isError || result.isFetching}>{(selectionForRecord && planSelection.isPending) ? 'Recording…' : 'Select plan run'}</button><p>This fixes the run for this operation. It does not dispatch, approve, or apply it.</p></form>
+        {!localContainedPlanning && !record.planLaunch && launchPending === 'clear' && !(launchStatus === 'pending') && !(launchStatus === 'success') && !(launchStatus === 'error') && !result.isError && !result.isFetching && (planTarget.isFetching ? <p>Checking the registered target for plan guidance…</p> : manualStagingTarget && /^[0-9a-f]{40}$/.test(record.sourceCommit) && ['install','change','refresh','teardown'].includes(record.action) ? <p>No plan has been selected or dispatched by Norn. For this confirmed work-staging target, once the protected workflow is published and configured, open the <a href="https://github.com/antiartificial/norn-fleet/actions/workflows/plan.yml" target="_blank" rel="noreferrer">GitHub plan workflow</a>. Run it only if protected main currently points to source revision <code>{record.sourceCommit}</code>; this client has not verified main. Set <code>fleet_environment</code> to <code>staging/nyc3</code>, <code>lifecycle_operation_id</code> to <code>{record.id}</code>, and <code>lifecycle_action</code> to <code>{record.action}</code>. If main has moved, inspect the operation before creating a request for the intended revision.</p> : <p>Plan creation guidance is unavailable for this operation. Confirm its identity and target with the authority.</p>)}
+        <p>{localContainedPlanning ? 'Enter a positive safe integer local run ID. Selection is irreversible for this operation, while all resulting evidence remains disposable and local; it does not launch, approve, or execute anything.' : <>{reportedRun ? 'Check that the reported run succeeded in GitHub. Its ID is filled in below.' : 'After the run succeeds, enter its run ID below.'} Selection is permanent for this operation. Request independent verification next.</>}</p>
+        <form onSubmit={event => { event.preventDefault(); const id=Number(planRun); if (Number.isSafeInteger(id) && id>0) planSelection.mutate({id:record.id,runId:id}) }}><label>{localContainedPlanning ? 'Local run ID' : 'Protected plan run ID'} <input inputMode="numeric" pattern="[0-9]+" value={planRun} onChange={event => setPlanDraft({key:planKey, value:event.currentTarget.value})} required /></label>{' '}<button type="submit" disabled={(selectionForRecord && planSelection.isPending) || result.isError || result.isFetching}>{(selectionForRecord && planSelection.isPending) ? 'Recording…' : localContainedPlanning ? 'Select local plan run' : 'Select plan run'}</button><p>{localContainedPlanning ? 'This records disposable local evidence and cannot be changed for this operation. It does not dispatch, approve, enable execution, or identify a protected GitHub run.' : 'This fixes the run for this operation. It does not dispatch, approve, or apply it.'}</p></form>
       </div>}
       {(selectionForRecord && planSelection.isError) && <p role="alert">The selection could not be confirmed. Reopen the operation before retrying; a different run requires a new operation.</p>}
       {record.reservationObservation?.status === 'held' && <p role="status">Target fence observed held at {record.reservationObservation.observedAt} · generation {record.reservationObservation.fenceGeneration} · authority epoch {record.reservationObservation.authorityEpoch}. This check does not authorize an apply.</p>}
@@ -767,7 +970,9 @@ export function FleetLifecycleLookup({ canBrowse = false, canBrowseTargets = fal
       {canInspect && record.backendObservation && record.reservationObservation?.status === 'held' && record.inspection?.status !== 'queued' && <button type="button" disabled={(inspectionForRecord && inspectionRequest.isPending) || result.isError || result.isFetching} onClick={() => { const prior = record.inspection?.request.attemptId ?? ''; const intent = durableIntent(`${apiAuthority()}:fleet-inspection:${record.id}`, { prior }); inspectionRequest.mutate({id:record.id, prior, intent}) }}>{(inspectionForRecord && inspectionRequest.isPending) ? 'Requesting inspection…' : record.inspection ? 'Request another inspection' : 'Request release preflight'}</button>}
       {(inspectionForRecord && inspectionRequest.isError && record.inspection?.request.attemptId!==inspectionRequest.variables?.intent.key.replace(/^norn-web-/,'')) && <p role="alert">The inspection request could not be confirmed. Reopen the operation; retrying the same request keeps its attempt ID.</p>}
       {record.effectStart?.status === 'outcome_unknown' && <p className="fleet-change-warning" role="status"><strong>Start recorded; effect outcome unknown.</strong> Inspect the journal, fence, provider and state evidence before any retry.</p>}
-      {record.effectStart?.status === 'scope_verified' && <p role="status"><strong>Reviewed state and provider scope verified at the terminal observation; current state may have changed.</strong> Workload readiness has not been checked; this observation does not release either fence.</p>}
+      {record.effectStart?.status === 'scope_verified' && <p role="status"><strong>Reviewed state and provider scope verified at the terminal observation; current state may have changed.</strong> {record.workloadObservation
+        ? <>The application answered a verified request at <time dateTime={record.workloadObservation.observedAt}>{record.workloadObservation.observedAt}</time>. Current health is unknown. Both fences require separate release.</>
+        : <>Workload readiness has not been checked. This observation does not release either fence.</>}</p>}
       {record.effectStart?.status === 'poststate_verified' && <p role="status"><strong>Post-state and provider absence verified at the terminal observation; current state may have changed.</strong> {record.terminalObservation?.contractReport ? 'The terminal verifier reported the Fleet contract check passed for the reviewed plan and post-state.' : 'This receipt does not record whether the Fleet contract check was verified.'} It does not release the fence or prove protected destroy.</p>}
       <dl><div><dt>Operation</dt><dd><code>{record.id}</code></dd></div><div><dt>Target</dt><dd><code>{record.targetId}</code></dd></div><div><dt>Source revision</dt><dd><code>{record.sourceCommit}</code></dd></div>
         {record.plan && <><div><dt>Plan digest</dt><dd><code>{record.plan.digest}</code></dd></div>{record.plan.teardownOverlaySha256 && <div><dt>Teardown source overlay</dt><dd><code>{record.plan.teardownOverlaySha256}</code> · Execution is not yet qualified.</dd></div>}{record.plan.sourceManifestSha256 && <div><dt>Initialized source manifest</dt><dd><code>{record.plan.sourceManifestSha256}</code> · Execution binding requires separate verification.</dd></div>}<div><dt>Provider account</dt><dd>{record.plan.account}</dd></div><div><dt>State</dt><dd>{record.plan.state.absent ? 'No prior state object' : <>{record.plan.state.lineage} · serial {record.plan.state.serial} · version {record.plan.state.backendVersion}</>}</dd></div></>}

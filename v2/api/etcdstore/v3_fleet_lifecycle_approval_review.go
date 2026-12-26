@@ -29,6 +29,16 @@ type LifecycleApprovalReviewSelection struct {
 	RequestedAt         time.Time `json:"requestedAt"`
 	AuthorizesApply     bool      `json:"authorizesApply"`
 }
+
+// Only the store proof carries publisher identity. The public v1 selection
+// and legacy signature bytes stay unchanged.
+type signedSelectionMaterial struct {
+	LifecycleApprovalReviewSelection
+	ContainedRequestRunID      uint64 `json:"containedRequestRunId,omitempty"`
+	ContainedPublisher         string `json:"containedPublisher,omitempty"`
+	ContainedDecision          string `json:"containedDecision,omitempty"`
+	ContainedObservationSHA256 string `json:"containedObservationSha256,omitempty"`
+}
 type LifecycleApprovalReviewEvidence struct {
 	ChallengeSHA256  string    `json:"challengeSha256"`
 	ReviewRunID      uint64    `json:"reviewRunId"`
@@ -41,6 +51,7 @@ type LifecycleApprovalReviewEvidence struct {
 	ObservedAt       time.Time `json:"observedAt"`
 }
 type LifecycleApprovalReviewObservation struct {
+	ContainedAttestation           string                          `json:"containedAttestation,omitempty"`
 	SchemaVersion                  string                          `json:"schemaVersion"`
 	OperationID                    string                          `json:"operationId"`
 	TargetID                       string                          `json:"targetId"`
@@ -50,8 +61,8 @@ type LifecycleApprovalReviewObservation struct {
 	AuthorizesApply                bool                            `json:"authorizesApply"`
 }
 type lifecycleApprovalReviewSelectionProof struct {
-	Material  LifecycleApprovalReviewSelection `json:"material"`
-	Signature store.AcceptanceSignature        `json:"signature"`
+	Material  signedSelectionMaterial   `json:"material"`
+	Signature store.AcceptanceSignature `json:"signature"`
 }
 type lifecycleApprovalReviewObservationProof struct {
 	Material  LifecycleApprovalReviewObservation `json:"material"`
@@ -88,11 +99,11 @@ func (s *V3OperationStore) readLifecycleApprovalReviewSelectionKey(ctx context.C
 	if json.Unmarshal(rows.Kvs[0].Value, &proof) != nil {
 		return zero, ErrLifecycleIntentConflict
 	}
-	item := proof.Material
+	item := proof.Material.LifecycleApprovalReviewSelection
 	if item.SchemaVersion != "norn.fleet-lifecycle-approval-review-selection/v1" || item.OperationID != id || item.TargetID == "" || !lifecycleSHA.MatchString(item.ChallengeSHA256) || !validLifecycleReviewID(item.ReviewRunID) || (expectedRun != 0 && item.ReviewRunID != expectedRun) || (item.ReplacesReviewRunID != 0 && !validLifecycleReviewID(item.ReplacesReviewRunID)) || item.ReplacesReviewRunID == item.ReviewRunID || !validLifecycleDispatcher(item.RequestedBy) || item.RequestedAt.IsZero() || item.AuthorizesApply {
 		return zero, ErrLifecycleIntentConflict
 	}
-	raw, err := json.Marshal(item)
+	raw, err := json.Marshal(proof.Material)
 	if err != nil {
 		return zero, err
 	}
@@ -105,6 +116,9 @@ func (s *V3OperationStore) readLifecycleApprovalReviewSelectionKey(ctx context.C
 	}
 	if item.TargetID != challenge.Binding.TargetID || item.ChallengeSHA256 != challenge.BindingSHA256 || item.RequestedAt.Before(challenge.RequestedAt) {
 		return zero, ErrLifecycleIntentConflict
+	}
+	if err = s.checkContainedPublication(ctx, proof.Material, rows.Kvs[0].ModRevision); err != nil {
+		return zero, err
 	}
 	return item, nil
 }
@@ -161,6 +175,9 @@ func (s *V3OperationStore) SelectLifecycleApprovalReview(ctx context.Context, id
 	if s == nil || uuid.Validate(id) != nil || !validLifecycleReviewID(run) || (replaces != 0 && !validLifecycleReviewID(replaces)) || run == replaces || !validLifecycleDispatcher(actor) {
 		return zero, false, operator.ErrInvalid
 	}
+	if _, err := s.ReadLifecycleApprovalDenial(ctx, id); err == nil || !errors.Is(err, ErrNotFound) {
+		return zero, false, ErrLifecycleIntentConflict
+	}
 	existing, err := s.ReadLifecycleApprovalReviewSelection(ctx, id)
 	if err == nil && existing.ReviewRunID == run && existing.ReplacesReviewRunID == replaces {
 		if existing.RequestedBy != actor {
@@ -216,7 +233,7 @@ func (s *V3OperationStore) SelectLifecycleApprovalReview(ctx context.Context, id
 	if err != nil {
 		return zero, false, err
 	}
-	proof, err := json.Marshal(lifecycleApprovalReviewSelectionProof{Material: item, Signature: sig})
+	proof, err := json.Marshal(lifecycleApprovalReviewSelectionProof{Material: signedSelectionMaterial{LifecycleApprovalReviewSelection: item}, Signature: sig})
 	if err != nil {
 		return zero, false, err
 	}
@@ -231,6 +248,7 @@ func (s *V3OperationStore) SelectLifecycleApprovalReview(ctx context.Context, id
 			return zero, false, ErrLifecycleIntentConflict
 		}
 	}
+	compares = append(compares, clientv3.Compare(clientv3.CreateRevision(s.containedReviewRequestKey(id)), "=", 0))
 	historyKey := s.lifecycleApprovalReviewHistoryKey(id, run)
 	compares = append(compares, clientv3.Compare(clientv3.CreateRevision(historyKey), "=", 0))
 	if replaces == 0 {
@@ -240,6 +258,7 @@ func (s *V3OperationStore) SelectLifecycleApprovalReview(ctx context.Context, id
 	// selected review atomically with reservation acquisition; otherwise a
 	// replacement could invalidate an in-flight admission after it starts.
 	compares = append(compares, clientv3.Compare(clientv3.CreateRevision(s.reviewedLifecycleReservationKey(id)), "=", 0))
+	compares = append(compares, clientv3.Compare(clientv3.CreateRevision(s.lifecycleApprovalDenialKey(id)), "=", 0))
 	txn, err := s.kv.Txn(ctx).If(compares...).Then(clientv3.OpPut(s.lifecycleApprovalReviewSelectionKey(id), string(proof)), clientv3.OpPut(historyKey, string(proof))).Commit()
 	if err != nil {
 		return zero, false, &store.AcceptanceIndeterminateError{Err: err}
@@ -320,6 +339,9 @@ func (s *V3OperationStore) ReadLifecycleApprovalReviewRun(ctx context.Context, i
 	if item.TargetID != selection.TargetID || e.ChallengeSHA256 != selection.ChallengeSHA256 || e.ReviewRunID != selection.ReviewRunID || e.SourceCommit != challenge.Binding.SourceCommit || e.ObservedAt.Before(selection.RequestedAt) || item.RecordedAt.Before(selection.RequestedAt) {
 		return zero, ErrLifecycleIntentConflict
 	}
+	if !validArchivedAttestation(challenge, item.ContainedAttestation, id, e) {
+		return zero, ErrLifecycleIntentConflict
+	}
 	return item, nil
 }
 func (s *V3OperationStore) RecordLifecycleApprovalReview(ctx context.Context, id string, e LifecycleApprovalReviewEvidence) (LifecycleApprovalReviewObservation, error) {
@@ -364,10 +386,23 @@ func (s *V3OperationStore) RecordLifecycleApprovalReview(ctx context.Context, id
 	if selection != initialSelection || challenge != initialChallenge {
 		return zero, ErrLifecycleIntentConflict
 	}
+	// Scope is checked again inside the revision window used by this CAS.
+	var attestation string
+	target := challenge.Binding.Target
+	if target.Provider == containedLifecycleProvider || strings.HasPrefix(target.StateBackend, "contained:") {
+		attestation, _ = ctx.Value(containedReceiptKey{}).(string)
+		if !verifyReviewAttestation(s.containedReviewPin, attestation, id, e) {
+			return zero, ErrLifecycleIntentConflict
+		}
+		if e.RepositoryID != containedLifecycleRepositoryID || e.EnvironmentID != containedLifecycleEnvironmentID ||
+			e.ReviewerID != containedLifecycleReviewerID || s.CheckContainedReviewScope(ctx, id) != nil {
+			return zero, ErrLifecycleIntentConflict
+		}
+	}
 	if selection.ChallengeSHA256 != e.ChallengeSHA256 || selection.ReviewRunID != e.ReviewRunID || e.SourceCommit != challenge.Binding.SourceCommit || e.ObservedAt.Before(selection.RequestedAt) {
 		return zero, ErrLifecycleIntentConflict
 	}
-	item := LifecycleApprovalReviewObservation{SchemaVersion: "norn.fleet-lifecycle-approval-review-observation/v1", OperationID: id, TargetID: selection.TargetID, Evidence: e, RecordedAt: now, RequiresFreshStateVerification: true}
+	item := LifecycleApprovalReviewObservation{ContainedAttestation: attestation, SchemaVersion: "norn.fleet-lifecycle-approval-review-observation/v1", OperationID: id, TargetID: selection.TargetID, Evidence: e, RecordedAt: now, RequiresFreshStateVerification: true}
 	raw, err := json.Marshal(item)
 	if err != nil {
 		return zero, err
@@ -386,6 +421,7 @@ func (s *V3OperationStore) RecordLifecycleApprovalReview(ctx context.Context, id
 	}
 	key := s.lifecycleApprovalReviewObservationKey(id, e.ReviewRunID)
 	compares = append(compares, clientv3.Compare(clientv3.CreateRevision(key), "=", 0))
+	compares = append(compares, clientv3.Compare(clientv3.CreateRevision(s.lifecycleApprovalDenialKey(id)), "=", 0))
 	txn, err := s.kv.Txn(ctx).If(compares...).Then(clientv3.OpPut(key, string(proof))).Commit()
 	if err != nil {
 		return zero, &store.AcceptanceIndeterminateError{Err: err}
@@ -400,7 +436,18 @@ func (s *V3OperationStore) RecordLifecycleApprovalReview(ctx context.Context, id
 // lack a signed observation. Verification is read-only; competing publishers
 // are serialized by the selection CAS and one observation per run.
 func (s *V3OperationStore) ListLifecycleApprovalReviewSelections(ctx context.Context, cursor string) ([]LifecycleApprovalReviewSelection, string, error) {
-	if s == nil {
+	return s.listLifecycleApprovalSelections(ctx, cursor, false)
+}
+
+// Qualification selections are never routed to a provider verifier.
+func (s *V3OperationStore) listLifecycleApprovalSelections(ctx context.Context, cursor string, contained bool) ([]LifecycleApprovalReviewSelection, string, error) {
+	return s.lifecycleReviewSelectionPage(ctx, cursor, contained, 128)
+}
+
+// The limit applies to raw selections. An empty filtered page may still
+// have a continuation cursor for a later selection in this lane.
+func (s *V3OperationStore) lifecycleReviewSelectionPage(ctx context.Context, cursor string, contained bool, limit int64) ([]LifecycleApprovalReviewSelection, string, error) {
+	if s == nil || limit < 1 || limit > 128 {
 		return nil, "", operator.ErrInvalid
 	}
 	prefix := s.prefix + "/v3/fleet-lifecycle/approval-review-selections/"
@@ -411,7 +458,7 @@ func (s *V3OperationStore) ListLifecycleApprovalReviewSelections(ctx context.Con
 		}
 		start = prefix + cursor + "\x00"
 	}
-	rows, err := s.kv.Get(ctx, start, clientv3.WithRange(clientv3.GetPrefixRangeEnd(prefix)), clientv3.WithLimit(128))
+	rows, err := s.kv.Get(ctx, start, clientv3.WithRange(clientv3.GetPrefixRangeEnd(prefix)), clientv3.WithLimit(limit))
 	if err != nil {
 		return nil, "", err
 	}
@@ -427,8 +474,32 @@ func (s *V3OperationStore) ListLifecycleApprovalReviewSelections(ctx context.Con
 		if err != nil {
 			return nil, "", err
 		}
+		if _, denialErr := s.ReadLifecycleApprovalDenial(ctx, id); denialErr == nil {
+			continue
+		} else if !errors.Is(denialErr, ErrNotFound) {
+			return nil, "", denialErr
+		}
 		observed, err := s.ReadLifecycleApprovalReview(ctx, id)
 		if errors.Is(err, ErrNotFound) {
+			if _, denialErr := s.ReadLifecycleApprovalDenial(ctx, id); denialErr == nil {
+				continue
+			} else if !errors.Is(denialErr, ErrNotFound) {
+				return nil, "", denialErr
+			}
+			challenge, err := s.ReadLifecycleApprovalChallenge(ctx, id)
+			if err != nil {
+				return nil, "", err
+			}
+			target := challenge.Binding.Target
+			isolated := target.Provider == containedLifecycleProvider || strings.HasPrefix(target.StateBackend, "contained:")
+			if isolated != contained {
+				continue
+			}
+			if contained && (target.Provider != containedLifecycleProvider || target.ProviderAccount != containedLifecycleAccount ||
+				!validContainedBackend(target.StateBackend) || challenge.Binding.SourceCommit != containedLifecycleSourceCommit ||
+				challenge.Binding.Action != "install" || selection.ReplacesReviewRunID != 0) {
+				continue
+			}
 			result = append(result, selection)
 		} else if err != nil {
 			return nil, "", err
@@ -440,4 +511,24 @@ func (s *V3OperationStore) ListLifecycleApprovalReviewSelections(ctx context.Con
 		last = ""
 	}
 	return result, last, nil
+}
+
+// SelectContainedReview lets the operator select a first decision without
+// enabling the normal provider review endpoints on a qualification install.
+func (s *V3OperationStore) SelectContainedReview(ctx context.Context, id string, run, replaces uint64, actor string) (LifecycleApprovalReviewSelection, bool, error) {
+	var zero LifecycleApprovalReviewSelection
+	if s == nil || replaces != 0 || !canonicalContainedID(id) {
+		return zero, false, operator.ErrInvalid
+	}
+	ch, err := s.ReadLifecycleApprovalChallenge(ctx, id)
+	if err != nil {
+		return zero, false, err
+	}
+	b := ch.Binding
+	if b.Target.Provider != containedLifecycleProvider || b.Target.ProviderAccount != containedLifecycleAccount || !validContainedBackend(b.Target.StateBackend) ||
+		b.SourceCommit != containedLifecycleSourceCommit || b.Action != "install" || !b.Plan.State.Absent || b.Plan.SourceManifestSHA256 != containedSourceManifest ||
+		b.Plan.DatabaseScopeSHA256 != containedEmptyDatabaseScope || b.Plan.ResourceReviewSHA256 != containedReviewHash(b.PlanRunID, b.VerificationAttemptID) {
+		return zero, false, ErrLifecycleIntentConflict
+	}
+	return s.SelectLifecycleApprovalReview(ctx, id, run, replaces, actor)
 }

@@ -2,13 +2,17 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"net/http"
+	"net/url"
 	"norn/v2/api/etcdstore"
+	"norn/v2/api/fleet/lifecycle"
 	"norn/v2/api/fleet/operator"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -18,6 +22,35 @@ type LifecycleApprovalReviewStore interface {
 	ReadLifecycleApprovalReview(context.Context, string) (etcdstore.LifecycleApprovalReviewObservation, error)
 	ReadLifecycleApprovalReviewRun(context.Context, string, uint64) (etcdstore.LifecycleApprovalReviewObservation, error)
 	ListLifecycleApprovalReviewSelections(context.Context, string) ([]etcdstore.LifecycleApprovalReviewSelection, string, error)
+}
+
+type lifecycleApprovalChallengeReader interface {
+	ReadLifecycleApprovalChallenge(context.Context, string) (etcdstore.LifecycleApprovalChallenge, error)
+}
+
+func requireGenericLifecycleReviewTarget(w http.ResponseWriter, r *http.Request, state any, id string) bool {
+	reader, ok := state.(lifecycleApprovalChallengeReader)
+	if !ok {
+		WriteControlProblem(w, r, http.StatusServiceUnavailable, "lifecycle_review_target_unavailable", "signed lifecycle review target unavailable")
+		return false
+	}
+	challenge, err := reader.ReadLifecycleApprovalChallenge(r.Context(), id)
+	target := challenge.Binding.Target
+	canonical, targetID, canonicalErr := lifecycle.CanonicalTarget(target)
+	if err != nil || canonicalErr != nil || challenge.Binding.OperationID != id || challenge.Binding.TargetID != targetID || canonical != target {
+		WriteControlProblem(w, r, http.StatusServiceUnavailable, "lifecycle_review_target_unavailable", "signed lifecycle review target could not be verified")
+		return false
+	}
+	backend, err := url.Parse(canonical.StateBackend)
+	if err != nil {
+		WriteControlProblem(w, r, http.StatusServiceUnavailable, "lifecycle_review_target_unavailable", "signed lifecycle review target could not be verified")
+		return false
+	}
+	if canonical.Provider == "none" || strings.EqualFold(backend.Scheme, "contained") {
+		WriteControlProblem(w, r, http.StatusForbidden, "lifecycle_review_target_forbidden", "generic work-staging review does not accept provider-none or contained targets")
+		return false
+	}
+	return true
 }
 
 func lifecycleApprovalReviewVerifier(r *http.Request) bool {
@@ -47,6 +80,11 @@ func FleetLifecycleApprovalReviewSelection(state LifecycleApprovalReviewStore) h
 			WriteControlProblem(w, r, http.StatusServiceUnavailable, "lifecycle_review_unavailable", "review authority unavailable")
 			return
 		}
+		// Only the dedicated selector validates the isolated first-run policy.
+		// A generic operator route must never bypass that check or replace it.
+		if _, isolated := state.(containedSelector); !isolated && !requireGenericLifecycleReviewTarget(w, r, state, id) {
+			return
+		}
 		actor := p.TokenID
 		if p.DeviceID != "" {
 			actor = p.DeviceID
@@ -73,13 +111,16 @@ func FleetLifecycleApprovalReviewSelection(state LifecycleApprovalReviewStore) h
 	}
 }
 func FleetLifecycleApprovalReview(state LifecycleApprovalReviewStore) http.HandlerFunc {
+	return lifecycleApprovalReview(state, providerReviewAccess)
+}
+func lifecycleApprovalReview(state LifecycleApprovalReviewStore, access reviewAccess) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !lifecycleApprovalReviewVerifier(r) {
+		if !access.verify(r) {
 			WriteControlProblem(w, r, http.StatusForbidden, "lifecycle_review_verifier_required", "a dedicated lifecycle approval review verifier credential is required")
 			return
 		}
 		id := chi.URLParam(r, "operationID")
-		if uuid.Validate(id) != nil || len(r.URL.Query()) != 0 {
+		if !canonicalReviewOperation(id) || r.URL.RawQuery != "" {
 			WriteControlProblem(w, r, http.StatusBadRequest, "invalid_lifecycle_review", "exact operation required")
 			return
 		}
@@ -87,8 +128,11 @@ func FleetLifecycleApprovalReview(state LifecycleApprovalReviewStore) http.Handl
 			WriteControlProblem(w, r, http.StatusServiceUnavailable, "lifecycle_review_unavailable", "review authority unavailable")
 			return
 		}
+		if !access.target(w, r, state, id) {
+			return
+		}
 		if r.Method == http.MethodGet {
-			if r.ContentLength != 0 {
+			if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
 				WriteControlProblem(w, r, http.StatusBadRequest, "invalid_lifecycle_review", "readback has no body")
 				return
 			}
@@ -118,7 +162,12 @@ func FleetLifecycleApprovalReview(state LifecycleApprovalReviewStore) http.Handl
 			return
 		}
 		var input etcdstore.LifecycleApprovalReviewEvidence
-		if decodeControlJSON(w, r, &input) != nil {
+		fields, decodeErr := decodeLifecycleEvidenceFields(w, r, map[string]bool{
+			"challengeSha256": false, "reviewRunId": false, "repositoryId": false, "environmentId": false, "reviewerId": false,
+			"workflowSha256": false, "transcriptSha256": false, "sourceCommit": false, "observedAt": false,
+		})
+		data, encodeErr := json.Marshal(fields)
+		if r.Method != http.MethodPost || decodeErr != nil || encodeErr != nil || json.Unmarshal(data, &input) != nil {
 			WriteControlProblem(w, r, http.StatusBadRequest, "invalid_lifecycle_review", "exact review evidence required")
 			return
 		}
@@ -141,8 +190,16 @@ func FleetLifecycleApprovalReview(state LifecycleApprovalReviewStore) http.Handl
 }
 
 func FleetLifecycleApprovalReviewQueue(state LifecycleApprovalReviewStore) http.HandlerFunc {
+	var page reviewPage
+	if state != nil {
+		page = state.ListLifecycleApprovalReviewSelections
+	}
+	return lifecycleReviewQueue(page, lifecycleApprovalReviewVerifier, "norn.fleet-lifecycle-approval-review-queue/v1")
+}
+
+func lifecycleReviewQueue(page reviewPage, verify func(*http.Request) bool, schema string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !lifecycleApprovalReviewVerifier(r) {
+		if !verify(r) {
 			WriteControlProblem(w, r, http.StatusForbidden, "lifecycle_review_verifier_required", "a dedicated lifecycle approval review verifier credential is required")
 			return
 		}
@@ -151,11 +208,11 @@ func FleetLifecycleApprovalReviewQueue(state LifecycleApprovalReviewStore) http.
 			WriteControlProblem(w, r, http.StatusBadRequest, "invalid_lifecycle_review_cursor", "invalid queue cursor")
 			return
 		}
-		if state == nil {
+		if page == nil {
 			WriteControlProblem(w, r, http.StatusServiceUnavailable, "lifecycle_review_unavailable", "review queue unavailable")
 			return
 		}
-		items, next, err := state.ListLifecycleApprovalReviewSelections(r.Context(), q.Get("cursor"))
+		items, next, err := page(r.Context(), q.Get("cursor"))
 		if errors.Is(err, operator.ErrInvalid) {
 			WriteControlProblem(w, r, http.StatusBadRequest, "invalid_lifecycle_review_cursor", "invalid queue cursor")
 			return
@@ -165,6 +222,11 @@ func FleetLifecycleApprovalReviewQueue(state LifecycleApprovalReviewStore) http.
 			return
 		}
 		preventSensitiveResponseCaching(w)
-		writeJSON(w, map[string]any{"schemaVersion": "norn.fleet-lifecycle-approval-review-queue/v1", "items": items, "nextCursor": next, "authorizesApply": false})
+		writeJSON(w, map[string]any{"schemaVersion": schema, "items": items, "nextCursor": next, "authorizesApply": false})
 	}
+}
+
+func canonicalReviewOperation(id string) bool {
+	parsed, err := uuid.Parse(id)
+	return err == nil && parsed.String() == id
 }

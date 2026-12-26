@@ -88,8 +88,50 @@ func main() {
 		log.Fatalf("control backend: %v", err)
 	}
 	cfg := config.Load()
+	reserveID := os.Getenv("NORN_LOCAL_RESERVE_OPERATION")
+	localReserve := len(os.Args) == 2 && os.Args[1] == localReserveArgument
+	if reserveID != "" || (len(os.Args) > 1 && os.Args[1] == localReserveArgument) {
+		if !localReserve || !validHeldID(reserveID) || !cfg.FleetContainedReviewVerifierEnabled || startupCfg.StartupMode != startup.ModeActive || startupCfg.SchemaMode == startup.SchemaModeMigrateOnly {
+			log.Fatal(errLocalReserve)
+		}
+	}
+	localStart := len(os.Args) == 2 && os.Args[1] == containedStartArgument
+	if localStart || os.Getenv("NORN_LOCAL_START_CREDENTIALS") != "" || os.Getenv("NORN_LOCAL_START_SHA256") != "" || (len(os.Args) > 1 && os.Args[1] == containedStartArgument) {
+		if !localStart || !cfg.FleetContainedReviewVerifierEnabled || startupCfg.StartupMode != startup.ModeActive || startupCfg.SchemaMode == startup.SchemaModeMigrateOnly || os.Getenv("NORN_LOCAL_START_CREDENTIALS") == "" || os.Getenv("NORN_LOCAL_START_SHA256") == "" {
+			log.Fatal(errPrivateStart)
+		}
+	}
+	if cfg.FleetContainedReviewVerifierEnabled && ((!localStart && !localReserve && len(os.Args) != 1) || startupCfg.SchemaMode == startup.SchemaModeMigrateOnly || startupCfg.StartupMode == startup.ModePassive) {
+		log.Fatal("isolated review credentials require the foreground runtime")
+	}
+	if err := loadLocalReviewCredentials(cfg, backendCfg, os.Getenv("CREDENTIALS_DIRECTORY")); err != nil {
+		log.Fatal(err)
+	}
 	if err := validateControlSecurityForBackend(cfg, backendCfg); err != nil {
 		log.Fatalf("security configuration: %v", err)
+	}
+	if localReserve {
+		request, readErr := readLocalPlan(os.Stdin, reserveID)
+		if readErr != nil || runEtcdFleetMode(cfg, backendCfg, nil, request) != nil {
+			log.Fatal(errLocalReserve)
+		}
+		return
+	}
+	if localStart {
+		request, readErr := readLocalStart(os.Stdin, os.Getenv("NORN_LOCAL_START_SHA256"))
+		if readErr != nil || runEtcdFleetMode(cfg, backendCfg, &request, nil) != nil {
+			log.Fatal(errPrivateStart)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == containedInstallArgument {
+		if len(os.Args) != 2 {
+			log.Fatal("unexpected local bootstrap arguments")
+		}
+		if err := installLocalReview(cfg, backendCfg, os.Getenv("NORN_LOCAL_REVIEW_BUNDLE")); err != nil {
+			log.Fatalf("local review bootstrap failed, retain and isolate the fixture: %v", err)
+		}
+		return
 	}
 	if handled, err := runEtcdManagedCredentialBootstrap(os.Args[1:], cfg, backendCfg); handled {
 		if err != nil {
@@ -834,8 +876,10 @@ func main() {
 		r.Post("/v1/auth/step-up/challenges/{id}/verify", h.VerifyStepUpChallenge)
 		r.Get("/v1/apps", h.ListApps)
 		r.Post("/v1/apps", h.CreateApp)
-		if err := registerLaunch(r, os.Getenv("NORN_LAUNCH_CONFIG")); err != nil {
-			log.Fatal(err)
+		if !cfg.IsAppCatalogReadOnly() && !cfg.IsFleetAuthorityOnly() {
+			if err := registerLaunchLocal(r, os.Getenv("NORN_LAUNCH_CONFIG"), localExecutorRoot(cfg)); err != nil {
+				log.Fatal(err)
+			}
 		}
 		r.With(handler.ValidateAppID).Get("/v1/apps/{id}", h.GetApp)
 		r.With(handler.ValidateAppID).Get("/v1/apps/{id}/scale-status", h.GetAppScaleStatus)
@@ -2328,8 +2372,8 @@ func validateFleetAuthorityOnly(cfg *config.Config, profile, environment string)
 	if strings.TrimSpace(cfg.FleetConfig) == "" || strings.TrimSpace(cfg.FleetGitHubAppID) == "" || cfg.FleetGitHubInstallationID <= 0 || strings.TrimSpace(cfg.FleetGitHubPrivateKeyFile) == "" || strings.TrimSpace(cfg.FleetGitHubRepository) == "" || strings.TrimSpace(cfg.FleetGitHubConfigPath) == "" || cfg.FleetGitHubEnvironment != "staging" || strings.TrimRight(strings.TrimSpace(cfg.FleetGitHubAPIBaseURL), "/") != "https://api.github.com" {
 		return fmt.Errorf("Fleet authority-only mode requires a complete staging Fleet GitHub App and NORN_FLEET_CONFIG")
 	}
-	if strings.TrimSpace(cfg.GitHubActionsOIDCAudience) == "" || strings.TrimSpace(cfg.GitHubActionsOIDCJWKSURL) != "https://token.actions.githubusercontent.com/.well-known/jwks" || strings.TrimSpace(cfg.GitHubActionsFleetAllowedRepository) == "" || len(cfg.GitHubActionsFleetAllowedWorkflowRefs) == 0 || !exactStringSet(cfg.GitHubActionsAllowedRefs, "refs/heads/main") || !(exactStringSet(cfg.GitHubActionsAllowedEvents, "push", "workflow_dispatch") || exactStringSet(cfg.GitHubActionsAllowedEvents, "push", "workflow_dispatch", "workflow_run")) || !(exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "staging") || exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "work-staging")) || !(exactStringSet(cfg.GitHubActionsFleetAllowedIntents, "apply", "recover") || exactStringSet(cfg.GitHubActionsFleetAllowedIntents, "apply", "recover", handler.FleetObserveIntent)) {
-		return fmt.Errorf("Fleet authority-only mode requires exact GitHub Actions Fleet OIDC repository/workflow, protected main ref, push/workflow_dispatch events (optionally workflow_run for work-staging recovery), one staging or work-staging GitHub environment, and apply/recover intents (plus the optional observe intent)")
+	if strings.TrimSpace(cfg.GitHubActionsOIDCAudience) == "" || strings.TrimSpace(cfg.GitHubActionsOIDCJWKSURL) != "https://token.actions.githubusercontent.com/.well-known/jwks" || strings.TrimSpace(cfg.GitHubActionsFleetAllowedRepository) == "" || len(cfg.GitHubActionsFleetAllowedWorkflowRefs) == 0 || !exactStringSet(cfg.GitHubActionsAllowedRefs, "refs/heads/main") || !(exactStringSet(cfg.GitHubActionsAllowedEvents, "push", "workflow_dispatch") || exactStringSet(cfg.GitHubActionsAllowedEvents, "push", "workflow_dispatch", "workflow_run")) || !(cfg.IsWorkPilotAuthority() || exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "staging") || exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "work-staging")) || !(exactStringSet(cfg.GitHubActionsFleetAllowedIntents, "apply", "recover") || exactStringSet(cfg.GitHubActionsFleetAllowedIntents, "apply", "recover", handler.FleetObserveIntent)) {
+		return fmt.Errorf("Fleet authority-only mode requires exact GitHub Actions Fleet OIDC repository/workflow, protected main ref, push/workflow_dispatch events (optionally workflow_run for pinned recovery), one matching GitHub environment, and apply/recover intents (plus the optional observe intent)")
 	}
 	fleetDocument, err := os.ReadFile(cfg.FleetConfig)
 	if err != nil {
@@ -2356,8 +2400,8 @@ func validateFleetAuthorityOnly(cfg *config.Config, profile, environment string)
 				break
 			}
 		}
-		if !exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "work-staging") || !pinnedRecover {
-			return fmt.Errorf("Fleet authority-only workflow_run requires only work-staging and an immutable recover.yml workflow ref")
+		if !(cfg.IsWorkPilotAuthority() || exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "work-staging")) || !pinnedRecover {
+			return fmt.Errorf("Fleet authority-only workflow_run requires an isolated work environment and an immutable recover.yml workflow ref")
 		}
 	}
 	if (cfg.ReleaseAdmissionMode != "" && cfg.ReleaseAdmissionMode != "keyed") || (cfg.ReleaseAttestationTrustMode != "" && cfg.ReleaseAttestationTrustMode != "github-public") || len(cfg.GitHubActionsReleaseBindings) != 0 || len(cfg.GitHubActionsAllowedWorkflowRefs) != 0 || len(cfg.GitHubActionsAllowedEnvironments) != 0 || strings.TrimSpace(cfg.QualificationSigningKey) != "" || len(cfg.TrustedQualificationSigningKeys) != 0 || strings.TrimSpace(cfg.ReleasePrivateSigningBackend) != "" || strings.TrimSpace(cfg.ReleasePrivateSigningKeyFile) != "" || strings.TrimSpace(cfg.ReleasePrivateKMSHelper) != "" || strings.TrimSpace(cfg.ReleasePrivateKMSKeyID) != "" {
@@ -2863,11 +2907,6 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 			"operations": "/api/v1/operations/{id}", "mutationAudit": "/api/v1/audit/mutations", "fleetValidation": "/api/v1/fleet/validate", "fleetNodePools": "/api/v1/fleet/node-pools", "fleetPlans": "/api/v1/fleet/plans", "fleetReconciliations": "/api/v1/fleet/plans/{planID}/reconciliations", "fleetRunnerAttempts": "/api/v1/fleet/plans/{planID}/attempts", "fleetGitHub": "/api/v1/fleet/github", "fleetGitHubPullRequest": "/api/v1/fleet/plans/{planID}/github/pull-request", "fleetGitHubDispatch": "/api/v1/fleet/plans/{planID}/github/dispatch", "fleetGitHubReconcile": "/api/v1/fleet/plans/{planID}/github/reconcile", "fleetTargets": "/api/v1/fleet/targets", "fleetResources": "/api/v1/fleet/resources",
 		}
 		features, endpoints = withExternalFleetAdmissionCapabilities(cfg, features, endpoints)
-		if os.Getenv("NORN_LAUNCH_CONFIG") != "" && !cfg.IsAppCatalogReadOnly() {
-			features = append(features, "guided-launch-v1")
-			endpoints["launchReviews"] = "/api/v1/launch/reviews"
-			endpoints["launchInbox"] = "/api/v1/launch/inbox"
-		}
 		features, endpoints = withFleetExecutorCapabilities(features, endpoints)
 		if cfg.FleetProtectedTerminalVerifierReadEnabled && cfg.FleetGitHubRepository == protectedTerminalVerifierRepository {
 			features = append(features, "fleet-protected-terminal-verifier-read-v1")
@@ -2930,6 +2969,18 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 		endpoints["releaseRollbacks"] = "/api/v1/apps/{id}/releases/rollbacks"
 	}
 	features, endpoints = withExternalFleetAdmissionCapabilities(cfg, features, endpoints)
+	if os.Getenv("NORN_LAUNCH_CONFIG") != "" && !cfg.IsAppCatalogReadOnly() {
+		features = append(features, "guided-launch-v1")
+		endpoints["launchReviews"] = "/api/v1/launch/reviews"
+		endpoints["launchInbox"] = "/api/v1/launch/inbox"
+		if localExecutorRoot(cfg) != "" {
+			if alias := localLaunchOperator(r); alias != "" {
+				principalInfo["launchOperator"] = alias
+			}
+			features = append(features, "launch-executor-local-v1")
+			endpoints["launchDeployment"] = "/api/v1/launch/reviews/{id}/deployment"
+		}
+	}
 	if cfg.IsAppCatalogReadOnly() {
 		features = withoutCapability(features, "app-creation")
 		features = append(features, "app-catalog-read-only-v1")

@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +42,8 @@ type Config struct {
 	FleetLifecyclePlanLauncherEnabled                bool
 	FleetLifecycleApprovalChallengeEnabled           bool
 	FleetLifecycleApprovalReviewVerifierEnabled      bool
+	FleetContainedReviewVerifierEnabled              bool
+	FleetContainedReviewPublicKey                    string
 	FleetLifecycleExecutionVerifierEnabled           bool
 	FleetLifecycleExecutionRequestEnabled            bool
 	FleetLifecycleProtectionDetailsEnabled           bool
@@ -56,6 +59,12 @@ type Config struct {
 	FleetExternalRemovalMarkerRequestEnabled         bool
 	FleetExternalRemovalInterruptionInspectorEnabled bool
 	FleetLifecycleInterruptionInspectorEnabled       bool
+	// FleetLifecycleWorkload* pins the one lifecycle target and application
+	// contract eligible for historical workload observation. The verifier route
+	// remains absent unless both values are already in their exact canonical
+	// form and every scoped-terminal gate is also enabled.
+	FleetLifecycleWorkloadTargetID       string
+	FleetLifecycleWorkloadContractSHA256 string
 	// FleetCreateEnabled exposes default-off pre-registration Fleet intent,
 	// dispatch, attempt, admission, recovery, grant, receipt, and target-handoff
 	// routes. It does not enable a provider executor or provider effects.
@@ -394,6 +403,8 @@ func Load() *Config {
 		FleetLifecyclePlanInputDiagnosticEnabled:         envBoolOr("NORN_FLEET_LIFECYCLE_PLAN_INPUT_DIAGNOSTIC_ENABLED", false),
 		FleetLifecyclePlanLauncherEnabled:                envBoolOr("NORN_FLEET_LIFECYCLE_PLAN_LAUNCHER_ENABLED", false),
 		FleetLifecycleApprovalChallengeEnabled:           envBoolOr("NORN_FLEET_LIFECYCLE_APPROVAL_CHALLENGE_ENABLED", false),
+		FleetContainedReviewPublicKey:                    os.Getenv("NORN_FLEET_CONTAINED_REVIEW_PUBLIC_KEY"),
+		FleetContainedReviewVerifierEnabled:              envBoolOr("NORN_FLEET_CONTAINED_REVIEW_VERIFIER_ENABLED", false),
 		FleetLifecycleApprovalReviewVerifierEnabled:      envBoolOr("NORN_FLEET_LIFECYCLE_APPROVAL_REVIEW_VERIFIER_ENABLED", false),
 		FleetLifecycleExecutionVerifierEnabled:           envBoolOr("NORN_FLEET_LIFECYCLE_EXECUTION_VERIFIER_ENABLED", false),
 		FleetLifecycleExecutionRequestEnabled:            envBoolOr("NORN_FLEET_LIFECYCLE_EXECUTION_REQUEST_ENABLED", false),
@@ -403,6 +414,8 @@ func Load() *Config {
 		FleetLifecycleExecutionClaimRetirementEnabled:    envBoolOr("NORN_FLEET_LIFECYCLE_EXECUTION_CLAIM_RETIREMENT_ENABLED", false),
 		FleetLifecycleExecutionWithdrawalEnabled:         envBoolOr("NORN_FLEET_LIFECYCLE_EXECUTION_WITHDRAWAL_ENABLED", false),
 		FleetLifecycleTerminalVerifierEnabled:            envBoolOr("NORN_FLEET_LIFECYCLE_TERMINAL_VERIFIER_ENABLED", false),
+		FleetLifecycleWorkloadTargetID:                   os.Getenv("NORN_FLEET_LIFECYCLE_WORKLOAD_TARGET_ID"),
+		FleetLifecycleWorkloadContractSHA256:             os.Getenv("NORN_FLEET_LIFECYCLE_WORKLOAD_CONTRACT_SHA256"),
 		FleetExternalRemovalTerminalVerifierEnabled:      envBoolOr("NORN_FLEET_EXTERNAL_REMOVAL_TERMINAL_VERIFIER_ENABLED", false),
 		FleetExternalRemovalInspectorEnabled:             envBoolOr("NORN_FLEET_EXTERNAL_REMOVAL_INSPECTOR_ENABLED", false),
 		FleetExternalRemovalCatalogIntentEnabled:         envBoolOr("NORN_FLEET_EXTERNAL_REMOVAL_CATALOG_INTENT_ENABLED", false),
@@ -623,6 +636,18 @@ func Load() *Config {
 			return value
 		}(),
 	}
+}
+
+var (
+	fleetLifecycleWorkloadTargetIDPattern = regexp.MustCompile(`^tgt_[0-9a-f]{64}$`)
+	fleetLifecycleWorkloadSHA256Pattern   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+// FleetLifecycleWorkloadPinsValid is deliberately strict: configuration is
+// not trimmed or case-folded, so a mistyped pin keeps the route off.
+func (c *Config) FleetLifecycleWorkloadPinsValid() bool {
+	return c != nil && fleetLifecycleWorkloadTargetIDPattern.MatchString(c.FleetLifecycleWorkloadTargetID) &&
+		fleetLifecycleWorkloadSHA256Pattern.MatchString(c.FleetLifecycleWorkloadContractSHA256)
 }
 
 func (c *Config) Production() bool {

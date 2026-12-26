@@ -98,11 +98,7 @@ func (s *V3OperationStore) RecordReviewedLifecycleTerminal(ctx context.Context, 
 		(e.PostSerial > prior.Serial && (e.PostBackendVersionID == prior.BackendVersion || e.PostStateSHA256 == prior.SnapshotSHA256)) {
 		return zero, ErrLifecycleReservationConflict
 	}
-	keys := []string{s.reviewedLifecycleReservationKey(id), s.reviewedLifecycleAdmissionKey(id), s.reviewedLifecycleEffectStartKey(id),
-		s.lifecycleIntentKey(id), s.lifecyclePlanProofKey(id), s.lifecyclePlanSelectionKey(id), s.lifecyclePlanVerificationKey(id),
-		s.lifecyclePlanVerificationClaimKey(id), s.lifecycleApprovalChallengeKey(id), s.lifecycleApprovalReviewSelectionKey(id),
-		s.lifecycleApprovalReviewHistoryKey(id, reservation.ReviewRunID), s.lifecycleApprovalReviewObservationKey(id, reservation.ReviewRunID),
-		s.fleetTargetKey(reservation.TargetID), s.fleetTargetFenceKey(reservation.TargetID), s.fleetAuthorityEpochKey()}
+	keys := s.reviewedLifecycleTerminalKeys(id, reservation)
 	ops := make([]clientv3.Op, 0, len(keys))
 	for _, key := range keys {
 		ops = append(ops, clientv3.OpGet(key))
@@ -193,4 +189,12 @@ func (s *V3OperationStore) ReadReviewedLifecycleTerminal(ctx context.Context, id
 		return zero, &store.AcceptanceSignatureError{Err: err}
 	}
 	return m, nil
+}
+
+func (s *V3OperationStore) reviewedLifecycleTerminalKeys(id string, reservation ReviewedLifecycleReservation) []string {
+	return []string{s.reviewedLifecycleReservationKey(id), s.reviewedLifecycleAdmissionKey(id), s.reviewedLifecycleEffectStartKey(id),
+		s.lifecycleIntentKey(id), s.lifecyclePlanProofKey(id), s.lifecyclePlanSelectionKey(id), s.lifecyclePlanVerificationKey(id),
+		s.lifecyclePlanVerificationClaimKey(id), s.lifecycleApprovalChallengeKey(id), s.lifecycleApprovalReviewSelectionKey(id),
+		s.lifecycleApprovalReviewHistoryKey(id, reservation.ReviewRunID), s.lifecycleApprovalReviewObservationKey(id, reservation.ReviewRunID),
+		s.fleetTargetKey(reservation.TargetID), s.fleetTargetFenceKey(reservation.TargetID), s.fleetAuthorityEpochKey()}
 }

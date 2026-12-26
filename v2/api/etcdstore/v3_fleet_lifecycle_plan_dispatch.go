@@ -374,7 +374,7 @@ func (s *V3OperationStore) RequestLifecyclePlanVerification(ctx context.Context,
 		return zero, false, err
 	}
 	key := s.lifecyclePlanVerificationKey(id)
-	result, err := s.kv.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(opKey), "=", rows.Responses[0].GetResponseRange().Kvs[0].ModRevision), clientv3.Compare(clientv3.ModRevision(selectionKey), "=", rows.Responses[1].GetResponseRange().Kvs[0].ModRevision), clientv3.Compare(clientv3.CreateRevision(key), "=", 0)).Then(clientv3.OpPut(key, string(encoded))).Commit()
+	result, err := s.kv.Txn(ctx).If(planningConditions(ctx, clientv3.Compare(clientv3.ModRevision(opKey), "=", rows.Responses[0].GetResponseRange().Kvs[0].ModRevision), clientv3.Compare(clientv3.ModRevision(selectionKey), "=", rows.Responses[1].GetResponseRange().Kvs[0].ModRevision), clientv3.Compare(clientv3.CreateRevision(key), "=", 0))...).Then(clientv3.OpPut(key, string(encoded))).Commit()
 	if err != nil {
 		return zero, false, &store.AcceptanceIndeterminateError{Err: err}
 	}

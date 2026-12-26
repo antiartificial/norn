@@ -71,6 +71,10 @@ func RestorePassive(ctx context.Context, options RestoreOptions) (RestoreReport,
 	}
 	defer bundle.Close()
 	manifest := bundle.Manifest
+	registry, err := manifestRegistry(manifest.Tables)
+	if err != nil {
+		return RestoreReport{}, err
+	}
 	if len(manifest.RequiredSigningKeyIDs) > 0 && options.EvidenceVerifier == nil {
 		return RestoreReport{}, fmt.Errorf("control recovery cryptographic evidence verifier is required")
 	}
@@ -121,7 +125,7 @@ func RestorePassive(ctx context.Context, options RestoreOptions) (RestoreReport,
 		return RestoreReport{}, fmt.Errorf("control recovery passive validation start failed")
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	if err := classifySchema(ctx, tx, manifest.Schema, InspectionRegistry()); err != nil {
+	if err := classifySchema(ctx, tx, manifest.Schema, registry); err != nil {
 		return RestoreReport{}, err
 	}
 	if err := validateCatalog(ctx, tx, manifest.Schema); err != nil {

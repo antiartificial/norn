@@ -78,7 +78,14 @@ func CreateBundle(ctx context.Context, options CreateBundleOptions) (RecoveryMan
 	if _, err := tx.Exec(ctx, `SET LOCAL TIME ZONE 'UTC'`); err != nil {
 		return RecoveryManifest{}, fmt.Errorf("control recovery snapshot normalization failed")
 	}
-	if err := classifySchema(ctx, tx, options.Schema, InspectionRegistry()); err != nil {
+	registry, err := registryWithMiniExtension(ctx, tx, options.Schema, InspectionRegistry())
+	if err != nil {
+		return RecoveryManifest{}, fmt.Errorf("control recovery schema inventory lookup failed")
+	}
+	if err := validateRegistry(registry); err != nil {
+		return RecoveryManifest{}, err
+	}
+	if err := classifySchema(ctx, tx, options.Schema, registry); err != nil {
 		return RecoveryManifest{}, err
 	}
 	if err := validateCatalog(ctx, tx, options.Schema); err != nil {
@@ -105,7 +112,7 @@ func CreateBundle(ctx context.Context, options CreateBundleOptions) (RecoveryMan
 		return RecoveryManifest{}, fmt.Errorf("control recovery snapshot export failed")
 	}
 
-	manifest, err := loadManifestInventory(ctx, tx, options, options.Now().UTC())
+	manifest, err := loadManifestInventory(ctx, tx, options, registry, options.Now().UTC())
 	if err != nil {
 		return RecoveryManifest{}, err
 	}
@@ -276,7 +283,7 @@ func (b *VerifiedBundle) Close() error {
 	return err
 }
 
-func loadManifestInventory(ctx context.Context, tx pgx.Tx, options CreateBundleOptions, now time.Time) (RecoveryManifest, error) {
+func loadManifestInventory(ctx context.Context, tx pgx.Tx, options CreateBundleOptions, registry []Table, now time.Time) (RecoveryManifest, error) {
 	manifest := RecoveryManifest{
 		Format:               recoveryBundleFormat,
 		BundleID:             uuid.NewString(),
@@ -288,7 +295,7 @@ func loadManifestInventory(ctx context.Context, tx pgx.Tx, options CreateBundleO
 	for _, migration := range inspectionCatalog {
 		manifest.Catalog = append(manifest.Catalog, ManifestCatalogEntry{migration.version, migration.name, migration.checksum, migration.minimumReader, migration.minimumWriter})
 	}
-	for _, table := range InspectionRegistry() {
+	for _, table := range registry {
 		var count int64
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{options.Schema, table.Name}.Sanitize()).Scan(&count); err != nil {
 			return RecoveryManifest{}, fmt.Errorf("control recovery table inventory failed")

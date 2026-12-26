@@ -56,26 +56,37 @@ const (
 )
 
 func runEtcdFleetRuntime(cfg *config.Config, backend startup.ControlBackendConfig) error {
+	return runEtcdFleetMode(cfg, backend, nil, nil)
+}
+func runEtcdFleetMode(cfg *config.Config, backend startup.ControlBackendConfig, start *localStartInput, reserve *localReserveInput) error {
+	if start != nil && reserve != nil {
+		return errLocalReserve
+	}
+	if (start != nil || reserve != nil) && (cfg == nil || !cfg.FleetContainedReviewVerifierEnabled || !strings.HasPrefix(backend.EtcdPrefix, containedInstallPrefix) || backend.EtcdCAFile == "") {
+		return errPrivateStart
+	}
 	if cfg == nil || backend.Backend != startup.BackendEtcd || backend.SourceValidation {
 		return fmt.Errorf("normal etcd Fleet runtime is not configured")
 	}
 	if !cfg.RequireExplicitAuth || len(cfg.APIToken) < 32 || len(cfg.AuditSigningKey) < 32 || strings.TrimSpace(cfg.ControlAuthority) == "" {
 		return fmt.Errorf("etcd Fleet runtime requires explicit auth, a 32-byte API token and audit key, and control authority")
 	}
-	otelCtx, otelCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	shutdownOTEL, otelErr := observe.Setup(otelCtx, observe.ConfigFromEnv("norn-api"))
-	otelCancel()
-	if otelErr != nil {
-		log.Printf("WARNING: otel setup: %v", otelErr)
-	}
-	observe.ConfigureLogging("norn-api")
-	defer func() {
-		if shutdownOTEL != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = shutdownOTEL(shutdownCtx)
+	if !cfg.FleetContainedReviewVerifierEnabled && !strings.HasPrefix(backend.EtcdPrefix, containedInstallPrefix) {
+		otelCtx, otelCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownOTEL, otelErr := observe.Setup(otelCtx, observe.ConfigFromEnv("norn-api"))
+		otelCancel()
+		if otelErr != nil {
+			log.Printf("WARNING: otel setup: %v", otelErr)
 		}
-	}()
+		observe.ConfigureLogging("norn-api")
+		defer func() {
+			if shutdownOTEL != nil {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = shutdownOTEL(shutdownCtx)
+			}
+		}()
+	}
 	signer, err := store.NewHMACAcceptanceSigner(cfg.AuditSigningKey, cfg.AuditPreviousSigningKeys...)
 	if err != nil {
 		return fmt.Errorf("acceptance signer: %w", err)
@@ -85,7 +96,12 @@ func runEtcdFleetRuntime(cfg *config.Config, backend startup.ControlBackendConfi
 		return fmt.Errorf("etcd client: %w", err)
 	}
 	defer client.Close()
-	if err := checkEtcdSourceHealth(context.Background(), client, backend.EtcdPrefix); err != nil {
+	healthPrefix := backend.EtcdPrefix
+	// Isolated runtime identities have no root namespace listing permission.
+	if strings.HasPrefix(healthPrefix, containedInstallPrefix) {
+		healthPrefix += "/qualification"
+	}
+	if err := checkEtcdSourceHealth(context.Background(), client, healthPrefix); err != nil {
 		return fmt.Errorf("etcd availability: %w", err)
 	}
 	if err := requireInitialEtcdBootstrap(context.Background(), client, backend.EtcdPrefix, cfg.APIToken); err != nil {
@@ -94,6 +110,43 @@ func runEtcdFleetRuntime(cfg *config.Config, backend startup.ControlBackendConfi
 	operations, err := etcdstore.NewV3OperationStoreWithPolicy(client, backend.EtcdPrefix, cfg.ControlAuthority, signer, store.AcceptancePolicy{ReplayTTL: cfg.OperationReplayTTL})
 	if err != nil {
 		return err
+	}
+	// A qualification namespace must never fall back to the general router
+	// or construct provider clients and background workers.
+	if strings.HasPrefix(backend.EtcdPrefix, containedInstallPrefix) || cfg.FleetContainedReviewVerifierEnabled {
+		observerPin, revision := verifyLocalMode(cfg, backend, client, reserve != nil)
+		if revision <= 0 {
+			return errors.New("isolated review installation could not be verified")
+		}
+		ids, err := installedRoleIDs(client, backend.EtcdPrefix)
+		if err != nil {
+			return err
+		}
+		guard := installedRegistryGuard(client, backend.EtcdPrefix, revision, observerPin != "", ids)
+		if !guard(context.Background()) {
+			return errors.New("isolated registry changed during startup")
+		}
+		fenced := containedKV{KV: client, Lease: client, installed: installationComparisons(backend.EtcdPrefix, revision, observerPin != "", ids)}
+		if reserve != nil {
+			fenced.installed = append(fenced.installed, reservePinComparison(backend.EtcdPrefix, revision))
+		}
+		isolated, err := etcdstore.NewV3OperationStoreWithPolicy(fenced, backend.EtcdPrefix, cfg.ControlAuthority, signer, store.AcceptancePolicy{ReplayTTL: cfg.OperationReplayTTL})
+		if err != nil {
+			return err
+		}
+		if reserve != nil {
+			if observerPin == "" || len(ids) != 5 || !validReaderSet(ids) {
+				return errLocalReserve
+			}
+			return runInstalledReservation(isolated.WithContainedReviewPin(cfg.FleetContainedReviewPublicKey), guard, *reserve)
+		}
+		if start != nil {
+			if observerPin == "" || len(ids) != 5 || !validReaderSet(ids) {
+				return errPrivateStart
+			}
+			return runInstalledStart(isolated.WithContainedReviewPin(cfg.FleetContainedReviewPublicKey), guard, *start)
+		}
+		return serveLocalReview(cfg, observerPin, ids, guard, etcdstore.NewAuthStore(client, backend.EtcdPrefix), isolated.WithContainedReviewPin(cfg.FleetContainedReviewPublicKey))
 	}
 	catalogWorker := worker.NewOperationWorkerForKinds(operations, &pipeline.EtcdCatalogExecutor{Catalog: operations}, []string{pipeline.CatalogActivationKind})
 	if err := preflightConfiguredPrivateInvocationKeys(context.Background(), cfg, operations); err != nil {
@@ -1139,4 +1192,138 @@ func registerEtcdPlatformOperatorEnrollmentRoutes(router chi.Router, cfg *config
 	router.Post(root+"/enrollments/{id}/exchange", enrollment.ExchangeDeviceEnrollment)
 	router.With(admin).Get(root+"/devices", enrollment.ListDevices)
 	router.With(admin).Delete(root+"/devices/{id}", enrollment.RevokeDevice)
+}
+
+// serveLocalReview exposes only an isolated operator and review surface.
+func serveLocalReview(cfg *config.Config, observerPin string, ids map[string]string, guard func(context.Context) bool, identities *etcdstore.AuthStore, operations *etcdstore.V3OperationStore) error {
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID, middleware.Recoverer)
+	r.Use(etcdManagedTokenAuth(cfg, identities))
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			p, ok := handler.AccessPrincipalFromRequest(req)
+			if !ok || p.Legacy || p.DeviceID != "" || p.CI != nil || p.TokenID == "" || ids[p.Subject] != p.TokenID || !allowedReaderRequest(req, p.Subject) {
+				handler.WriteControlProblem(w, req, http.StatusForbidden, "isolated_identity_required", "installed qualification identity required")
+				return
+			}
+			if guard == nil || !guard(req.Context()) {
+				w.Header().Set("Cache-Control", "private, no-store")
+				handler.WriteControlProblem(w, req, http.StatusServiceUnavailable, "isolated_registry_unconfirmed", "installed qualification registry could not be verified")
+				return
+			}
+			next.ServeHTTP(w, req)
+		})
+	})
+	read := etcdManagedTokenAuth(cfg, identities, handler.ScopeAPIRead)
+	operator := etcdManagedTokenAuth(cfg, identities, handler.ScopePlatformOperate)
+	targets := handler.NewEtcdFleetTargetRoutes(cfg, operations, nil)
+	const prefix = "/api/v1/fleet"
+	planning := false
+	allowed := map[string]bool{}
+	if mode := os.Getenv("NORN_LOCAL_REVIEW_PLANNING"); mode != "" {
+		if mode != "1" || len(ids) != 5 || !validReaderSet(ids) || observerPin == "" {
+			return errors.New("local planning requires an isolated held-reader installation")
+		}
+		for _, raw := range strings.Split(os.Getenv("NORN_LOCAL_PLANNING_TARGETS"), ",") {
+			u, err := uuid.Parse(raw)
+			key := "contained://qualification/" + raw
+			if err != nil || u.Version() != 4 || u.Variant() != uuid.RFC4122 || u.String() != raw || allowed[key] || len(allowed) >= 16 {
+				return errors.New("invalid local planning target list")
+			}
+			allowed[key] = true
+		}
+		planning = true
+	}
+	const operationPath = prefix + "/lifecycle/operations/{operationID}"
+	if planning {
+		scoped := func(challenge bool, next http.HandlerFunc) http.HandlerFunc {
+			return func(w http.ResponseWriter, req *http.Request) {
+				p, ok := handler.AccessPrincipalFromRequest(req)
+				ctx, err := operations.CheckContainedPlanningScope(req.Context(), chi.URLParam(req, "operationID"), challenge, allowed)
+				if !ok || p.Subject != "fleet-contained-review-operator:qualification" || err != nil {
+					handler.WriteControlProblem(w, req, 403, "local_planning_scope_required", "a matching isolated install operation is required")
+					return
+				}
+				next(w, req.WithContext(ctx))
+			}
+		}
+		r.With(operator).Post(operationPath+"/plan-selection", scoped(false, handler.FleetLifecyclePlanSelection(operations)))
+		r.With(operator).Post(operationPath+"/plan-verification", scoped(false, handler.FleetLifecyclePlanVerification(operations, false)))
+		r.With(operator).Post(operationPath+"/approval-challenge", scoped(true, handler.FleetLifecycleApprovalChallenge(operations)))
+	}
+	// Advertise only routes served by this isolated installation. A collector
+	// token permits individual reads but never advertises an operator handoff.
+	r.With(read).Get("/api/v1/capabilities", func(w http.ResponseWriter, req *http.Request) {
+		p, ok := handler.AccessPrincipalFromRequest(req)
+		if !ok || p.TokenID == "" || ids[p.Subject] != p.TokenID {
+			handler.WriteControlProblem(w, req, http.StatusForbidden, "isolated_identity_required", "installed qualification identity required")
+			return
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		features := []string{"fleet-authority-only-v1", "fleet-lifecycle-read-v1"}
+		endpoints := map[string]string{"fleetLifecycleOperation": prefix + "/lifecycle/operations/{operationID}"}
+		if p.Subject == "fleet-contained-review-operator:qualification" {
+			features = append(features, "fleet-lifecycle-directory-v1", "fleet-lifecycle-request-v1")
+			if planning {
+				features = append(features, "fleet-lifecycle-contained-planning-v1", "fleet-lifecycle-plan-selection-v1", "fleet-lifecycle-plan-verification-v1", "fleet-lifecycle-approval-challenge-v1")
+				endpoints["fleetLifecyclePlanSelection"] = operationPath + "/plan-selection"
+				endpoints["fleetLifecyclePlanVerification"] = operationPath + "/plan-verification"
+				endpoints["fleetLifecycleApprovalChallenge"] = operationPath + "/approval-challenge"
+			}
+			features = append(features, "fleet-lifecycle-contained-start-history-v1")
+			endpoints["fleetLifecycleContainedStartHistory"] = prefix + "/lifecycle/contained/operations/{operationID}/start-history"
+			endpoints["fleetLifecycleDirectory"] = prefix + "/lifecycle/operations"
+			endpoints["fleetLifecycleRequest"] = prefix + "/lifecycle/requests"
+			if observerPin != "" {
+				features = append(features, "fleet-lifecycle-contained-bot-request-v1")
+				endpoints["fleetLifecycleContainedBotRequest"] = prefix + "/lifecycle/contained/operations/{operationID}/bot-request"
+			}
+		}
+		writeEtcdSourceJSON(w, http.StatusOK, map[string]any{
+			"protocolVersion": 1, "serverVersion": Version, "backend": "etcd", "mode": "local-review", "authority": "fleet-only",
+			"features": features, "endpoints": endpoints, "environment": map[string]string{"id": cfg.EnvironmentID(), "profile": cfg.ProfileID()},
+			"auth": map[string]any{"scopes": p.Scopes, "principal": map[string]any{"authenticated": true, "subject": p.Subject, "scopes": p.Scopes, "expiresAt": p.ExpiresAt}, "websocketBearerHeader": false, "websocketQueryToken": false},
+		})
+	})
+	r.With(operator).Get(prefix+"/targets", handler.FleetTargetList(operations))
+	r.With(read).Get(prefix+"/targets/{targetID}", targets.Get)
+	r.With(operator).Get(prefix+"/lifecycle/operations", handler.FleetLifecycleList(operations))
+	r.With(read).Get(prefix+"/lifecycle/operations/{operationID}", handler.FleetLifecycleRead(operations))
+	r.With(operator).Post(prefix+"/lifecycle/requests", handler.FleetLifecycleRequest(operations))
+	registerContainedReviewRoutes(r, cfg, identities, operations)
+	if ids[authoritySubject] != "" && ids[journalSubject] != "" {
+		projection := heldProjection(operations.WithContainedReviewPin(cfg.FleetContainedReviewPublicKey).NewContainedHeldReader())
+		r.With(read).Get(prefix+"/lifecycle/contained/operations/{operationID}/reader-window", projection)
+		r.With(read).Get(prefix+"/lifecycle/contained/operations/{operationID}/reader-operation", projection)
+		r.With(read).Get(prefix+"/lifecycle/contained/operations/{operationID}/reader-target", projection)
+		r.With(read).Get(prefix+"/lifecycle/contained/operations/{operationID}/held-reservation", projection)
+	}
+	if observerPin != "" {
+		authority := operations.ContainedRequestAuthority(observerPin)
+		if authority == nil {
+			return errors.New("independent request authority unavailable")
+		}
+		r.With(operator).Post(prefix+"/lifecycle/contained/operations/{operationID}/bot-request", handler.FleetContainedBotRequest(authority))
+		r.With(operator).Get(prefix+"/lifecycle/contained/operations/{operationID}/bot-request", handler.FleetContainedBotStatus(authority))
+	}
+	addr := net.JoinHostPort("127.0.0.1", cfg.Port)
+	surface, closeUI, uiErr := containedUI(r, cfg.UIDir, addr)
+	if uiErr != nil {
+		return uiErr
+	}
+	defer closeUI()
+	srv := &http.Server{Addr: addr, Handler: surface, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 1 << 20}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+	err := srv.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }

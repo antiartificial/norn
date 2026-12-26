@@ -130,7 +130,7 @@ func (s *V3OperationStore) SelectLifecyclePlanRun(ctx context.Context, id string
 		return zero, false, err
 	}
 	selectionKey := s.lifecyclePlanSelectionKey(id)
-	result, err := s.kv.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "=", rows.Kvs[0].ModRevision), clientv3.Compare(clientv3.CreateRevision(selectionKey), "=", 0)).Then(clientv3.OpPut(selectionKey, string(proof))).Commit()
+	result, err := s.kv.Txn(ctx).If(planningConditions(ctx, clientv3.Compare(clientv3.ModRevision(key), "=", rows.Kvs[0].ModRevision), clientv3.Compare(clientv3.CreateRevision(selectionKey), "=", 0))...).Then(clientv3.OpPut(selectionKey, string(proof))).Commit()
 	if err != nil {
 		return zero, false, &store.AcceptanceIndeterminateError{Err: err}
 	}

@@ -38,6 +38,26 @@ func TestFleetCLILeavesProtectedRunnerMutationsToGitHubWorkflows(t *testing.T) {
 	}
 }
 
+func TestFleetLifecycleShowsHistoricalWorkloadObservationWithoutReadiness(t *testing.T) {
+	observation := &api.FleetLifecycleWorkloadObservation{
+		PlanDigest: strings.Repeat("a", 64), PostStateSHA256: strings.Repeat("b", 64), TerminalEvidenceSHA256: strings.Repeat("c", 64),
+		ContractSHA256: strings.Repeat("d", 64), ObservationSHA256: strings.Repeat("e", 64), NonceSHA256: strings.Repeat("f", 64), ResponseSHA256: strings.Repeat("1", 64),
+		ObservedAt: "2026-12-26T12:00:30Z", RecordedAt: "2026-12-26T12:01:00Z",
+	}
+	var output bytes.Buffer
+	printLifecycleWorkloadObservation(&output, observation, func(value string) string { return value })
+	for _, required := range []string{"Historical application response", "the application answered for the scoped evidence then", observation.ObservedAt, observation.ContractSHA256, observation.ResponseSHA256, "Current application health and readiness are unknown", "does not authorize apply or release either fence"} {
+		if !strings.Contains(output.String(), required) {
+			t.Fatalf("missing %q in output: %s", required, output.String())
+		}
+	}
+	for _, forbidden := range []string{"currently ready", "readiness established", "release authorized"} {
+		if strings.Contains(output.String(), forbidden) {
+			t.Fatalf("unexpected readiness or authority claim %q: %s", forbidden, output.String())
+		}
+	}
+}
+
 func TestFleetAttemptFailureShowsSafeBoundedDetail(t *testing.T) {
 	if got := fleetAttemptFailure(api.FleetRunnerAttempt{Status: "running", LastError: "old failure"}); got != "" {
 		t.Fatalf("running attempt reported failure: %q", got)

@@ -150,6 +150,12 @@ func registryWithMiniExtension(ctx context.Context, tx pgx.Tx, schema string, ba
 	if present != len(names) {
 		return base, nil // classification reports the present subset as unknown
 	}
+	return withMiniExtension(base), nil
+}
+
+// withMiniExtension builds the exact second inventory supported by the
+// signed recovery manifest. Never change the caller's base columns.
+func withMiniExtension(base []Table) []Table {
 	registry := append([]Table(nil), base...)
 	for index := range registry {
 		switch registry[index].Name {
@@ -158,7 +164,7 @@ func registryWithMiniExtension(ctx context.Context, tx pgx.Tx, schema string, ba
 			registry[index].Columns = append(registry[index].Columns, include("phase_started_at", "pilot_run_id", "principal_subject", "recovery", "source_dispatch_run_id")...)
 		case "fleet_github_dispatches":
 			// Migration 44 removes the raw dispatch nonce; only its hash remains.
-			columns := registry[index].Columns[:0]
+			columns := make([]Column, 0, len(registry[index].Columns))
 			for _, column := range registry[index].Columns {
 				if column.Name != "dispatch_nonce" {
 					columns = append(columns, column)
@@ -169,5 +175,5 @@ func registryWithMiniExtension(ctx context.Context, tx pgx.Tx, schema string, ba
 		}
 	}
 	registry = append(registry, miniExtensionTables...)
-	return registry, nil
+	return registry
 }
