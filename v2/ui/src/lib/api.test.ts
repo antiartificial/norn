@@ -1,10 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, apiFetch, clearMemoryAccessToken, setMemoryAccessToken } from './api.ts'
+import { ApiError, apiFetch, apiSessionVersion, clearMemoryAccessToken, setMemoryAccessToken } from './api.ts'
 
 describe('apiFetch', () => {
   afterEach(() => {
     clearMemoryAccessToken()
     vi.restoreAllMocks()
+  })
+
+  it('advances the in-memory session version when a credential is set or cleared', () => {
+    const initial=apiSessionVersion()
+    setMemoryAccessToken('session-one')
+    expect(apiSessionVersion()).toBe(initial+1)
+    clearMemoryAccessToken()
+    expect(apiSessionVersion()).toBe(initial+2)
   })
 
   it('parses JSON and sends credentials-compatible options', async () => {

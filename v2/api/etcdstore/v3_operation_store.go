@@ -27,12 +27,13 @@ import (
 // boundaries. Its records keep the fence generation private while acceptance
 // records preserve the signed producer intent independently from execution.
 type V3OperationStore struct {
-	kv                clientv3.KV
-	lease             clientv3.Lease
-	prefix, authority string
-	signer            store.AcceptanceSigner
-	projectionSigner  *savedplaneffect.ProjectionSigner
-	policy            store.AcceptancePolicy
+	containedReviewPin string
+	kv                 clientv3.KV
+	lease              clientv3.Lease
+	prefix, authority  string
+	signer             store.AcceptanceSigner
+	projectionSigner   *savedplaneffect.ProjectionSigner
+	policy             store.AcceptancePolicy
 }
 
 // appOperationLockLease is renewed well before expiry. The lock's Context is

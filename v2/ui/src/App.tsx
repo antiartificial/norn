@@ -31,7 +31,17 @@ export function App() {
   return (
     <BrowserRouter>
       <AppRuntimeProvider>
-        {(runtime) => (
+        {(runtime) => runtime.capabilities?.mode === 'local-review' ? (
+          <main className="fleet-page">
+            {runtime.hasRevocableAuthoritySession && <button type="button" onClick={runtime.clearAuthoritySession}>Clear local session</button>}
+            <Suspense fallback={<RouteLoading />}>
+              <Routes>
+                <Route path="/fleet" element={<FleetPage />} />
+                <Route path="*" element={<Navigate to="/fleet" replace />} />
+              </Routes>
+            </Suspense>
+          </main>
+        ) : (
           <Shell
             connected={runtime.connected}
             version={runtime.version}

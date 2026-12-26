@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -51,6 +54,7 @@ type observerSummary struct {
 type observer struct {
 	base     string
 	host     string
+	token    string
 	runID    string
 	client   *http.Client
 	output   *json.Encoder
@@ -75,6 +79,9 @@ func (o *observer) request(ctx context.Context, operation, id string) (response,
 	}
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if o.token != "" {
+		req.Header.Set("Authorization", "Bearer "+o.token)
 	}
 	if o.host != "" {
 		req.Host = o.host
@@ -121,6 +128,7 @@ func observe(args []string) error {
 	flags := flag.NewFlagSet("observe", flag.ContinueOnError)
 	base := flags.String("url", "http://127.0.0.1:18080", "single app ingress URL to exercise through failures")
 	host := flags.String("host", "", "HTTP Host header for the real ingress router")
+	caFile := flags.String("ca-file", "", "PEM CA file for HTTPS verification")
 	duration := flags.Duration("duration", 2*time.Minute, "traffic duration")
 	interval := flags.Duration("interval", 500*time.Millisecond, "pause between write/read cycles")
 	timeout := flags.Duration("timeout", 4*time.Second, "per-request timeout")
@@ -139,6 +147,33 @@ func observe(args []string) error {
 	if strings.ContainsAny(*host, "\r\n/\\") {
 		return errors.New("host must be an HTTP host value")
 	}
+	token, err := probeToken()
+	if err != nil {
+		return err
+	}
+	if token != "" && u.Scheme != "https" {
+		ip := net.ParseIP(u.Hostname())
+		if ip == nil || !ip.IsLoopback() {
+			return errors.New("probe token requires HTTPS or a loopback IP")
+		}
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if *caFile != "" {
+		if u.Scheme != "https" {
+			return errors.New("CA file requires an HTTPS origin")
+		}
+		file, err := os.Open(*caFile)
+		if err != nil {
+			return errors.New("observer CA file unavailable")
+		}
+		pem, readErr := io.ReadAll(io.LimitReader(file, 1024*1024+1))
+		_ = file.Close()
+		roots := x509.NewCertPool()
+		if readErr != nil || len(pem) > 1024*1024 || !roots.AppendCertsFromPEM(pem) {
+			return errors.New("observer CA file invalid")
+		}
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
+	}
 	var destination io.Writer = os.Stdout
 	if *output != "" {
 		file, err := os.OpenFile(*output, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -152,8 +187,8 @@ func observe(args []string) error {
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return err
 	}
-	o := observer{base: strings.TrimRight(*base, "/"), host: *host, runID: hex.EncodeToString(nonce[:]),
-		client: &http.Client{Timeout: *timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	o := observer{base: strings.TrimRight(*base, "/"), host: *host, token: token, runID: hex.EncodeToString(nonce[:]),
+		client: &http.Client{Timeout: *timeout, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		output: json.NewEncoder(destination), nodes: map[string]bool{}, allocs: map[string]bool{}}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

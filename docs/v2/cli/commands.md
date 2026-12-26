@@ -916,6 +916,32 @@ norn fleet replace <pool> --size SLUG [--reason TEXT]
 norn fleet reconcile <pool> [--reason TEXT]
 norn fleet checkpoints <plan-id>
 norn fleet attempts <plan-id>
+norn fleet lifecycle <operation-id> [--watch] [--interval 5s]
+norn fleet lifecycles [cursor]
+norn fleet controller-poll
+norn fleet topology-draft <operation-id> <draft-id> [--output <absolute-new-file>]
+norn fleet draft-revision <predecessor-id> <draft-id> <successor-id>
+norn fleet draft-revision-poll
+norn fleet draft-revision-request <predecessor-id> <draft-id> <successor-id> --retry-file <absolute-path>
+norn fleet draft-revision-request-status <predecessor-id> <draft-id> <successor-id>
+norn fleet topology-diagnostic <operation-id> <draft-id>
+norn fleet topology-request <operation-id> <draft-id> --retry-file <absolute-path> --pool <name> [--size <size>] [--min <n>] [--desired <n>] [--max <n>]
+norn fleet topology-request-status <operation-id> <draft-id>
+norn fleet topology-requests <operation-id> [--cursor <draft-id>]
+norn fleet marker-request <operation-id> <candidate-uuid>
+norn fleet marker-candidate <operation-id> <candidate-uuid>
+norn fleet marker-prepare-review <operation-id> <candidate-uuid>
+norn fleet marker-select-review <operation-id> <candidate-uuid> <review-run-id> [replaced-run-id]
+norn fleet marker-review-status <operation-id> <candidate-uuid>
+norn fleet targets [cursor]
+norn fleet register-target --account <account-id> --state-backend <s3-uri> --alias <cluster-or-environment-alias> [--idempotency-key <key>] [--retry-file <absolute-path>]
+norn fleet select-plan <operation-id> <plan-run-id>
+norn fleet launch-plan <operation-id>
+norn fleet withdraw-execution <operation-id>
+norn fleet verify-plan <operation-id>
+norn fleet retry-plan-verification <operation-id>
+norn fleet lifecycle-stage <operation-id> <plan|reserve|approval-request|admit>
+norn fleet request <target-id> --action <action> --source-commit <full-sha> [--idempotency-key <key>] [--retry-file <absolute-path>]
 norn fleet attempt start <plan-id> --runner-id RUN_ID --commit COMMIT_SHA --plan-sha256 PLAN_SHA [--workflow-url HTTPS_URL] [--heartbeat-timeout 120]
 norn fleet attempt heartbeat <plan-id> <attempt-id> --phase PHASE --sequence N --revision N [--message TEXT]
 norn fleet attempt advance <plan-id> <attempt-id> --phase PHASE --revision N
@@ -925,6 +951,208 @@ norn fleet github status
 norn fleet github pr <plan-id>
 norn fleet github apply <plan-id> [--allow-destructive] [--scale-up-approval-run-id <run-id>]
 ```
+
+`fleet register-target` records a DigitalOcean target identity and reads it
+back before reporting success. The account, credential-free state URI and
+alias identify the target; they do not create infrastructure. Aliases are
+immutable. If the response or readback is uncertain, retry the exact details
+with the printed idempotency key and the same credential. For actor-bound retries,
+use `--retry-file` with a new absolute path on an authority that advertises
+`fleet-target-registration-actor-v1`. The CLI retains the exact registration,
+key and token-specific actor binding in a private file before sending. Reuse
+the file, exact arguments and original credential after an uncertain response.
+A rotated token cannot resume that binding; inspect the authority before any
+new registration. The file remains after success for operator custody.
+
+`fleet targets` lists registered identities and aliases when the authority
+advertises `fleet-target-directory-v1`. Pages use a consistent snapshot; if
+that snapshot expires, restart without a cursor. Registration does not prove
+the provider resources or current fence state.
+
+`fleet request` records a signed intent only. It requires an authority that
+advertises `fleet-lifecycle-request-v1` and a managed platform-operator
+credential. It does not produce a plan or start an infrastructure change. Save
+the printed idempotency key for an exact retry after an uncertain response.
+For `change`, prepare the intended topology or configuration in the Fleet
+repository and use its reviewed commit; the request command does not edit that
+configuration. For work-staging planning, the protected `main` revision must
+match that commit when the plan is dispatched.
+For an authority supporting `fleet-lifecycle-request-actor-v1`, pass a new
+absolute `--retry-file` path. The CLI reads the current actor binding and
+durably writes the exact authority, request and idempotency key to a private
+file before submitting. Reuse the same file and request arguments after an
+uncertain response; an unrelated actor is refused by the authority, and a
+missing binding echo leaves the result unconfirmed. Inspect the operation
+before removing the file. All authority replicas must support the actor
+precondition before relying on it. Without `--retry-file`, the existing
+key-only behavior remains available for older authorities.
+Actor discovery is default-off under `NORN_FLEET_LIFECYCLE_REQUEST_ACTOR_ENABLED`;
+the operator must first upgrade and verify all serving authority replicas.
+An enrolled device retains its request identity across token rotation. A
+device-less credential remains tied to its token; inspect the authority before
+retrying with a different token or device.
+
+`fleet select-plan` records one immutable protected plan-run selector when the
+default-off `fleet-lifecycle-plan-selection-v1` capability is available. It
+does not dispatch the verifier, approve, or apply a plan. Repeat the same
+selection to recover an uncertain response; a different run requires a new
+operation.
+
+`fleet launch-plan` queues a non-authorizing plan launch when the default-off
+`fleet-lifecycle-plan-launch-v1` capability is enabled. Reopen the operation
+to see whether it is queued, claimed with dispatch unconfirmed, or has a
+launcher-reported run. A reported run still requires independent verification;
+after an uncertain response, reopen the operation before retrying.
+The current launcher supports the registered work-staging DigitalOcean account
+and state object. The CLI reopens the target before sending a request and
+refuses other or unconfirmed identities. The manual staging workflow guidance
+is also shown only for that target. It does not verify the current `main` tip;
+the operator must confirm that tip matches the operation's source revision.
+
+`fleet request-execution <operation-id>` reopens a reviewed operation and queues
+one non-authorizing execution request when the default-off
+`fleet-lifecycle-execution-request-v1` capability is enabled. A current
+independently observed approval is required. Reopen the operation to inspect a
+queued or claimed request; after an uncertain reply, inspect it before retrying.
+The request itself does not bypass fresh state checks, admission or fencing.
+For an external-removal reconciliation, the same command records an inert
+request after a held target reservation and unexpired backend admission are
+observed. The separate `fleet-external-removal-execution-requests-v1`
+capability is default-off. A signed dispatch records neither delivery nor an
+effect; inspect the executor and journal rather than resending an unconfirmed
+dispatch. Production controller composition and containment remain outstanding.
+For plan launch and execution requests, `this lifecycle request was not sent`
+means local validation refused that invocation before a POST. It does not say
+whether an earlier request exists. A transport or response failure instead
+remains unconfirmed; inspect the authority before another attempt.
+
+For the work staging target, after the protected plan workflow is published
+and configured, an operator can open
+`.github/workflows/plan.yml in the Fleet repository` on
+main at the operation's source revision. Set `fleet_environment` to
+`staging/nyc3`, `lifecycle_operation_id` to the operation ID, and
+`lifecycle_action` to its action. Confirm the registered target is work
+staging before using this workflow. After the run succeeds, select its run ID
+and request verification. Where the separately gated launcher is available,
+the CLI can instead queue a plan launch; a queued request does not prove that
+GitHub received or completed the run.
+
+`fleet verify-plan` queues a non-authorizing verifier request for the selected
+run when `fleet-lifecycle-plan-verification-v1` is available. Reopen the
+operation to distinguish queued, claimed with dispatch unconfirmed, and signed
+review recorded. An unconfirmed claim is not automatically resent.
+`fleet retry-plan-verification` reads the current unconfirmed attempt and
+requests a replacement for that exact attempt. It fences publication by the
+old verifier and queues a new non-authorizing review of the same selected run;
+it does not retry an infrastructure effect. Reopen the operation if the reply
+is unconfirmed. When the operation already contains a plan-check or state-review
+diagnostic, the CLI does not send this retry: inspect the selected protected
+plan and resolve the reported hold before a new operation. The authority's
+read-only retry route remains a separate recovery mechanism.
+
+`fleet lifecycles` lists up to 50 signed request identities and prints a cursor for older requests. Use `fleet lifecycle <operation-id>` to verify the current evidence; directory entries do not report progress.
+
+When the authority supplies its versioned progress projection, `fleet lifecycle`
+shows it as a read-time summary beside the retained records. The summary does
+not establish current provider or workload status and does not authorize an
+effect or fence release. The request record's phase remains a separate field.
+With `--watch`, unchanged successful reads are acknowledged with their read
+time. A failed read marks the last snapshot potentially stale; a later success
+prints a fresh snapshot. A broken output stream stops the watch.
+
+`fleet controller-poll` reads the latest recorded lifecycle-controller report, if the authority supports it. The timestamp is when the authority recorded the report; the sweep time is not recorded. The report is historical and does not establish service liveness, executor readiness, or permission to apply. A read failure leaves the current status unknown.
+
+`fleet topology-draft` reopens an exact verifier report for a work-staging
+change operation, when the authority advertises the gated draft endpoint. It
+checks the operation binding and both document digests, then displays the
+reported field changes. `--output` writes the verified proposal to a new
+mode-0600 file without replacing an existing file. Obtain the draft ID from the
+configured verifier. This historical report does not verify current protected
+main or authorize a plan, apply, or fence release; the proposal requires a
+reviewed new commit.
+
+`fleet draft-revision` reopens a historical verifier claim for an exact draft
+and successor change when the authority advertises the gated route. It checks
+the draft and successor binding and document digest. It does not establish
+current protected main or GitHub review, approve a plan, authorize an apply,
+or release a fence.
+
+`fleet draft-revision-poll` reads the latest signed historical verifier scan
+report, if available. Its receipt time and age do not establish current
+controller liveness, readiness, or permission to change infrastructure.
+
+`fleet draft-revision-request` records an exact verification request using a
+private retry file and the current operator binding. If the response is lost,
+inspect the exact request with `fleet draft-revision-request-status` before
+retrying with the same identity and file. A recorded request does not establish
+verifier processing or report availability.
+
+`fleet topology-diagnostic` reads the latest recorded diagnostic for the exact
+draft request, when the gated capability is available. This historical evidence
+may be superseded by a report; reopen the exact draft before considering a retry.
+An absent or unavailable diagnostic does not establish whether a draft exists.
+The diagnostic does not authorize a plan, apply, or fence release.
+
+`fleet topology-requests` lists a bounded page of signed historical draft
+requests for an operation, including requests created by other clients. Reopen
+an exact request or draft to inspect it. Pages are ordered by draft UUID rather
+than time and are not a snapshot; refresh from the beginning to find concurrent
+additions before a cursor. Directory entries do not establish processing or
+authorize a plan, apply, or fence release.
+
+`fleet topology-request` records a pool change for a verifier using a caller-supplied
+draft UUID. It requires an absolute private retry file and persists the exact
+authority, operation, change and operator binding before sending. If the result
+is uncertain, use `fleet topology-request-status` with the same IDs to inspect it.
+Retry with the same file and identity; any supplied change must match the retained
+one. A recorded request is inert and does not establish verifier processing or
+draft availability, or authorize a plan, apply, or fence release.
+
+`fleet marker-request` records a caller-supplied, distinct canonical candidate
+UUID against a completed external-removal operation when the default-off marker
+capability is available. It does not start planning, approve an apply or release
+a fence. Retain the UUID and use `fleet marker-candidate` to reopen the request
+and its historical verifier review. If the request response is uncertain, reopen
+the same candidate before retrying it. A missing or unavailable review is
+reported as unconfirmed; current state and fence ownership still require fresh
+verification. The review shows output names and sensitivity, never values.
+`fleet marker-prepare-review` reopens that review and prepares its bound
+challenge for the fixed work-staging account and backend. After the review-only
+workflow is published and configured, its guidance identifies the exact
+challenge and required independent-review comment. `fleet marker-select-review`
+selects an exact GitHub run; a replacement must name the current run. A selected
+run is not a verified review, an apply approval or a fence release. If either
+response is uncertain, use `fleet marker-review-status` to reopen the challenge,
+current selection and historical verifier observation before repeating the same
+request. Missing or changed evidence is reported as unconfirmed.
+
+`fleet withdraw-execution <operation-id>` withdraws an unclaimed general
+lifecycle request, or an external-removal request before dispatch and start.
+If a claim, dispatch or start wins the race, reopen the operation and inspect
+its evidence. Withdrawal is retained and cannot be reactivated. It does not
+release either fence; inspect current fence status and recover separately.
+
+`fleet retire-execution-claim <operation-id> <attempt-id>` requests retirement
+of the exact observed general lifecycle claim. The separately gated authority
+atomically refuses it if a reservation, admission, dispatch or start exists;
+a concurrent reservation can win. The signed claim remains evidence. This
+does not cancel an effect or release a fence. If the reply is unconfirmed,
+reopen the operation and inspect its evidence before taking another action.
+Create a new operation if another execution request is needed.
+
+Add `--watch` to reopen the operation repeatedly and print changed snapshots;
+`--interval` accepts 1 second through 1 minute and defaults to 5 seconds.
+An unavailable authority marks the last snapshot as potentially stale and the
+watch retries the read. Stop with Ctrl-C. A watched observation does not itself
+prove current provider state, workload readiness, or release a held fence.
+
+`fleet lifecycle-stage` requires the default-off `fleet-external-removal-stage-requests-v1`
+capability and queues one protected verifier check for an existing external-removal
+operation. A repeated request reads the same stage; a claimed stage is never
+automatically redispatched. Reopen the operation to distinguish queued work,
+recorded evidence and an unconfirmed dispatch. This command does not approve or
+apply a plan. Owner signature and protected GitHub review remain required for
+admission.
 
 Initial cloud-runner setup lives in the private `norn-fleet` checkout:
 
@@ -1037,3 +1265,42 @@ norn version
 | Flag | Description |
 |------|-------------|
 | `--api` | Override the Norn API URL (default: `NORN_URL` or `http://localhost:8800`) |
+
+`norn fleet inspect-interruption <operation-id> <attempt-uuid> [replaced-attempt-uuid]`
+requests a read-only inspection of an admitted external-removal attempt when
+the default-off interruption inspection capability is enabled. Use a fresh UUID;
+after an uncertain response, reuse the same UUID and replacement argument and
+reopen the operation. A replacement names the current attempt and prevents its
+late publication. The recorded observation is historical and does not authorize
+retry, apply, fence release, or assert provider resources are absent.
+
+`norn fleet inspect-lifecycle-interruption <operation-id> <attempt-uuid> [replaced-attempt-uuid]`
+requests a read-only inspection of an admitted install, change, refresh, or
+teardown when the lifecycle interruption inspection capability is enabled. Use
+a fresh UUID; if the response is uncertain, reuse the same UUID and replacement
+argument, then reopen the operation. A replacement fences the previous attempt.
+The result is historical evidence and does not authorize retry or release, or
+establish workload readiness.
+
+`norn fleet inspect-release <operation-id> <attempt-uuid> [replaced-attempt-uuid]`
+queues an independent, read-only external-removal preflight when the inspector
+capability is enabled. Use a new UUID and retain it if the response is uncertain;
+replay it only with the same prior attempt. Supply the current attempt UUID when
+requesting a replacement. The request does not release a fence or authorize an
+apply. Reopen the operation to inspect the request and historical result.
+
+
+`norn fleet prepare-approval <operation-id>` prepares an immutable review
+challenge for a known-resource lifecycle plan when the approval challenge
+capability is enabled. It is not an approval. The supplied work-staging review
+workflow and verifier apply only to the bound work-staging account and state
+object. Once published and configured, dispatch it only when protected `main`
+currently points to the reviewed source revision; the CLI does not verify that
+tip. Use the displayed digest and reviewer comment
+`lifecycle:<digest>`. Select the resulting run with `norn fleet select-approval-review <operation-id>
+<review-run-id> [replaced-run-id]`; the default-off verifier independently
+checks it after independently reopening the registered target. The CLI does
+not submit a work-staging review selection for a different bound scope. Reopen
+the operation for its historical review status. The workflow
+and verifier are not installed, and fresh state verification and separate
+execution admission are still required.

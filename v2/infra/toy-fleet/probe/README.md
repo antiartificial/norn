@@ -25,6 +25,17 @@ The API returns the serving `node_id`, `alloc_id`, and `hostname`. Set `NODE_ID`
 and `NOMAD_ALLOC_ID`; node identity falls back to `NOMAD_NODE_ID` or the hostname.
 No database endpoint, username, password, or underlying database error is returned.
 
+For a controlled lab, `TOY_PROBE_TOKEN_FILE` optionally points to a private
+file containing a 32–256 character token made of letters, digits, `_`, or `-`.
+When set, every endpoint requires `Authorization: Bearer <token>`. The observer
+uses the same setting and sends the token only over HTTPS or to a loopback IP.
+The probe also requires TLS or a literal loopback IP listener when token
+authentication is enabled.
+For direct TLS, provide both `-tls-cert-file` and `-tls-key-file` to the probe;
+the observer can use `-ca-file` to verify a private CA. This is a lab
+authentication check. Existing deployments without these settings retain their
+prior behavior.
+
 | Request | Result |
 | --- | --- |
 | `GET /health` | 200 after a database ping; 503 when unreachable. This does not test writer permissions. |

@@ -3,11 +3,13 @@ export interface DurableIntent {
   storageKey: string
   request: string
   persistence: 'local' | 'memory'
+  actorBinding?: string
 }
 
 interface StoredIntent {
   request: string
   key: string
+  actorBinding?: unknown
 }
 
 interface StoredIntentSet {
@@ -16,6 +18,7 @@ interface StoredIntentSet {
 }
 
 const memoryIntents = new Map<string, Map<string, StoredIntent>>()
+const storagePrefix = 'norn:durable-intent:v1:'
 
 function parseStored(raw: string | null): StoredIntent[] {
   if (!raw) return []
@@ -33,28 +36,52 @@ function remember(storageKey: string, intents: StoredIntent[]) {
   memoryIntents.set(storageKey, remembered)
 }
 
+/** Return locally retained requests for display; this never sends a mutation. */
+export function retainedDurableIntents(scopePrefix: string): { scope: string; request: string; key: string }[] {
+  const result: { scope: string; request: string; key: string }[] = []
+  try {
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const storageKey = localStorage.key(index)
+      if (!storageKey?.startsWith(storagePrefix)) continue
+      let scope: string
+      try { scope = decodeURIComponent(storageKey.slice(storagePrefix.length)) } catch { continue }
+      if (!scope.startsWith(scopePrefix)) continue
+      let intents: StoredIntent[]
+      try { intents = parseStored(localStorage.getItem(storageKey)) } catch { continue }
+      for (const intent of intents) result.push({ scope, ...intent })
+    }
+  } catch { return [] }
+  return result
+}
+
 /**
  * Persists a mutation key before the request leaves the browser. Distinct
  * payloads under one action scope retain distinct keys, so an uncertain A,
  * later B, and retry of A still converge independently.
  */
-export function durableIntent(scope: string, request: unknown): DurableIntent {
+export function durableIntent(scope: string, request: unknown, actorBinding?: string): DurableIntent {
   // Retain the v1 storage namespace so pending keys survive a UI upgrade. The
   // value is migrated from one StoredIntent to the v2 multi-intent envelope.
-  const storageKey = `norn:durable-intent:v1:${encodeURIComponent(scope)}`
+  const storageKey = `${storagePrefix}${encodeURIComponent(scope)}`
   const serialized = JSON.stringify(request)
+  if (actorBinding !== undefined && !/^[0-9a-f]{64}$/.test(actorBinding)) throw new Error('Invalid lifecycle request identity.')
   let stored: StoredIntent[] = []
   try {
     stored = parseStored(localStorage.getItem(storageKey))
     remember(storageKey, stored)
-    const match = stored.find((intent) => intent.request === serialized && intent.key)
-    if (match) return { ...match, storageKey, persistence: 'local' }
   } catch { /* fall back to the tab-local intent below */ }
 
-  const remembered = memoryIntents.get(storageKey)?.get(serialized)
-  if (remembered?.key) return { ...remembered, storageKey, persistence: 'memory' }
+  const checked = (intent: StoredIntent, persistence: 'local' | 'memory'): DurableIntent => {
+    if (intent.actorBinding !== actorBinding) throw new Error('The retained request identity cannot be confirmed. Inspect the original authority before retrying.')
+    return { request:intent.request, key:intent.key, storageKey, persistence, actorBinding }
+  }
+  const match = stored.find((intent) => intent.request === serialized && intent.key)
+  if (match) return checked(match, 'local')
 
-  const created = { request: serialized, key: `norn-web-${crypto.randomUUID()}` }
+  const remembered = memoryIntents.get(storageKey)?.get(serialized)
+  if (remembered?.key) return checked(remembered, 'memory')
+
+  const created = { request: serialized, key: `norn-web-${crypto.randomUUID()}`, actorBinding }
   const all = memoryIntents.get(storageKey) ?? new Map<string, StoredIntent>()
   all.set(serialized, created)
   const next = [...all.values()]

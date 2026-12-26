@@ -88,8 +88,50 @@ func main() {
 		log.Fatalf("control backend: %v", err)
 	}
 	cfg := config.Load()
+	reserveID := os.Getenv("NORN_LOCAL_RESERVE_OPERATION")
+	localReserve := len(os.Args) == 2 && os.Args[1] == localReserveArgument
+	if reserveID != "" || (len(os.Args) > 1 && os.Args[1] == localReserveArgument) {
+		if !localReserve || !validHeldID(reserveID) || !cfg.FleetContainedReviewVerifierEnabled || startupCfg.StartupMode != startup.ModeActive || startupCfg.SchemaMode == startup.SchemaModeMigrateOnly {
+			log.Fatal(errLocalReserve)
+		}
+	}
+	localStart := len(os.Args) == 2 && os.Args[1] == containedStartArgument
+	if localStart || os.Getenv("NORN_LOCAL_START_CREDENTIALS") != "" || os.Getenv("NORN_LOCAL_START_SHA256") != "" || (len(os.Args) > 1 && os.Args[1] == containedStartArgument) {
+		if !localStart || !cfg.FleetContainedReviewVerifierEnabled || startupCfg.StartupMode != startup.ModeActive || startupCfg.SchemaMode == startup.SchemaModeMigrateOnly || os.Getenv("NORN_LOCAL_START_CREDENTIALS") == "" || os.Getenv("NORN_LOCAL_START_SHA256") == "" {
+			log.Fatal(errPrivateStart)
+		}
+	}
+	if cfg.FleetContainedReviewVerifierEnabled && ((!localStart && !localReserve && len(os.Args) != 1) || startupCfg.SchemaMode == startup.SchemaModeMigrateOnly || startupCfg.StartupMode == startup.ModePassive) {
+		log.Fatal("isolated review credentials require the foreground runtime")
+	}
+	if err := loadLocalReviewCredentials(cfg, backendCfg, os.Getenv("CREDENTIALS_DIRECTORY")); err != nil {
+		log.Fatal(err)
+	}
 	if err := validateControlSecurityForBackend(cfg, backendCfg); err != nil {
 		log.Fatalf("security configuration: %v", err)
+	}
+	if localReserve {
+		request, readErr := readLocalPlan(os.Stdin, reserveID)
+		if readErr != nil || runEtcdFleetMode(cfg, backendCfg, nil, request) != nil {
+			log.Fatal(errLocalReserve)
+		}
+		return
+	}
+	if localStart {
+		request, readErr := readLocalStart(os.Stdin, os.Getenv("NORN_LOCAL_START_SHA256"))
+		if readErr != nil || runEtcdFleetMode(cfg, backendCfg, &request, nil) != nil {
+			log.Fatal(errPrivateStart)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == containedInstallArgument {
+		if len(os.Args) != 2 {
+			log.Fatal("unexpected local bootstrap arguments")
+		}
+		if err := installLocalReview(cfg, backendCfg, os.Getenv("NORN_LOCAL_REVIEW_BUNDLE")); err != nil {
+			log.Fatalf("local review bootstrap failed, retain and isolate the fixture: %v", err)
+		}
+		return
 	}
 	if handled, err := runEtcdManagedCredentialBootstrap(os.Args[1:], cfg, backendCfg); handled {
 		if err != nil {

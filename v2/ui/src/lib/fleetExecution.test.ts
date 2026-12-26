@@ -5,6 +5,15 @@ import type { FleetRunnerAttempt, Operation } from '../types/index.ts'
 const plan: Operation = { id: 'plan-1', kind: 'fleet.capacity-plan', status: 'succeeded', message: 'plan recorded' }
 
 describe('fleet execution evidence', () => {
+  it('does not present unknown operation statuses as completed', () => {
+    const steps = buildFleetExecutionSteps({
+      plan: operation('plan', 'fleet.capacity-plan', 'unknown'),
+      reconciliations: [],
+      pullRequest: operation('review', 'fleet.github.pull-request', 'unknown'),
+      dispatch: operation('dispatch', 'fleet.github.apply-dispatch', 'unknown'),
+    })
+    expect(steps.slice(0, 3).map((step) => step.state)).toEqual(['pending', 'pending', 'pending'])
+  })
   it('keeps a dispatched but unproven phase pending', () => {
     const steps = buildFleetExecutionSteps({
       plan,

@@ -248,6 +248,138 @@ func TestFleetProtectedTerminalVerifierReadIsExplicitAndDisabledByDefault(t *tes
 	}
 }
 
+func TestFleetExternalRemovalVerifierIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_VERIFIER_ENABLED", "")
+	if cfg := Load(); cfg.FleetExternalRemovalVerifierEnabled {
+		t.Fatal("external removal verifier enabled by default")
+	}
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_VERIFIER_ENABLED", "true")
+	if cfg := Load(); !cfg.FleetExternalRemovalVerifierEnabled {
+		t.Fatal("external removal verifier gate ignored")
+	}
+}
+
+func TestFleetExternalRemovalStageControllerIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_STAGE_CONTROLLER_ENABLED", "")
+	if cfg := Load(); cfg.FleetExternalRemovalStageControllerEnabled {
+		t.Fatal("stage controller enabled by default")
+	}
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_STAGE_CONTROLLER_ENABLED", "true")
+	if cfg := Load(); !cfg.FleetExternalRemovalStageControllerEnabled {
+		t.Fatal("stage controller gate ignored")
+	}
+}
+
+func TestFleetLifecyclePlanVerifierIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_PLAN_VERIFIER_ENABLED", "")
+	if cfg := Load(); cfg.FleetLifecyclePlanVerifierEnabled {
+		t.Fatal("lifecycle plan verifier enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_PLAN_VERIFIER_ENABLED", "true")
+	if cfg := Load(); !cfg.FleetLifecyclePlanVerifierEnabled {
+		t.Fatal("lifecycle plan verifier gate ignored")
+	}
+}
+
+func TestFleetLifecycleTopologyDraftIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_TOPOLOGY_DRAFT_ENABLED", "")
+	if Load().FleetLifecycleTopologyDraftEnabled {
+		t.Fatal("lifecycle topology draft enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_TOPOLOGY_DRAFT_ENABLED", "true")
+	if !Load().FleetLifecycleTopologyDraftEnabled {
+		t.Fatal("lifecycle topology draft gate ignored")
+	}
+}
+
+func TestFleetLifecycleDraftRevisionIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_DRAFT_REVISION_ENABLED", "")
+	if Load().FleetLifecycleDraftRevisionEnabled {
+		t.Fatal("draft revision enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_DRAFT_REVISION_ENABLED", "true")
+	if !Load().FleetLifecycleDraftRevisionEnabled {
+		t.Fatal("draft revision gate ignored")
+	}
+}
+
+func TestFleetLifecyclePlanLauncherIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_PLAN_LAUNCHER_ENABLED", "")
+	if Load().FleetLifecyclePlanLauncherEnabled {
+		t.Fatal("lifecycle plan launcher enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_PLAN_LAUNCHER_ENABLED", "true")
+	if !Load().FleetLifecyclePlanLauncherEnabled {
+		t.Fatal("lifecycle plan launcher gate ignored")
+	}
+}
+
+func TestFleetTargetRegistrationActorIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_TARGET_REGISTRATION_ACTOR_ENABLED", "")
+	if Load().FleetTargetRegistrationActorEnabled {
+		t.Fatal("target registration actor enabled by default")
+	}
+	t.Setenv("NORN_FLEET_TARGET_REGISTRATION_ACTOR_ENABLED", "true")
+	if !Load().FleetTargetRegistrationActorEnabled {
+		t.Fatal("target registration actor gate ignored")
+	}
+}
+
+func TestFleetLifecycleRequestActorIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_REQUEST_ACTOR_ENABLED", "")
+	if Load().FleetLifecycleRequestActorEnabled {
+		t.Fatal("lifecycle request actor enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_REQUEST_ACTOR_ENABLED", "true")
+	if !Load().FleetLifecycleRequestActorEnabled {
+		t.Fatal("lifecycle request actor gate ignored")
+	}
+}
+
+func TestFleetLifecycleExecutionRequestIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_EXECUTION_REQUEST_ENABLED", "")
+	if Load().FleetLifecycleExecutionRequestEnabled {
+		t.Fatal("execution requests enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_EXECUTION_REQUEST_ENABLED", "true")
+	if !Load().FleetLifecycleExecutionRequestEnabled {
+		t.Fatal("execution request gate ignored")
+	}
+}
+
+func TestFleetLifecycleExecutionWithdrawalIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_EXECUTION_WITHDRAWAL_ENABLED", "")
+	if Load().FleetLifecycleExecutionWithdrawalEnabled {
+		t.Fatal("execution withdrawal enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_EXECUTION_WITHDRAWAL_ENABLED", "true")
+	if !Load().FleetLifecycleExecutionWithdrawalEnabled {
+		t.Fatal("execution withdrawal gate ignored")
+	}
+}
+
+func TestExternalRemovalExecutionWithdrawalIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_EXECUTION_WITHDRAWAL_ENABLED", "")
+	if Load().FleetExternalRemovalExecutionWithdrawalEnabled {
+		t.Fatal("external withdrawal enabled by default")
+	}
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_EXECUTION_WITHDRAWAL_ENABLED", "true")
+	if !Load().FleetExternalRemovalExecutionWithdrawalEnabled {
+		t.Fatal("external withdrawal gate ignored")
+	}
+}
+
+func TestFleetExternalRemovalTerminalVerifierIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_TERMINAL_VERIFIER_ENABLED", "")
+	if cfg := Load(); cfg.FleetExternalRemovalTerminalVerifierEnabled {
+		t.Fatal("terminal verifier enabled by default")
+	}
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_TERMINAL_VERIFIER_ENABLED", "true")
+	if cfg := Load(); !cfg.FleetExternalRemovalTerminalVerifierEnabled {
+		t.Fatal("terminal verifier gate ignored")
+	}
+}
+
 func TestGitHubActionsReleaseBindingsConfig(t *testing.T) {
 	t.Setenv("NORN_GITHUB_ACTIONS_RELEASE_BINDINGS", "orders-api=acme/orders-api@123@456, billing-api=acme/billing-api@789@456")
 	t.Setenv("NORN_GITHUB_ACTIONS_ALLOWED_REPOSITORIES", "acme/orders-api@123@456")
@@ -425,5 +557,170 @@ func TestCloudflaredRuntimeConfig(t *testing.T) {
 	}
 	if cfg.CloudflaredLaunchLabel != "com.example.cloudflared" {
 		t.Fatalf("CloudflaredLaunchLabel = %q", cfg.CloudflaredLaunchLabel)
+	}
+}
+
+func TestFleetExternalRemovalInspectorIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_INSPECTOR_ENABLED", "")
+	if Load().FleetExternalRemovalInspectorEnabled {
+		t.Fatal("inspector enabled by default")
+	}
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_INSPECTOR_ENABLED", "true")
+	if !Load().FleetExternalRemovalInspectorEnabled {
+		t.Fatal("inspector gate ignored")
+	}
+}
+
+func TestFleetExternalRemovalHandoffObservationIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_HANDOFF_OBSERVATION_ENABLED", "")
+	if Load().FleetExternalRemovalHandoffObservationEnabled {
+		t.Fatal("handoff observation enabled by default")
+	}
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_HANDOFF_OBSERVATION_ENABLED", "true")
+	if !Load().FleetExternalRemovalHandoffObservationEnabled {
+		t.Fatal("handoff observation gate ignored")
+	}
+}
+
+func TestLifecycleInterruptionInspectorIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_INTERRUPTION_INSPECTOR_ENABLED", "")
+	if Load().FleetLifecycleInterruptionInspectorEnabled {
+		t.Fatal("inspector enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_INTERRUPTION_INSPECTOR_ENABLED", "true")
+	if !Load().FleetLifecycleInterruptionInspectorEnabled {
+		t.Fatal("inspector gate ignored")
+	}
+}
+
+func TestFleetLifecycleApprovalChallengeIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_APPROVAL_CHALLENGE_ENABLED", "")
+	if Load().FleetLifecycleApprovalChallengeEnabled {
+		t.Fatal("approval challenge enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_APPROVAL_CHALLENGE_ENABLED", "true")
+	if !Load().FleetLifecycleApprovalChallengeEnabled {
+		t.Fatal("approval challenge gate ignored")
+	}
+}
+
+func TestFleetLifecycleApprovalReviewVerifierIsDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_APPROVAL_REVIEW_VERIFIER_ENABLED", "")
+	if Load().FleetLifecycleApprovalReviewVerifierEnabled {
+		t.Fatal("approval review verifier enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_APPROVAL_REVIEW_VERIFIER_ENABLED", "true")
+	if !Load().FleetLifecycleApprovalReviewVerifierEnabled {
+		t.Fatal("approval review verifier gate ignored")
+	}
+}
+
+func TestFleetLifecycleExecutionVerifierIsDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_EXECUTION_VERIFIER_ENABLED", "")
+	if Load().FleetLifecycleExecutionVerifierEnabled {
+		t.Fatal("execution verifier enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_EXECUTION_VERIFIER_ENABLED", "true")
+	if !Load().FleetLifecycleExecutionVerifierEnabled {
+		t.Fatal("execution verifier gate ignored")
+	}
+}
+
+func TestFleetLifecycleTerminalVerifierIsDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_TERMINAL_VERIFIER_ENABLED", "")
+	if Load().FleetLifecycleTerminalVerifierEnabled {
+		t.Fatal("terminal verifier enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_TERMINAL_VERIFIER_ENABLED", "true")
+	if !Load().FleetLifecycleTerminalVerifierEnabled {
+		t.Fatal("terminal verifier gate ignored")
+	}
+}
+
+func TestExternalRemovalInterruptionInspectorDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_INTERRUPTION_INSPECTOR_ENABLED", "")
+	if Load().FleetExternalRemovalInterruptionInspectorEnabled {
+		t.Fatal("interruption inspector enabled by default")
+	}
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_INTERRUPTION_INSPECTOR_ENABLED", "true")
+	if !Load().FleetExternalRemovalInterruptionInspectorEnabled {
+		t.Fatal("interruption inspector gate ignored")
+	}
+}
+
+func TestFleetExternalRemovalRefreshInputIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_REFRESH_INPUT_ENABLED", "")
+	if Load().FleetExternalRemovalRefreshInputEnabled {
+		t.Fatal("refresh inputs enabled by default")
+	}
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_REFRESH_INPUT_ENABLED", "true")
+	if !Load().FleetExternalRemovalRefreshInputEnabled {
+		t.Fatal("refresh input flag ignored")
+	}
+}
+
+func TestFleetExternalRemovalCatalogIntentIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_CATALOG_INTENT_ENABLED", "")
+	if Load().FleetExternalRemovalCatalogIntentEnabled {
+		t.Fatal("catalog intent enabled by default")
+	}
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_CATALOG_INTENT_ENABLED", "true")
+	if !Load().FleetExternalRemovalCatalogIntentEnabled {
+		t.Fatal("catalog intent flag not enabled")
+	}
+}
+
+func TestFleetLifecycleClaimRetirementIsExplicitAndDisabledByDefault(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_EXECUTION_CLAIM_RETIREMENT_ENABLED", "")
+	if Load().FleetLifecycleExecutionClaimRetirementEnabled {
+		t.Fatal("claim retirement enabled by default")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_EXECUTION_CLAIM_RETIREMENT_ENABLED", "true")
+	if !Load().FleetLifecycleExecutionClaimRetirementEnabled {
+		t.Fatal("claim retirement opt-in ignored")
+	}
+}
+
+func TestFleetLifecycleProtectionDetailsDefaultOff(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_PROTECTION_DETAILS_ENABLED", "")
+	if Load().FleetLifecycleProtectionDetailsEnabled {
+		t.Fatal("protection details default on")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_PROTECTION_DETAILS_ENABLED", "true")
+	if !Load().FleetLifecycleProtectionDetailsEnabled {
+		t.Fatal("protection details did not enable")
+	}
+}
+
+func TestFleetLifecycleStateReviewDiagnosticDefaultOff(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_STATE_REVIEW_DIAGNOSTIC_ENABLED", "")
+	if Load().FleetLifecycleStateReviewDiagnosticEnabled {
+		t.Fatal("state review diagnostic default on")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_STATE_REVIEW_DIAGNOSTIC_ENABLED", "true")
+	if !Load().FleetLifecycleStateReviewDiagnosticEnabled {
+		t.Fatal("state review diagnostic did not enable")
+	}
+}
+
+func TestFleetLifecyclePlanInputDiagnosticDefaultOff(t *testing.T) {
+	t.Setenv("NORN_FLEET_LIFECYCLE_PLAN_INPUT_DIAGNOSTIC_ENABLED", "")
+	if Load().FleetLifecyclePlanInputDiagnosticEnabled {
+		t.Fatal("plan input diagnostic default on")
+	}
+	t.Setenv("NORN_FLEET_LIFECYCLE_PLAN_INPUT_DIAGNOSTIC_ENABLED", "true")
+	if !Load().FleetLifecyclePlanInputDiagnosticEnabled {
+		t.Fatal("plan input diagnostic did not enable")
+	}
+}
+
+func TestFleetExternalRemovalMarkerRequestDefaultOff(t *testing.T) {
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_MARKER_REQUEST_ENABLED", "")
+	if Load().FleetExternalRemovalMarkerRequestEnabled {
+		t.Fatal("marker requests must default off")
+	}
+	t.Setenv("NORN_FLEET_EXTERNAL_REMOVAL_MARKER_REQUEST_ENABLED", "true")
+	if !Load().FleetExternalRemovalMarkerRequestEnabled {
+		t.Fatal("explicit marker request gate was ignored")
 	}
 }
