@@ -45,7 +45,9 @@
       "fleet:lifecycle-approval-review-verify",
       "fleet:lifecycle-execution-verify",
       "fleet:lifecycle-terminal-verify",
+      "fleet:lifecycle-workload-verify",
       "fleet:lifecycle-interruption-inspect",
+      "fleet:contained-review-verify",
       "admin"
     ],
     "stepUp": {

@@ -99,7 +99,7 @@ func TestContainedLifecycleBindingPositiveAndDigestVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = "ecfd8b2cb6bdb231a056f435f0b1c74c9291d8a4c0818ff5f10f77ddaca50c15"
+	const want = "3338d5da446385522b8530f182c7db3f784a6832fd081554e0703143185461e1"
 	t.Logf("binding-vector %s %s", raw, digest)
 	if digest != want {
 		t.Fatalf("digest = %s, want %s", digest, want)
