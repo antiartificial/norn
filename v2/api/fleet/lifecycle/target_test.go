@@ -85,3 +85,13 @@ func TestParseAlias(t *testing.T) {
 		t.Fatal("an alias with no kind separator must not parse as valid")
 	}
 }
+
+func TestWorkStagingTargetIDMatchesProtectedPlanner(t *testing.T) {
+	_, got, err := CanonicalTarget(TargetIdentity{Provider: "digitalocean", ProviderAccount: "17f40050233d1cd4962b44050e82a0dd01f8dff7", StateBackend: "s3://norn-work-fleet-state/staging/nyc3/terraform.tfstate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "tgt_db6f430350ca86311259b6d18fad75b5c90099ba06cc08961023039c8e0cc801" {
+		t.Fatalf("target identity differs: %s", got)
+	}
+}

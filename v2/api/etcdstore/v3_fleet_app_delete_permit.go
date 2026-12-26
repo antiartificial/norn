@@ -316,7 +316,7 @@ func (s *V3OperationStore) FinalizeAppDelete(ctx context.Context, r appdelete.Fi
 	}
 	var fence v3FleetTargetFence
 	epoch, epochErr := strconv.ParseInt(strings.TrimSpace(string(epochs[0].Value)), 10, 64)
-	if decodeV3Record(fences[0].Value, &fence) != nil || epochErr != nil || !fence.Held || fence.HolderPlanID != r.PlanID || fence.HolderNonceSHA256 != executor.HolderNonceSHA256(r.PlanID) || fence.Generation != permit.TargetFenceGeneration || fence.AuthorityEpoch != permit.AuthorityEpoch || epoch != permit.AuthorityEpoch {
+	if decodeV3Record(fences[0].Value, &fence) != nil || epochErr != nil || !fence.Held || fence.HolderKind != "" || fence.HolderPlanID != r.PlanID || fence.HolderNonceSHA256 != executor.HolderNonceSHA256(r.PlanID) || fence.Generation != permit.TargetFenceGeneration || fence.AuthorityEpoch != permit.AuthorityEpoch || epoch != permit.AuthorityEpoch {
 		return zero, appdelete.ErrRefused
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)

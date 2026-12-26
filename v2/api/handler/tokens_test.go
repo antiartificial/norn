@@ -230,3 +230,166 @@ func TestNormalizeAccessTokenScopes(t *testing.T) {
 		t.Fatal("expected unsupported scope to fail")
 	}
 }
+
+func TestExternalRemovalVerifierScopeRequiresDedicatedIdentityAlone(t *testing.T) {
+	now := time.Now()
+	if _, err := NewManagedAccessTokenRecord("fleet-external-removal-verifier:work-staging", []string{ScopeFleetExternalRemovalVerify}, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		subject string
+		scopes  []string
+	}{
+		{"other", []string{ScopeFleetExternalRemovalVerify}},
+		{"fleet-external-removal-verifier:work-staging", []string{ScopeFleetExternalRemovalVerify, ScopeAPIRead}},
+	} {
+		if _, err := NewManagedAccessTokenRecord(item.subject, item.scopes, time.Hour, now); err == nil {
+			t.Fatalf("allowed %+v", item)
+		}
+	}
+}
+
+func TestLifecyclePlanVerifierScopeRequiresDedicatedIdentityAlone(t *testing.T) {
+	now := time.Now()
+	if _, err := NewManagedAccessTokenRecord("fleet-lifecycle-plan-verifier:work-staging", []string{ScopeFleetLifecyclePlanVerify}, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		subject string
+		scopes  []string
+	}{
+		{"other", []string{ScopeFleetLifecyclePlanVerify}},
+		{"fleet-lifecycle-plan-verifier:work-staging", []string{ScopeFleetLifecyclePlanVerify, ScopeAPIRead}},
+	} {
+		if _, err := NewManagedAccessTokenRecord(item.subject, item.scopes, time.Hour, now); err == nil {
+			t.Fatalf("allowed %+v", item)
+		}
+	}
+}
+
+func TestLifecyclePlanLauncherScopeRequiresDedicatedIdentityAlone(t *testing.T) {
+	now := time.Now()
+	if _, err := NewManagedAccessTokenRecord("fleet-lifecycle-plan-launcher:work-staging", []string{ScopeFleetLifecyclePlanLaunch}, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		subject string
+		scopes  []string
+	}{
+		{"other", []string{ScopeFleetLifecyclePlanLaunch}},
+		{"fleet-lifecycle-plan-launcher:work-staging", []string{ScopeFleetLifecyclePlanLaunch, ScopeAPIRead}},
+		{"fleet-lifecycle-plan-verifier:work-staging", []string{ScopeFleetLifecyclePlanLaunch}},
+	} {
+		if _, err := NewManagedAccessTokenRecord(item.subject, item.scopes, time.Hour, now); err == nil {
+			t.Fatalf("accepted incompatible launcher token: %+v", item)
+		}
+	}
+}
+
+func TestExternalRemovalTerminalVerifierScopeIsIndependentAndExclusive(t *testing.T) {
+	now := time.Now()
+	if _, err := NewManagedAccessTokenRecord("fleet-external-removal-terminal-verifier:work-staging", []string{ScopeFleetExternalRemovalTerminalVerify}, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		subject string
+		scopes  []string
+	}{
+		{"fleet-external-removal-verifier:work-staging", []string{ScopeFleetExternalRemovalTerminalVerify}},
+		{"fleet-external-removal-terminal-verifier:work-staging", []string{ScopeFleetExternalRemovalTerminalVerify, ScopeFleetExternalRemovalVerify}},
+	} {
+		if _, err := NewManagedAccessTokenRecord(item.subject, item.scopes, time.Hour, now); err == nil {
+			t.Fatalf("allowed %+v", item)
+		}
+	}
+}
+
+func TestExternalRemovalInspectorScopeIsIndependentAndExclusive(t *testing.T) {
+	now := time.Now()
+	if _, err := NewManagedAccessTokenRecord("fleet-external-removal-inspector:work-staging", []string{ScopeFleetExternalRemovalInspect}, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		subject string
+		scopes  []string
+	}{
+		{"fleet-external-removal-terminal-verifier:work-staging", []string{ScopeFleetExternalRemovalInspect}},
+		{"fleet-external-removal-inspector:work-staging", []string{ScopeFleetExternalRemovalInspect, ScopeFleetExternalRemovalTerminalVerify}},
+	} {
+		if _, err := NewManagedAccessTokenRecord(item.subject, item.scopes, time.Hour, now); err == nil {
+			t.Fatalf("allowed %+v", item)
+		}
+	}
+}
+
+func TestLifecycleInterruptionInspectorScopeIsIndependentAndExclusive(t *testing.T) {
+	now := time.Now()
+	if _, err := NewManagedAccessTokenRecord("fleet-lifecycle-interruption-inspector:work-staging", []string{ScopeFleetLifecycleInterruptionInspect}, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		subject string
+		scopes  []string
+	}{
+		{"fleet-external-removal-inspector:work-staging", []string{ScopeFleetLifecycleInterruptionInspect}},
+		{"fleet-lifecycle-interruption-inspector:work-staging", []string{ScopeFleetLifecycleInterruptionInspect, ScopeFleetLifecycleExecutionVerify}},
+	} {
+		if _, err := NewManagedAccessTokenRecord(item.subject, item.scopes, time.Hour, now); err == nil {
+			t.Fatalf("allowed %+v", item)
+		}
+	}
+}
+
+func TestLifecycleApprovalReviewVerifierScopeIsIndependentAndExclusive(t *testing.T) {
+	now := time.Now()
+	if _, err := NewManagedAccessTokenRecord("fleet-lifecycle-approval-review-verifier:work-staging", []string{ScopeFleetLifecycleApprovalReviewVerify}, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		subject string
+		scopes  []string
+	}{
+		{"fleet-lifecycle-plan-verifier:work-staging", []string{ScopeFleetLifecycleApprovalReviewVerify}},
+		{"fleet-lifecycle-approval-review-verifier:work-staging", []string{ScopeFleetLifecycleApprovalReviewVerify, ScopeFleetLifecyclePlanVerify}},
+	} {
+		if _, err := NewManagedAccessTokenRecord(item.subject, item.scopes, time.Hour, now); err == nil {
+			t.Fatalf("allowed %+v", item)
+		}
+	}
+}
+
+func TestLifecycleExecutionVerifierScopeIsIndependentAndExclusive(t *testing.T) {
+	now := time.Now()
+	if _, err := NewManagedAccessTokenRecord("fleet-lifecycle-execution-verifier:work-staging", []string{ScopeFleetLifecycleExecutionVerify}, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		subject string
+		scopes  []string
+	}{
+		{"fleet-lifecycle-plan-verifier:work-staging", []string{ScopeFleetLifecycleExecutionVerify}},
+		{"fleet-lifecycle-execution-verifier:work-staging", []string{ScopeFleetLifecycleExecutionVerify, ScopeAPIRead}},
+	} {
+		if _, err := NewManagedAccessTokenRecord(item.subject, item.scopes, time.Hour, now); err == nil {
+			t.Fatalf("allowed %+v", item)
+		}
+	}
+}
+
+func TestLifecycleTerminalVerifierScopeIsIndependentAndExclusive(t *testing.T) {
+	now := time.Now()
+	if _, err := NewManagedAccessTokenRecord("fleet-lifecycle-terminal-verifier:work-staging", []string{ScopeFleetLifecycleTerminalVerify}, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		subject string
+		scopes  []string
+	}{
+		{"fleet-lifecycle-execution-verifier:work-staging", []string{ScopeFleetLifecycleTerminalVerify}},
+		{"fleet-lifecycle-terminal-verifier:work-staging", []string{ScopeFleetLifecycleTerminalVerify, ScopeFleetLifecycleExecutionVerify}},
+	} {
+		if _, err := NewManagedAccessTokenRecord(item.subject, item.scopes, time.Hour, now); err == nil {
+			t.Fatalf("allowed %+v", item)
+		}
+	}
+}

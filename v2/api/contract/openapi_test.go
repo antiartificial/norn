@@ -29,6 +29,12 @@ func TestControlOpenAPIParsesAndLocalRefsResolve(t *testing.T) {
 		"/api/v1/production/readiness",
 		"/api/v1/audit/mutations", "/api/v1/production/drills", "/api/v1/production/drills/{id}/complete",
 		"/api/v1/validate/infraspec", "/api/v1/fleet/validate", "/api/v1/fleet/node-pools", "/api/v1/fleet/plans", "/api/v1/fleet/node-pools/{pool}/plan",
+		"/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}",
+		"/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}",
+		"/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests",
+		"/api/v1/fleet/lifecycle/topology-draft-requests",
+		"/api/v1/fleet/lifecycle/topology-draft-controller/poll",
+		"/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}/diagnostic",
 		"/api/v1/fleet/plans/{planID}/reconciliations", "/api/v1/fleet/github",
 		"/api/v1/fleet/plans/{planID}/attempts", "/api/v1/fleet/plans/{planID}/attempts/{attemptID}",
 		"/api/v1/fleet/offline/plans/{planID}/attempt", "/api/v1/fleet/offline/enrollments", "/api/v1/fleet/offline/enrollments/approve", "/api/v1/fleet/offline/enrollments/{id}/exchange", "/api/v1/fleet/offline/devices/{id}",
@@ -366,6 +372,14 @@ func TestIdempotentOperationAcceptancePublishesReplayExpiry(t *testing.T) {
 	covered := 0
 	for path, rawPath := range document["paths"].(map[string]interface{}) {
 		for method, rawOperation := range rawPath.(map[string]interface{}) {
+			// Inspection and marker candidate IDs address immutable records, not
+			// the bounded generic operation-acceptance idempotency window.
+			if path == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-inspection" ||
+				path == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-interruption-inspection" ||
+				path == "/api/v1/fleet/lifecycle/operations/{operationID}/interruption-inspection" ||
+				path == "/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests" {
+				continue
+			}
 			operation, ok := rawOperation.(map[string]interface{})
 			if !ok || !hasRequiredIdempotencyKey(operation["parameters"]) {
 				continue

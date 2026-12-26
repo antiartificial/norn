@@ -324,6 +324,7 @@ describe('App shell routing', () => {
         { id: 'checkpoint-1', status: 'succeeded', payload: { phase: 'infrastructure_applied' } },
         { id: 'checkpoint-2', status: 'succeeded', payload: { phase: 'readiness_verified' } },
       ] }),
+      '/api/v1/fleet/plans/plan-1/attempts': () => json({ schemaVersion: 'norn.fleet-runner-attempt/v1', planId: 'plan-1', count: 0, attempts: [], serverTime: new Date().toISOString() }),
       '/api/v1/fleet/plans': json({ count: 1, plans: [{ id: 'plan-1', status: 'succeeded', payload: { pool: 'app', action: 'scale', current: { desired: 2 }, proposed: { desired: 3 } } }] }),
     })
     renderApp('/fleet')
@@ -429,7 +430,7 @@ describe('App shell routing', () => {
     renderApp('/fleet')
     fireEvent.click(await screen.findByRole('button', { name: /app.*2 → 3 nodes/i }))
     await waitFor(() => expect(calls).toContain('GET /api/v1/fleet/plans/plan-1/attempts'))
-    expect(await screen.findByText(/Load current attempt and review evidence before continuing/)).toBeInTheDocument()
+    expect(await screen.findByText(/Execution evidence could not be loaded or refreshed/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Open or recover review|Dispatch protected apply/i })).not.toBeInTheDocument()
   })
 
@@ -606,6 +607,137 @@ describe('App shell routing', () => {
 
     expect(await screen.findByRole('heading', { name: 'Fleet unavailable' })).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Fleet' })).not.toBeInTheDocument()
+  })
+
+  it('keeps lifecycle inspection available when fleet inventory cannot be read', async () => {
+    const id = '01234567-89ab-4cde-8123-456789abcdef'
+    installFetch({
+      '/api/v1/capabilities': json({ protocolVersion: 1, serverVersion: 'test', features: ['fleet-v1', 'fleet-inventory', 'durable-fleet-capacity-plans', 'fleet-lifecycle-read-v1'], endpoints: {fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}'} }),
+      '/api/v1/fleet/node-pools': json({ error: 'inventory unavailable' }, 503),
+      [`/api/v1/fleet/lifecycle/operations/${id}`]: json({ schemaVersion:'norn.fleet-lifecycle-operation/v1', id, targetId:'target', action:'refresh', phase:'uncertain', revision:3, sourceCommit:'source', attemptId:'attempt-1' }),
+    })
+    renderApp('/fleet')
+    expect(await screen.findByText('Fleet inventory unavailable')).toBeInTheDocument()
+    expect(screen.getByText(/node-pool inventory could not be read/)).toBeInTheDocument()
+    expect(screen.queryByText('Connect norn-fleet')).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Operation ID'), { target: { value: id } })
+    fireEvent.click(screen.getByRole('button', { name:'Open operation' }))
+    expect(await screen.findByText('attempt-1')).toBeInTheDocument()
+    expect(screen.getByText(/before any retry/)).toBeInTheDocument()
+  })
+
+  it.each([
+    {request:'/api/v1/fleet/lifecycle/requests',stage:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}',offered:true},
+    {request:'/api/v1/fleet/lifecycle/requests',stage:'/wrong-stage',offered:false},
+    {request:'/api/v1/fleet/lifecycle/requests',stage:undefined,offered:false},
+    {request:'/wrong-request',stage:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}',offered:false},
+  ])('offers reconciliation preparation only for the exact advertised routes: $offered', async ({request,stage,offered}) => {
+    const id='01234567-89ab-4cde-8123-456789abcdef'
+    installFetch({
+      '/api/v1/capabilities':json({protocolVersion:1,serverVersion:'test',
+        features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-lifecycle-read-v1','fleet-lifecycle-request-v1','fleet-external-removal-stage-requests-v1'],
+        endpoints:{fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}',fleetLifecycleRequest:request,fleetExternalRemovalStageRequests:stage},
+        auth:{principal:{authenticated:true,subject:'operator',scopes:['api:read','platform:operate']}}}),
+      [`/api/v1/fleet/lifecycle/operations/${id}`]:json({schemaVersion:'norn.fleet-lifecycle-operation/v1',id,targetId:'target',action:'reconcile_external_removal',phase:'requested',revision:1,sourceCommit:'source'}),
+    })
+    renderApp('/fleet')
+    fireEvent.change(await screen.findByLabelText('Operation ID'),{target:{value:id}})
+    fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    await screen.findByText(/Request record phase:/)
+    expect(!!screen.queryByRole('button',{name:'Request plan preparation'})).toBe(offered)
+    expect(!!screen.queryByText(/authority advertised an incompatible route/)).toBe(!offered)
+  })
+
+  it('does not show a lifecycle reader for a mismatched advertised route', async () => {
+    installFetch({'/api/v1/capabilities':json({protocolVersion:1,serverVersion:'test',
+      features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-lifecycle-read-v1'],
+      endpoints:{fleetLifecycleOperation:'/unexpected'}})})
+    renderApp('/fleet')
+    await screen.findByText('Connect norn-fleet')
+    expect(screen.queryByRole('heading',{name:'Reopen a lifecycle operation'})).not.toBeInTheDocument()
+    expect(screen.getByText(/authority advertised an incompatible route/)).toBeInTheDocument()
+  })
+
+  it('warns when the advertised draft revision route differs', async () => {
+    installFetch({'/api/v1/capabilities':json({protocolVersion:1,serverVersion:'test',
+      features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-lifecycle-read-v1','fleet-lifecycle-draft-revision-v1'],
+      endpoints:{fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}',fleetLifecycleDraftRevision:'/unexpected'}})})
+    renderApp('/fleet')
+    await screen.findByText('Connect norn-fleet')
+    expect(screen.getByText(/authority advertised an incompatible route/)).toBeInTheDocument()
+  })
+
+  it.each([
+    {endpoint:'/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}',scopes:['api:read'],offered:true},
+    {endpoint:'/wrong-draft-route',scopes:['api:read'],offered:false},
+    {endpoint:'/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}',scopes:['platform:operate'],offered:false},
+  ])('offers topology draft readback only for the advertised route and reader scope: $offered',async ({endpoint,scopes,offered})=>{
+    const id='01234567-89ab-4cde-8123-456789abcdef'
+    installFetch({
+      '/api/v1/capabilities':json({protocolVersion:1,serverVersion:'test',
+        features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-lifecycle-read-v1','fleet-lifecycle-topology-draft-v1'],
+        endpoints:{fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}',fleetLifecycleTopologyDraft:endpoint},
+        auth:{principal:{authenticated:true,subject:'reader',scopes}}}),
+      [`/api/v1/fleet/lifecycle/operations/${id}`]:json({schemaVersion:'norn.fleet-lifecycle-operation/v1',id,targetId:'tgt_db6f430350ca86311259b6d18fad75b5c90099ba06cc08961023039c8e0cc801',action:'change',phase:'requested',revision:1,sourceCommit:'b'.repeat(40)}),
+    })
+    renderApp('/fleet')
+    fireEvent.change(await screen.findByLabelText('Operation ID'),{target:{value:id}})
+    fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    await screen.findByText(/Request record phase:/)
+    expect(!!screen.queryByRole('heading',{name:'Topology change draft'})).toBe(offered)
+  })
+
+  it.each([
+    {actor:'/api/v1/fleet/lifecycle/request-actor',request:'/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}',offered:true},
+    {actor:'/wrong',request:'/api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}',offered:false},
+    {actor:'/api/v1/fleet/lifecycle/request-actor',request:'/wrong',offered:false},
+  ])('offers draft request only with exact actor and request routes: $offered',async ({actor,request,offered})=>{
+    const id='01234567-89ab-4cde-8123-456789abcdef'
+    installFetch({
+      '/api/v1/capabilities':json({protocolVersion:1,serverVersion:'test',features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-lifecycle-read-v1','fleet-lifecycle-request-v1','fleet-lifecycle-request-actor-v1','fleet-lifecycle-topology-draft-v1','fleet-lifecycle-topology-draft-request-v1'],
+        endpoints:{fleetLifecycleOperation:'/api/v1/fleet/lifecycle/operations/{operationID}',fleetLifecycleRequest:'/api/v1/fleet/lifecycle/requests',fleetLifecycleRequestActor:actor,fleetLifecycleTopologyDraft:'/api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}',fleetLifecycleTopologyDraftRequest:request},
+        auth:{principal:{authenticated:true,subject:'operator',scopes:['api:read','platform:operate']}}}),
+      [`/api/v1/fleet/lifecycle/operations/${id}`]:json({schemaVersion:'norn.fleet-lifecycle-operation/v1',id,targetId:'tgt_db6f430350ca86311259b6d18fad75b5c90099ba06cc08961023039c8e0cc801',action:'change',phase:'requested',revision:1,sourceCommit:'b'.repeat(40)}),
+    })
+    renderApp('/fleet')
+    fireEvent.change(await screen.findByLabelText('Operation ID'),{target:{value:id}})
+    fireEvent.click(screen.getByRole('button',{name:'Open operation'}))
+    await screen.findByText(/Request record phase:/)
+    expect(!!screen.queryByRole('button',{name:'Record draft request'})).toBe(offered)
+  })
+
+  it('shows marker candidate controls only for the advertised marker routes', async () => {
+    installFetch({
+      '/api/v1/capabilities': json({protocolVersion:1,serverVersion:'test',features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-external-removal-marker-request-v1','fleet-external-removal-marker-review-v1'],
+        endpoints:{fleetExternalRemovalMarkerRequests:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests',fleetExternalRemovalMarkerReview:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review'},
+        auth:{principal:{authenticated:true,subject:'reader',scopes:['api:read']}}}),
+      '/api/v1/fleet/node-pools':json({error:'inventory unavailable'},503),
+    })
+    renderApp('/fleet')
+    expect(await screen.findByRole('heading',{name:'State marker candidate'})).toBeInTheDocument()
+    expect(screen.getByRole('button',{name:'Open candidate'})).toBeInTheDocument()
+    expect(screen.queryByRole('button',{name:'Record candidate'})).not.toBeInTheDocument()
+  })
+
+  it.each([
+    {advertised:false, endpoint:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/approval-challenge', visible:false},
+    {advertised:true, endpoint:'/unexpected', visible:false},
+    {advertised:true, endpoint:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/approval-challenge', visible:true},
+  ])('requires the exact challenge capability and endpoint before offering marker handoff: $visible', async ({advertised,endpoint,visible})=>{
+    const op='01234567-89ab-4cde-8123-456789abcdef',candidate='11234567-89ab-4cde-8123-456789abcdef'
+    const request={schemaVersion:'norn.external-removal-marker-request/v1',operationId:op,candidateId:candidate,targetId:'tgt_'+'a'.repeat(64),sourceCommit:'b'.repeat(40),terminalEvidenceSha256:'c'.repeat(64),postStateSha256:'d'.repeat(64),postBackendVersionId:'v2',postLineage:'21234567-89ab-4cde-8123-456789abcdef',postSerial:2,requestedBy:'operator',requestedAt:'2026-12-23T12:00:00Z',authorizesApply:false,releasesFence:false}
+    const review={schemaVersion:'norn.external-removal-marker-review/v1',operationId:op,candidateId:candidate,targetId:request.targetId,account:'17f40050233d1cd4962b44050e82a0dd01f8dff7',stateBackend:'s3://norn-work-fleet-state/staging/nyc3/terraform.tfstate',sourceCommit:request.sourceCommit,terminalEvidenceSha256:request.terminalEvidenceSha256,postStateSha256:request.postStateSha256,postBackendVersionId:'v2',postLineage:request.postLineage,postSerial:2,fenceGeneration:1,authorityEpoch:1,evidence:{planSha256:'1'.repeat(64),planJsonSha256:'2'.repeat(64),markerIdSha256:'3'.repeat(64),outputs:[]},reportedBy:'verifier',recordedAt:'2026-12-23T12:01:00Z',authorizesApply:false,releasesFence:false}
+    const path=`/api/v1/fleet/lifecycle/operations/${op}/external-removal-marker-requests/${candidate}`
+    installFetch({
+      '/api/v1/capabilities':json({protocolVersion:1,serverVersion:'test',features:['fleet-v1','fleet-inventory','durable-fleet-capacity-plans','fleet-external-removal-marker-request-v1','fleet-external-removal-marker-review-v1',...(advertised?['fleet-external-removal-marker-challenge-v1']:[])],endpoints:{fleetExternalRemovalMarkerRequests:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests',fleetExternalRemovalMarkerReview:'/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review',fleetExternalRemovalMarkerChallenge:endpoint},auth:{principal:{authenticated:true,subject:'operator',scopes:['platform:operate','api:read']}}}),
+      '/api/v1/fleet/node-pools':json({error:'inventory unavailable'},503),[`${path}/review`]:json(review),[path]:json(request),
+    })
+    renderApp('/fleet')
+    fireEvent.change(await screen.findByLabelText('Reconciliation operation UUID'),{target:{value:op}})
+    fireEvent.change(screen.getByLabelText('Marker candidate UUID'),{target:{value:candidate}})
+    fireEvent.click(screen.getByRole('button',{name:'Open candidate'}))
+    await screen.findByText(/Historical verifier report:/)
+    expect(!!screen.queryByRole('heading',{name:'Protected marker review'})).toBe(visible)
   })
 
   it('syncs app filters to URL params', async () => {

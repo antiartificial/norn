@@ -772,11 +772,2402 @@ paths:
         '400': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '409': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/request-actor:
+    get:
+      operationId: readFleetLifecycleRequestActor
+      description: Return the authenticated managed operator's opaque lifecycle request retry binding. This is not an authorization or a credential. Available when fleet-lifecycle-request-actor-v1 is advertised.
+      responses:
+        '200':
+          description: Non-authorizing retry binding for this authenticated actor
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [schemaVersion, actorSha256, authorizesApply]
+                properties:
+                  schemaVersion: { const: norn.fleet-lifecycle-request-actor/v1 }
+                  actorSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                  authorizesApply: { const: false }
+        '403': { description: Managed platform operator required }
+  /api/v1/fleet/lifecycle/requests:
+    post:
+      operationId: requestFleetLifecycle
+      description: Record a signed, inert lifecycle request for a registered target. Requires a non-CI managed platform operator and an Idempotency-Key. This does not plan, approve, dispatch, or perform an action.
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, maxLength: 200 } }
+        - { name: X-Norn-Lifecycle-Request-Actor, in: header, required: false, description: Previously observed retry binding; a changed actor is rejected before request acceptance., schema: { type: string, pattern: '^[0-9a-f]{64}$' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [targetId, action, sourceCommit]
+              properties:
+                targetId: { type: string, pattern: '^tgt_[0-9a-f]{64}$' }
+                action: { enum: [install, change, refresh, teardown, reconcile_external_removal] }
+                sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+      responses:
+        '201': { description: Inert request recorded; Location identifies the lifecycle record. When the actor precondition is supplied and verified, the response also includes requestActorSha256. }
+        '200': { description: Exact idempotent replay; a verified actor precondition is echoed as requestActorSha256 }
+        '400': { description: Invalid request }
+        '403': { description: Managed platform operator required }
+        '409': { description: Target or idempotency conflict }
+        '410': { $ref: '#/components/responses/Problem' }
+        '503': { description: Authority unavailable }
+  /api/v1/fleet/lifecycle/operations:
+    get:
+      operationId: listFleetLifecycleRequests
+      description: List up to 50 signed request identities in descending acceptance order when fleet-lifecycle-directory-v1 is advertised. Reopen an operation for current progress and evidence.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Verified request identities, with an empty nextCursor at the end
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schemaVersion, items, nextCursor]
+                properties:
+                  schemaVersion: { const: norn.fleet-lifecycle-directory/v1 }
+                  nextCursor: { type: string, description: Last returned operation ID when an older page exists; otherwise empty }
+                  items:
+                    type: array
+                    maxItems: 50
+                    items:
+                      type: object
+                      required: [id, targetId, action, createdAt]
+                      properties:
+                        id: { type: string, format: uuid }
+                        targetId: { type: string, pattern: '^tgt_[0-9a-f]{64}$' }
+                        action: { enum: [install, change, refresh, teardown, reconcile_external_removal] }
+                        createdAt: { type: string, format: date-time }
+        '400': { description: Invalid cursor }
+        '403': { description: Read scope required }
+        '503': { description: Directory could not be verified }
+  /api/v1/fleet/lifecycle/operations/{operationID}:
+    get:
+      operationId: getFleetLifecycleOperation
+      description: Read a retained lifecycle intent or plan when fleet-lifecycle-read-v1 is advertised. This endpoint does not create an operation or authorize execution.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Persisted non-authorizing lifecycle record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schemaVersion, id, targetId, authority, actor, action, sourceCommit, phase, revision, createdAt]
+                properties:
+                  schemaVersion: { const: norn.fleet-lifecycle-operation/v1 }
+                  id: { type: string, format: uuid }
+                  targetId: { type: string }
+                  authority: { type: string }
+                  actor: { type: string }
+                  action: { enum: [install, change, refresh, teardown, reconcile_external_removal] }
+                  sourceCommit: { type: string }
+                  phase: { enum: [requested, planned, approved, running, uncertain, failed, verified] }
+                  revision: { type: integer, minimum: 1 }
+                  createdAt: { type: string, format: date-time }
+                  progress:
+                    type: object
+                    description: Read-time interpretation of retained evidence. It is not a durable transition, current provider status, workload readiness, or authorization to apply.
+                    additionalProperties: false
+                    required: [schemaVersion, code, message, authorizesApply, releasesFence]
+                    properties:
+                      schemaVersion: { const: norn.fleet-lifecycle-progress/v1 }
+                      code: { enum: [intent_recorded, plan_launch_queued, plan_dispatch_unconfirmed, plan_run_reported, plan_selected, plan_verification_queued, plan_verification_unconfirmed, plan_recorded, approval_pending, approval_observed, approval_expired, review_superseded, stage_queued, stage_unconfirmed, reservation_observed, reservation_unconfirmed, admission_observed, admission_expired, execution_queued, execution_claimed, execution_withdrawn, dispatch_unconfirmed, execution_returned, effect_outcome_unconfirmed, scope_verified, poststate_verified, inspection_attention] }
+                      message: { type: string, minLength: 1, maxLength: 512 }
+                      authorizesApply: { const: false }
+                      releasesFence: { const: false }
+                  plan: { type: object }
+                  approvalSha256: { type: string }
+                  approvalExpiresAt: { type: string, format: date-time }
+                  attemptId: { type: string, format: uuid }
+                  evidenceSha256: { type: string }
+                  effectStart:
+                    type: object
+                    description: A start marker was recorded; the effect outcome is unknown and readback does not authorize retry.
+                    required: [status, recordedAt, fenceGeneration, authorityEpoch, preflightSha256]
+                    properties:
+                      status: { enum: [outcome_unknown, poststate_verified, scope_verified] }
+                      recordedAt: { type: string, format: date-time }
+                      fenceGeneration: { type: integer, minimum: 1 }
+                      authorityEpoch: { type: integer, minimum: 1 }
+                      preflightSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                  planReview: { $ref: '#/components/schemas/ExternalRemovalPlanReview' }
+                  lifecyclePlanReview: { $ref: '#/components/schemas/LifecyclePlanReview' }
+                  planSelection: { $ref: '#/components/schemas/LifecyclePlanSelection' }
+                  planLaunch: { $ref: '#/components/schemas/LifecyclePlanLaunch' }
+                  planVerification: { $ref: '#/components/schemas/LifecyclePlanVerification' }
+                  executionRequest: { $ref: '#/components/schemas/LifecycleExecutionRequest' }
+                  executionPreflight: { $ref: '#/components/schemas/LifecycleExecutionPreflight' }
+                  executionDispatch: { $ref: '#/components/schemas/LifecycleExecutionDispatch' }
+                  executionReturned: { $ref: '#/components/schemas/LifecycleExecutionReturned' }
+                  terminalDiagnostic: { $ref: '#/components/schemas/LifecycleTerminalDiagnostic' }
+                  reservationObservation:
+                    type: object
+                    description: A point-in-time target fence check. Unconfirmed never means free; this does not authorize apply.
+                    required: [status, authorizesApply]
+                    properties:
+                      status: { enum: [held, unconfirmed] }
+                      observedAt: { type: string, format: date-time }
+                      fenceGeneration: { type: integer, minimum: 1 }
+                      authorityEpoch: { type: integer, minimum: 1 }
+                      authorizesApply: { const: false }
+                  approvalObservation:
+                    type: object
+                    description: Historical independent owner and GitHub review observation, not an apply capability.
+                    required: [recordedAt, expiresAt, githubRunUrl, ownerApprovalSha256, githubReviewSha256, expired, authorizesApply]
+                    properties:
+                      recordedAt: { type: string, format: date-time }
+                      expiresAt: { type: string, format: date-time }
+                      githubRunUrl: { type: string, format: uri }
+                      ownerApprovalSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                      githubReviewSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                      expired: { type: boolean }
+                      authorizesApply: { const: false }
+                  terminalObservation:
+                    type: object
+                    description: Independent post-state and provider observations; the receipt does not release a fence or prove protected destroy.
+                    required: [recordedAt, postLineage, postSerial, postVersion, postBackendVersionId, postStateSha256, firstProviderZeroSha256, secondProviderZeroSha256, terminalEvidenceSha256, receiptReleasesFence, protectedDestroyPerformed]
+                    properties:
+                      recordedAt: { type: string, format: date-time }
+                      postLineage: { type: string, format: uuid }
+                      postSerial: { type: integer, minimum: 0 }
+                      postVersion: { type: integer, minimum: 1 }
+                      postBackendVersionId: { type: string }
+                      postStateSha256: { type: string }
+                      firstProviderZeroSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                      secondProviderZeroSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                      terminalEvidenceSha256: { type: string }
+                      contractReport:
+                        type: object
+                        description: Historical report by the terminal verifier, bound to the reviewed plan and post-state; it does not authorize apply or release a fence.
+                        required: [status, planJsonSha256, postStateSha256, instanceCount]
+                        properties:
+                          status: { const: reported_passed }
+                          planJsonSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                          postStateSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                          instanceCount: { type: integer, minimum: 1, maximum: 256 }
+                      receiptReleasesFence: { const: false }
+                      protectedDestroyPerformed: { const: false }
+                  backendObservation:
+                    type: object
+                    description: Historical journal observation; its fence status is not a current fence read and the receipt releases nothing.
+                    required: [recordedAt, journalCompletedAt, writerGeneration, backendFenceHeldAtObservation, receiptReleasesFence]
+                    properties:
+                      recordedAt: { type: string, format: date-time }
+                      journalCompletedAt: { type: string, format: date-time }
+                      writerGeneration: { type: integer, minimum: 1 }
+                      backendFenceHeldAtObservation: { const: true }
+                      receiptReleasesFence: { const: false }
+                  approvalReviewSelection:
+                    type: object
+                    description: Selected protected GitHub review run, bound to the approval challenge. Selection alone is not review evidence.
+                    required: [schemaVersion, operationId, targetId, challengeSha256, reviewRunId, replacesReviewRunId, requestedBy, requestedAt, authorizesApply]
+                    properties:
+                      schemaVersion: { const: norn.fleet-lifecycle-approval-review-selection/v1 }
+                      operationId: { type: string, format: uuid }
+                      targetId: { type: string }
+                      challengeSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                      reviewRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                      replacesReviewRunId: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                      requestedBy: { type: string }
+                      requestedAt: { type: string, format: date-time }
+                      authorizesApply: { const: false }
+                  approvalReview:
+                    type: object
+                    description: Historical independently verified GitHub review; fresh state and separate execution admission remain required.
+                    required: [challengeSha256, reviewRunId, githubRunUrl, observedAt, recordedAt, requiresFreshStateVerification, authorizesApply]
+                    properties:
+                      challengeSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                      reviewRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                      githubRunUrl: { type: string, format: uri }
+                      observedAt: { type: string, format: date-time }
+                      recordedAt: { type: string, format: date-time }
+                      requiresFreshStateVerification: { const: true }
+                      authorizesApply: { const: false }
+                  approvalChallenge:
+                    type: object
+                    description: Immutable, non-authorizing review handoff; no human approval or current state is inferred from this record.
+                    required: [schemaVersion, binding, bindingJson, bindingSha256, requestedBy, requestedAt, requiresFreshStateVerification, approved, authorizesApply]
+                    properties:
+                      schemaVersion: { const: norn.fleet-lifecycle-approval-challenge/v1 }
+                      binding:
+                        type: object
+                        description: Exact operation, target identity, action, source, protected plan run, verifier attempt and plan including state and database scope.
+                        required: [schemaVersion, operationId, targetId, target, action, sourceCommit, planRunId, verificationAttemptId, plan]
+                        properties:
+                          schemaVersion: { const: norn.fleet-lifecycle-approval-binding/v1 }
+                          operationId: { type: string, format: uuid }
+                          targetId: { type: string }
+                          target:
+                            type: object
+                            required: [provider, providerAccount, stateBackend]
+                            properties:
+                              provider: { type: string }
+                              providerAccount: { type: string }
+                              stateBackend: { type: string }
+                          action: { enum: [install, change, refresh, teardown] }
+                          sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+                          planRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                          verificationAttemptId: { type: string, format: uuid }
+                          plan: { type: object }
+                      bindingJson: { type: string, description: Exact UTF-8 JSON bytes used to compute bindingSha256. }
+                      bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                      requestedBy: { type: string }
+                      requestedAt: { type: string, format: date-time }
+                      requiresFreshStateVerification: { const: true }
+                      approved: { const: false }
+                      authorizesApply: { const: false }
+                  inspection:
+                    type: object
+                    description: Current read-only inspection request and claim; a replacement fences an earlier attempt.
+                    required: [request, status, authorizesRelease]
+                    properties:
+                      request:
+                        type: object
+                        required: [schemaVersion, operationId, targetId, attemptId, replacesAttemptId, writerGeneration, requestedBy, requestedAt, authorizesRelease]
+                        properties:
+                          schemaVersion: { const: norn.external-removal-inspection-request/v1 }
+                          operationId: { type: string, format: uuid }
+                          targetId: { type: string }
+                          attemptId: { type: string, format: uuid }
+                          replacesAttemptId: { type: string, description: Empty for an initial request; otherwise the exact prior attempt UUID. }
+                          writerGeneration: { type: integer, minimum: 1 }
+                          requestedBy: { type: string }
+                          requestedAt: { type: string, format: date-time }
+                          authorizesRelease: { const: false }
+                      claim:
+                        type: object
+                        required: [schemaVersion, operationId, attemptId, claimedBy, claimedAt, authorizesRelease]
+                        properties:
+                          schemaVersion: { const: norn.external-removal-inspection-claim/v1 }
+                          operationId: { type: string, format: uuid }
+                          attemptId: { type: string, format: uuid }
+                          claimedBy: { type: string }
+                          claimedAt: { type: string, format: date-time }
+                          authorizesRelease: { const: false }
+                      failure:
+                        type: object
+                        required: [schemaVersion, operationId, attemptId, code, reportedBy, recordedAt, authorizesRelease]
+                        properties:
+                          schemaVersion: { const: norn.external-removal-inspection-failure/v1 }
+                          operationId: { type: string, format: uuid }
+                          attemptId: { type: string, format: uuid }
+                          code: { enum: [inspection_failed, publication_unconfirmed] }
+                          reportedBy: { type: string }
+                          recordedAt: { type: string, format: date-time }
+                          authorizesRelease: { const: false }
+                      status: { enum: [queued, inspection_unconfirmed, inspection_failed, publication_unconfirmed, observed] }
+                      authorizesRelease: { const: false }
+                  interruptionInspection:
+                    type: object
+                    description: Current read-only interruption inspection request and claim; a replacement fences an earlier attempt.
+                    required: [request, status, authorizesRelease]
+                    properties:
+                      request:
+                        type: object
+                        required: [schemaVersion, operationId, targetId, attemptId, replacesAttemptId, writerGeneration, requestedBy, requestedAt, authorizesRelease]
+                        properties:
+                          schemaVersion: { const: norn.external-removal-interruption-inspection-request/v1 }
+                          operationId: { type: string, format: uuid }
+                          targetId: { type: string }
+                          attemptId: { type: string, format: uuid }
+                          replacesAttemptId: { type: string, description: Empty for an initial request; otherwise the exact prior attempt UUID. }
+                          writerGeneration: { type: integer, minimum: 1 }
+                          requestedBy: { type: string }
+                          requestedAt: { type: string, format: date-time }
+                          authorizesRelease: { const: false }
+                      claim:
+                        type: object
+                        required: [schemaVersion, operationId, attemptId, claimedBy, claimedAt, authorizesRelease]
+                        properties:
+                          schemaVersion: { const: norn.external-removal-interruption-inspection-claim/v1 }
+                          operationId: { type: string, format: uuid }
+                          attemptId: { type: string, format: uuid }
+                          claimedBy: { type: string }
+                          claimedAt: { type: string, format: date-time }
+                          authorizesRelease: { const: false }
+                      failure:
+                        type: object
+                        required: [schemaVersion, operationId, attemptId, code, reportedBy, recordedAt, authorizesRelease]
+                        properties:
+                          schemaVersion: { const: norn.external-removal-interruption-inspection-failure/v1 }
+                          operationId: { type: string, format: uuid }
+                          attemptId: { type: string, format: uuid }
+                          code: { enum: [inspection_failed, publication_unconfirmed] }
+                          reportedBy: { type: string }
+                          recordedAt: { type: string, format: date-time }
+                          authorizesRelease: { const: false }
+                      status: { enum: [queued, inspection_unconfirmed, inspection_failed, publication_unconfirmed, observed] }
+                      authorizesRelease: { const: false }
+                  interruptionObservation: { $ref: '#/components/schemas/ExternalRemovalInterruptionObservation' }
+                  lifecycleInterruptionInspection:
+                    type: object
+                    description: Current read-only interruption inspection request and claim; a replacement fences an earlier attempt.
+                    required: [request, status, authorizesRelease]
+                    properties:
+                      request:
+                        type: object
+                        required: [schemaVersion, operationId, targetId, attemptId, replacesAttemptId, writerGeneration, requestedBy, requestedAt, authorizesRelease]
+                        properties:
+                          schemaVersion: { const: norn.reviewed-lifecycle-interruption-inspection-request/v1 }
+                          operationId: { type: string, format: uuid }
+                          targetId: { type: string }
+                          attemptId: { type: string, format: uuid }
+                          replacesAttemptId: { type: string, description: Empty for an initial request; otherwise the exact prior attempt UUID. }
+                          writerGeneration: { type: integer, minimum: 1 }
+                          requestedBy: { type: string }
+                          requestedAt: { type: string, format: date-time }
+                          authorizesRelease: { const: false }
+                      claim:
+                        type: object
+                        required: [schemaVersion, operationId, attemptId, claimedBy, claimedAt, authorizesRelease]
+                        properties:
+                          schemaVersion: { const: norn.reviewed-lifecycle-interruption-inspection-claim/v1 }
+                          operationId: { type: string, format: uuid }
+                          attemptId: { type: string, format: uuid }
+                          claimedBy: { type: string }
+                          claimedAt: { type: string, format: date-time }
+                          authorizesRelease: { const: false }
+                      failure:
+                        type: object
+                        required: [schemaVersion, operationId, attemptId, code, reportedBy, recordedAt, authorizesRelease]
+                        properties:
+                          schemaVersion: { const: norn.reviewed-lifecycle-interruption-inspection-failure/v1 }
+                          operationId: { type: string, format: uuid }
+                          attemptId: { type: string, format: uuid }
+                          code: { enum: [inspection_failed, publication_unconfirmed] }
+                          reportedBy: { type: string }
+                          recordedAt: { type: string, format: date-time }
+                          authorizesRelease: { const: false }
+                      status: { enum: [queued, inspection_unconfirmed, inspection_failed, publication_unconfirmed, observed] }
+                      authorizesRelease: { const: false }
+                  lifecycleInterruptionObservation: { $ref: '#/components/schemas/ReviewedLifecycleInterruptionObservation' }
+                  releasePreflightObservation:
+                    type: object
+                    description: Historical independent preflight; it does not establish current conditions or authorize release.
+                    required: [attemptId, observedAt, recordedAt, writerGeneration, executorIsolatedAtObservation, writerKeyAbsentAtObservation, nativeLockAbsentAtObservation, backendFenceHeldAtObservation, targetFenceHeldAtObservation, credentialsRevoked, authorizesRelease]
+                    properties:
+                      attemptId: { type: string, format: uuid }
+                      observedAt: { type: string, format: date-time }
+                      recordedAt: { type: string, format: date-time }
+                      writerGeneration: { type: integer, minimum: 1 }
+                      executorIsolatedAtObservation: { const: true }
+                      writerKeyAbsentAtObservation: { const: true }
+                      nativeLockAbsentAtObservation: { const: true }
+                      backendFenceHeldAtObservation: { const: true }
+                      targetFenceHeldAtObservation: { const: true }
+                      credentialsRevoked: { const: false }
+                      authorizesRelease: { const: false }
+                  handoffObservation:
+                    type: object
+                    additionalProperties: false
+                    description: Historical inspector observation of the durable handoff intent; it does not establish current fence state or authorize release.
+                    required: [inspectionAttemptId, handoffAttemptId, handoffIntentSha256, observedAt, recordedAt, writerGeneration, backendFenceHeldAtObservation, authorizesRelease, authorizesApply]
+                    properties:
+                      inspectionAttemptId: { type: string, format: uuid }
+                      handoffAttemptId: { type: string, format: uuid }
+                      handoffIntentSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                      observedAt: { type: string, format: date-time }
+                      recordedAt: { type: string, format: date-time }
+                      writerGeneration: { type: integer, minimum: 1 }
+                      backendFenceHeldAtObservation: { const: true }
+                      authorizesRelease: { const: false }
+                      authorizesApply: { const: false }
+        '400': { description: Invalid operation ID }
+        '404': { description: Operation not found }
+        '503': { description: Authority unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/approval-review-selection:
+    post:
+      operationId: selectLifecycleApprovalReview
+      description: Select a protected GitHub review run for independent verification. A replacement must name the current run; this does not authorize apply.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reviewRunId, replacesReviewRunId]
+              properties:
+                reviewRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                replacesReviewRunId: { type: integer, minimum: 0, maximum: 9007199254740991, description: Zero for an initial selection, or the exact current run ID. }
+      responses:
+        '200': { description: Current selection replayed }
+        '201': { description: Review run selected }
+        '400': { description: Invalid run selection }
+        '403': { description: Managed operator required }
+        '409': { description: Challenge or prior selection conflicts }
+        '503': { description: Selection unconfirmed; reopen the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/approval-review:
+    post:
+      operationId: recordLifecycleApprovalReview
+      description: Dedicated verifier records independently collected historical GitHub review evidence for the current selection. Does not authorize apply.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [challengeSha256, reviewRunId, repositoryId, environmentId, reviewerId, workflowSha256, transcriptSha256, sourceCommit, observedAt]
+              properties:
+                challengeSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                reviewRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                repositoryId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                environmentId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                reviewerId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                workflowSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                transcriptSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+                observedAt: { type: string, format: date-time }
+      responses:
+        '201': { description: Signed historical review observation }
+        '400': { description: Invalid or stale evidence }
+        '403': { description: Dedicated review verifier required }
+        '409': { description: Selection or challenge conflicts }
+        '503': { description: Publication unconfirmed; inspect exact-run readback }
+    get:
+      operationId: readLifecycleApprovalReview
+      description: Read the current selected run's signed historical observation.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed historical review observation }
+        '403': { description: Dedicated review verifier required }
+        '404': { description: Observation absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/approval-review/{runID}:
+    get:
+      operationId: readLifecycleApprovalReviewRun
+      description: Read an exact historical run even after its selection was replaced.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: runID, in: path, required: true, schema: { type: integer, minimum: 1, maximum: 9007199254740991 } }
+      responses:
+        '200': { description: Signed historical review observation }
+        '403': { description: Dedicated review verifier required }
+        '404': { description: Observation absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/approval-review-queue:
+    get:
+      operationId: listLifecycleApprovalReviews
+      description: Bounded queue of current review selections without an observation, available only to the dedicated verifier.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Review selections awaiting observation }
+        '403': { description: Dedicated review verifier required }
+        '503': { description: Queue unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/approval-challenge:
+    post:
+      operationId: requestLifecycleApprovalChallenge
+      description: Default-off, idempotently create a signed handoff for an exact known reviewed plan. This is not an approval or execution grant; state must be checked again.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Existing challenge reopened }
+        '201': { description: Challenge recorded }
+        '400': { description: Invalid operation or body }
+        '403': { description: Managed operator required }
+        '409': { description: Review is missing, has unknown resource actions, or conflicts with target }
+        '503': { description: Request unconfirmed; reopen the operation }
+  /api/v1/fleet/lifecycle/topology-draft-controller/poll:
+    get:
+      operationId: readLifecycleTopologyDraftPoll
+      description: Read the latest signed historical poll report. Report age is not liveness, readiness, or an execution grant.
+      responses:
+        '200':
+          description: Historical poll report or no recorded report
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [report, recency, readiness, authorizesPlan, authorizesApply, releasesFence]
+                properties:
+                  report: { oneOf: [{ type: 'null' }, { $ref: '#/components/schemas/LifecycleTopologyPollReport' }] }
+                  recency: { enum: [never_recorded, recent, stale, clock_unconfirmed] }
+                  readiness: { const: not_checked }
+                  authorizesPlan: { const: false }
+                  authorizesApply: { const: false }
+                  releasesFence: { const: false }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: reportLifecycleTopologyDraftPoll
+      description: Dedicated draft verifier records one non-authorizing poll result. A completed status means a full bounded sweep completed without unconfirmed items; incomplete includes a partial sweep or unconfirmed items.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: { enum: [poll_completed, poll_incomplete, poll_failed] }
+      responses:
+        '201': { description: Historical poll report recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleTopologyPollReport' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/draft-revision-controller/poll:
+    get:
+      operationId: readLifecycleDraftRevisionPoll
+      description: Read the latest signed historical poll report. Report age is not liveness, readiness, or an execution grant.
+      responses:
+        '200':
+          description: Historical poll report or no recorded report
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [report, recency, readiness, authorizesPlan, authorizesApply, releasesFence]
+                properties:
+                  report: { oneOf: [{ type: 'null' }, { $ref: '#/components/schemas/LifecycleDraftRevisionPollReport' }] }
+                  recency: { enum: [never_recorded, recent, stale, clock_unconfirmed] }
+                  readiness: { const: not_checked }
+                  authorizesPlan: { const: false }
+                  authorizesApply: { const: false }
+                  releasesFence: { const: false }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: reportLifecycleDraftRevisionPoll
+      description: Dedicated revision verifier records one non-authorizing poll result. A completed status means a full bounded sweep completed without unconfirmed items; incomplete includes a partial sweep or unconfirmed items.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: { enum: [poll_completed, poll_incomplete, poll_failed] }
+      responses:
+        '201': { description: Historical poll report recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleDraftRevisionPollReport' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/topology-draft-requests:
+    get:
+      operationId: listLifecycleTopologyDraftRequests
+      description: Dedicated verifier reads a bounded page of eligible signed requests without reports. This is a point-in-time view; it neither claims work nor establishes verifier liveness.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: Opaque operation and draft UUID cursor returned by the previous page. }
+      responses:
+        '200':
+          description: Eligible request page
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [schemaVersion, items, nextCursor, authorizesPlan, authorizesApply, releasesFence]
+                properties:
+                  schemaVersion: { const: norn.fleet-lifecycle-topology-draft-queue/v1 }
+                  items: { type: array, maxItems: 128, items: { $ref: '#/components/schemas/LifecycleTopologyDraftRequest' } }
+                  nextCursor: { type: string }
+                  authorizesPlan: { const: false }
+                  authorizesApply: { const: false }
+                  releasesFence: { const: false }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: listLifecycleTopologyDraftRequestDirectory
+      description: Read historical signed request identities for one operation, including completed and superseded requests. Pages are ordered by draft UUID and are not a snapshot; concurrent inserts before the cursor require a fresh scan. Entries do not establish processing or readiness.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid }, description: Last draft UUID returned by the preceding page. }
+      responses:
+        '200':
+          description: Historical request page
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [schemaVersion, operationId, items, nextCursor, authorizesPlan, authorizesApply, releasesFence]
+                properties:
+                  schemaVersion: { const: norn.fleet-lifecycle-topology-draft-directory/v1 }
+                  operationId: { type: string, format: uuid }
+                  items: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/LifecycleTopologyDraftRequest' } }
+                  nextCursor: { type: string }
+                  authorizesPlan: { const: false }
+                  authorizesApply: { const: false }
+                  releasesFence: { const: false }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: draftID, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: readLifecycleTopologyDraftRequest
+      description: Reopen a signed, non-authorizing operator request by its exact draft ID. A request alone does not establish that a verifier processed it.
+      responses:
+        '200': { description: Signed request, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleTopologyDraftRequest' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: requestLifecycleTopologyDraft
+      description: Record an inert work-staging change request. The exact draft ID, operator, source operation and change are immutable; repeat the same request after an uncertain response. This does not generate a draft, approve a plan, apply, or release a fence.
+      parameters:
+        - { name: X-Norn-Lifecycle-Request-Actor, in: header, required: false, schema: { type: string, pattern: '^[0-9a-f]{64}$' }, description: Opaque actor binding returned by the lifecycle request-actor endpoint; a mismatch is rejected before recording. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [change]
+              properties:
+                change: { $ref: '#/components/schemas/LifecycleTopologyDraftChange' }
+      responses:
+        '201': { description: Request recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleTopologyDraftRequestResult' } } } }
+        '200': { description: Identical request replayed, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleTopologyDraftRequestResult' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/topology-draft-requests/{draftID}/diagnostic:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: draftID, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: readLifecycleTopologyDraftDiagnostic
+      description: Read the latest signed historical verifier diagnostic. A later report may exist; this does not authorize a retry or effect.
+      responses:
+        '200': { description: Historical diagnostic, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleTopologyDiagnostic' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: recordLifecycleTopologyDraftDiagnostic
+      description: Dedicated verifier reports an unconfirmed draft or publication. Recording is refused if a draft report already exists.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { enum: [draft_unconfirmed, publication_unconfirmed] }
+      responses:
+        '201': { description: Historical diagnostic, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleTopologyDiagnostic' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: draftID, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: readLifecycleTopologyDraft
+      description: Read a signed historical report by exact ID. The reporter's source claim is not independently verified; the report does not authorize a plan, apply, or fence release. Available only when both lifecycle verifier and topology draft gates are enabled for the configured staging repository. Requires API read or the dedicated draft verifier scope.
+      responses:
+        '200': { description: Verified historical draft, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleTopologyDraft' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: recordLifecycleTopologyDraft
+      description: The dedicated staging draft verifier records a non-authorizing report for a requested change operation. The authority recomputes the exact edit and binds it to the operation and target. Identical submissions by the same verifier are idempotent; reopen the exact draft after an uncertain response. A reviewed new commit and protected plan are still required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [source, sourceDigest, resultDigest, change]
+              properties:
+                source: { type: string, contentEncoding: base64, description: Original Fleet document, at most 131072 decoded bytes. }
+                sourceDigest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                resultDigest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                change: { $ref: '#/components/schemas/LifecycleTopologyDraftChange' }
+      responses:
+        '201': { description: Report recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleTopologyDraftResult' } } } }
+        '200': { description: Identical report replayed, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleTopologyDraftResult' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}/successors/{successorID}/revision-report:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: draftID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: successorID, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: readLifecycleDraftRevision
+      description: Read a signed historical verifier claim for an exact predecessor draft and successor. The authority does not independently verify protected main, and this report does not authorize planning, apply, or fence release. Available only when the lifecycle verifier, topology draft, and draft revision gates are enabled for the staging repository.
+      responses:
+        '200': { description: Signed historical claim, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleDraftRevision' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: recordLifecycleDraftRevision
+      description: Dedicated revision verifier records its non-authorizing claim. Identical submissions by the same identity are idempotent; after an uncertain response inspect exact readback.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [documentDigest]
+              properties:
+                documentDigest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+      responses:
+        '201': { description: Historical claim recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleDraftRevisionResult' } } } }
+        '200': { description: Identical claim replayed, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleDraftRevisionResult' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/topology-drafts/{draftID}/successors/{successorID}/revision-request:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: draftID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: successorID, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: readLifecycleDraftRevisionRequest
+      description: Read signed historical operator intent. This does not show whether the verifier processed it or authorize a plan, apply, or fence release.
+      responses:
+        '200': { description: Historical request, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleDraftRevisionRequest' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: requestLifecycleDraftRevision
+      description: Record a non-authorizing request for an exact draft and successor. The operator identity is bound to the request; after an uncertain response reopen the exact request before retrying.
+      responses:
+        '201': { description: Request recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleDraftRevisionRequestResult' } } } }
+        '200': { description: Same request replayed, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleDraftRevisionRequestResult' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/draft-revision-requests:
+    get:
+      operationId: listLifecycleDraftRevisionRequests
+      description: Dedicated verifier reads a bounded eligibility page. The queue does not claim work or establish verifier readiness.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string } }
+      responses:
+        '200': { description: Pending request page, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleDraftRevisionQueue' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/plan-selection:
+    post:
+      operationId: selectLifecyclePlanRun
+      description: Record one immutable protected plan-run selector. This does not dispatch, approve, or apply the plan. Repeat the same selection to recover an uncertain response; a different run requires a new operation.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [planRunId]
+              properties:
+                planRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+      responses:
+        '201': { description: Selection recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanSelection' } } } }
+        '200': { description: Same selection replayed, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanSelection' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/plan-launch:
+    post:
+      operationId: requestLifecyclePlanLaunch
+      description: Queue one non-authorizing plan-launch request. Reopen the operation after an uncertain response.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Launch request recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanLaunch' } } } }
+        '200': { description: Existing launch request returned, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanLaunch' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/plan-launch/claim:
+    post:
+      operationId: claimLifecyclePlanLaunch
+      description: Dedicated launcher claims an exact request once. A lost claim response does not authorize a dispatch retry.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Claim recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanLaunch' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/plan-launch/report:
+    post:
+      operationId: reportLifecyclePlanLaunch
+      description: Record the claiming launcher's run ID report. This is not independently verified and does not select or approve a plan.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [attemptId, runId]
+              properties:
+                attemptId: { type: string, format: uuid }
+                runId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+      responses:
+        '201': { description: Report recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanLaunch' } } } }
+        '200': { description: Existing report returned, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanLaunch' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/plan-launches:
+    get:
+      operationId: listLifecyclePlanLaunches
+      description: Dedicated launcher reads a bounded page of unclaimed launch requests.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Non-authorizing launch queue }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/reported-plan-launches:
+    get:
+      operationId: listReportedLifecyclePlanLaunches
+      description: Dedicated verifier reads reported runs awaiting non-authorizing selection and plan verification.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Non-authorizing reported plan queue }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/reported-plan-selection:
+    post:
+      operationId: handoffReportedLifecyclePlan
+      description: A dedicated verifier selects the exact reported run and queues plan verification after independently checking the protected run and artifact. This does not approve or apply the plan.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [attemptId, planRunId]
+              properties:
+                attemptId: { type: string, format: uuid }
+                planRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+      responses:
+        '200': { description: Selection and verification request recorded }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/plan-verification:
+    post:
+      operationId: requestLifecyclePlanVerification
+      description: Queue an inert verification of the selected run. A claim indicates dispatch is unconfirmed until signed review evidence exists. This does not approve or apply a plan.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Verification request recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanVerification' } } } }
+        '200': { description: Existing request returned, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanVerification' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/plan-verification/retry:
+    post:
+      operationId: retryLifecyclePlanVerification
+      description: Fence the specified unconfirmed verification attempt and queue a new non-authorizing review of the same selected run.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [attemptId]
+              properties:
+                attemptId: { type: string, format: uuid }
+      responses:
+        '201': { description: Retry recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanVerification' } } } }
+        '200': { description: Existing retry returned, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanVerification' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/plan-verification/diagnostic:
+    post:
+      operationId: recordLifecyclePlanVerificationDiagnostic
+      description: The claiming verifier records unqualified plan checks or state changes requiring separate review, such as drift, import, move or a deposed instance. The report is attempt-bound, non-authorizing, and does not establish full source or state verification. A replacement attempt fences late reports.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [attemptId, code]
+              properties:
+                attemptId: { type: string, format: uuid }
+                code: { type: string, enum: [plan_checks_unqualified, plan_state_review_required, plan_inputs_changed] }
+      responses:
+        '201': { description: Signed historical non-authorizing diagnostic }
+        '400': { description: Invalid attempt or diagnostic }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Attempt changed or review was recorded }
+        '503': { description: Diagnostic publication unconfirmed; inspect the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/plan-verification/claim:
+    post:
+      operationId: claimLifecyclePlanVerification
+      description: Dedicated verifier claims an exact request once. A lost claim response never authorizes a broker dispatch.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Claim recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecyclePlanVerification' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/plan-verifications:
+    get:
+      operationId: listLifecyclePlanVerifications
+      description: Dedicated verifier reads a bounded page of unclaimed plan-verification requests.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Non-authorizing verification queue }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/execution-request:
+    post:
+      operationId: requestReviewedLifecycleExecution
+      description: Queue one non-authorizing execution request bound to the current verified review. Fresh state, fencing and admission remain required.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Execution request recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleExecutionRequest' } } } }
+        '200': { description: Existing request returned, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleExecutionRequest' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/execution-request/withdraw:
+    post:
+      operationId: withdrawReviewedLifecycleExecution
+      description: Withdraw one unclaimed execution request. A concurrent or prior claim prevents withdrawal; reopen the operation and inspect its evidence. This does not cancel an effect or release a fence.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Withdrawal recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleExecutionRequest' } } } }
+        '200': { description: Existing withdrawal returned, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleExecutionRequest' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/execution-request/retire-claim:
+    post:
+      operationId: retireReviewedLifecycleExecutionClaim
+      description: Retire the exact claimed request only when the authority atomically proves no reservation, admission, dispatch or start exists. Requires platform operator authorization and the separately enabled claim-retirement capability. This does not cancel an effect or release a fence.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [attemptId]
+              properties:
+                attemptId: { type: string, format: uuid }
+      responses:
+        '201': { description: Claim retired, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleExecutionRequest' } } } }
+        '200': { description: Existing retirement returned, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleExecutionRequest' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/execution-request/claim:
+    post:
+      operationId: claimReviewedLifecycleExecution
+      description: The dedicated execution verifier claims the request once; a lost reply does not authorize redispatch.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Claim recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleExecutionRequest' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/terminal-diagnostic:
+    post:
+      operationId: recordLifecycleTerminalDiagnostic
+      description: Record a bounded historical diagnostic when independent terminal verification is unconfirmed; this neither releases a fence nor authorizes an effect.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Signed diagnostic }
+        '400': { description: Invalid selector }
+        '403': { description: Dedicated terminal verifier required }
+        '409': { description: Candidate or terminal result changed }
+        '503': { description: Diagnostic unconfirmed }
+  /api/v1/fleet/lifecycle/terminal-queue:
+    get:
+      operationId: listLifecycleTerminalCandidates
+      description: Read a bounded queue of signed controller-reported returns without a signed terminal receipt. Items do not prove provider scope or workload readiness.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Current terminal candidates }
+        '400': { description: Invalid cursor }
+        '403': { description: Dedicated terminal verifier required }
+        '503': { description: Queue evidence unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/execution-request/returned:
+    post:
+      operationId: recordLifecycleExecutionReturned
+      description: Record the controller's report that the executor returned; this is not independent scope or workload verification.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Signed historical return report }
+        '400': { description: Invalid selector }
+        '403': { description: Dedicated lifecycle execution verifier required }
+        '409': { description: Dispatch, start or report changed }
+        '503': { description: Report unconfirmed; reopen the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/execution-request/dispatch:
+    post:
+      operationId: recordLifecycleExecutionDispatch
+      description: Record one pre-dispatch intent for the claimed, admitted operation. Delivery and effect remain unconfirmed; an uncertain response does not permit dispatch.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Signed historical dispatch intent }
+        '400': { description: Invalid selector }
+        '403': { description: Dedicated lifecycle execution verifier required }
+        '409': { description: Claim, admission, reservation or marker changed }
+        '503': { description: Marker unconfirmed; reopen the operation and do not dispatch }
+  /api/v1/fleet/lifecycle/operations/{operationID}/execution-request/preflight:
+    post:
+      operationId: recordReviewedLifecycleExecutionPreflight
+      description: Dedicated execution verifier records a bounded historical diagnostic before claim. It does not authorize apply, establish current conditions, or permit a retry.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              additionalProperties: false
+              properties:
+                code: { type: string, enum: [review_unconfirmed, broker_unavailable, containment_unavailable, containment_unconfirmed, isolation_unconfirmed, protected_scope_unconfirmed, executor_unavailable, executor_not_ready, source_unconfirmed, state_unconfirmed, authority_changed, load_balancer_vpc_unknown, load_balancer_vpc_protected] }
+      responses:
+        '201': { description: Historical diagnostic recorded, content: { application/json: { schema: { $ref: '#/components/schemas/LifecycleExecutionPreflight' } } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/execution-requests:
+    get:
+      operationId: listReviewedLifecycleExecutionRequests
+      description: Dedicated execution verifier reads a bounded queue of current unclaimed requests.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Non-authorizing execution request queue }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/v1/fleet/lifecycle/operations/{operationID}/reservation:
+    get:
+      operationId: getFleetLifecycleReservation
+      description: Read a verified, currently held reservation. This point-in-time observation does not authorize an effect or release the fence.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Signed reservation verified against the current target fence and authority epoch
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [schemaVersion, operationId, targetId, account, stateBackend, planDigest, sourceCommit, nonceSha256, fenceGeneration, authorityEpoch]
+                properties:
+                  schemaVersion: { const: norn.fleet-lifecycle-reservation/v1 }
+                  operationId: { type: string, format: uuid }
+                  targetId: { type: string }
+                  account: { type: string }
+                  stateBackend: { type: string }
+                  planDigest: { type: string }
+                  sourceCommit: { type: string }
+                  nonceSha256: { type: string }
+                  fenceGeneration: { type: integer, minimum: 1 }
+                  authorityEpoch: { type: integer, minimum: 1 }
+        '400': { description: Invalid operation ID }
+        '404': { description: Reservation not found }
+        '409': { description: Reservation no longer matches the target fence or authority }
+        '503': { description: Authority or verification unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-plan:
+    post:
+      operationId: recordExternalRemovalPlan
+      description: Default-off dedicated-verifier plan publication. The verifier must validate the artifact and independent state before calling; recording a plan does not approve or execute it.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expectedRevision, plan, review]
+              properties:
+                expectedRevision: { type: integer, minimum: 1 }
+                review: { $ref: '#/components/schemas/ExternalRemovalPlanReview' }
+                plan:
+                  type: object
+                  additionalProperties: false
+                  required: [digest, account, sourceCommit, state, resourceReviewSha256, databaseScopeSha256]
+                  properties:
+                    digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+                    account: { type: string }
+                    sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+                    state:
+                      type: object
+                      additionalProperties: false
+                      required: [lineage, serial, backendVersion, snapshotSha256]
+                      properties:
+                        lineage: { type: string, format: uuid }
+                        serial: { type: integer, minimum: 0 }
+                        backendVersion: { type: string }
+                        snapshotSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                    resourceReviewSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                    teardownOverlaySha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the independently verified teardown source overlay receipt; execution is unavailable until overlay support is qualified. }
+                    sourceManifestSha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the initialized executor source and provider manifest when independently recorded. Does not establish executor provenance. }
+                    databaseScopeSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+      responses:
+        '201': { description: Inert plan recorded; independent approval required }
+        '400': { description: Invalid plan or revision }
+        '403': { description: Dedicated verifier required }
+        '404': { description: Operation not found }
+        '409': { description: Operation, revision, target account or plan conflicts }
+        '503': { description: Plan publication unconfirmed; inspect readback }
+    get:
+      operationId: readExternalRemovalPlan
+      description: Dedicated verifier readback; it does not authorize an apply.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Recorded operation and explicit non-authorizing status }
+        '403': { description: Dedicated verifier required }
+        '404': { description: Plan not recorded }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-reservation:
+    post:
+      operationId: reserveExternalRemovalTarget
+      description: Default-off dedicated-verifier reservation of the target fence for a signed reviewed plan. The fence remains held until a separately implemented recovery or release. This does not authorize an effect.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, maxProperties: 0 }
+      responses:
+        '201': { description: Signed held reservation with authorizesApply false }
+        '400': { description: Invalid operation or request body }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Plan, target, epoch or fence conflicts }
+        '503': { description: Reservation unconfirmed; inspect readback and do not retry }
+    get:
+      operationId: readExternalRemovalReservation
+      description: Verified point-in-time readback of the signed reservation; it does not authorize apply.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed current reservation and authorizesApply false }
+        '403': { description: Dedicated verifier required }
+        '404': { description: Reservation absent }
+        '409': { description: Reservation no longer matches the current fence or epoch }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-approval-request:
+    post:
+      operationId: recordExternalRemovalApprovalRequest
+      description: The dedicated verifier records an immutable exact review binding against the signed plan and held reservation. This historical request is not an approval or an apply grant.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Exact verifier-prepared admission binding without approvalSHA256; all fields are required and unknown fields are rejected.
+              additionalProperties: false
+              required: [schemaVersion, operationId, accountId, backend, stateBackendURI, sourceCommit, invocationId, hostId, targetId, targetFenceGeneration, authorityEpoch, stateLineage, stateSerial, stateVersion, backendVersionId, stateSHA256, planBinarySHA256, planJSONSHA256, reviewSHA256, sourceOverlaySHA256, providerScopeSHA256, providerEvidenceSHA256, spacesWriterKeySHA256, sourceManifestSHA256]
+              properties:
+                schemaVersion: { type: string }
+                operationId: { type: string, format: uuid }
+                accountId: { type: string }
+                backend: { type: string }
+                stateBackendURI: { type: string }
+                sourceCommit: { type: string }
+                invocationId: { type: string }
+                hostId: { type: string }
+                targetId: { type: string }
+                targetFenceGeneration: { type: integer }
+                authorityEpoch: { type: integer }
+                stateLineage: { type: string, format: uuid }
+                stateSerial: { type: integer }
+                stateVersion: { type: integer }
+                backendVersionId: { type: string }
+                stateSHA256: { type: string }
+                planBinarySHA256: { type: string }
+                planJSONSHA256: { type: string }
+                reviewSHA256: { type: string }
+                sourceOverlaySHA256: { type: string }
+                providerScopeSHA256: { type: string }
+                providerEvidenceSHA256: { type: string }
+                spacesWriterKeySHA256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the dedicated Spaces access key ID selected for this operation; required by the new saved-plan executor. }
+                sourceManifestSHA256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the initialized source and provider manifest selected for this operation. }
+      responses:
+        '201': { description: Signed non-authorizing historical request }
+        '400': { description: Invalid review binding }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Plan or held reservation conflicts, or request already exists }
+        '503': { description: Publication unconfirmed; inspect readback }
+    get:
+      operationId: readExternalRemovalApprovalRequest
+      description: Read the signed historical review request; fresh verification remains necessary.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed non-authorizing request }
+        '403': { description: Dedicated verifier required }
+        '404': { description: Request absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/verified-plan:
+    post:
+      operationId: recordVerifiedLifecyclePlan
+      description: Default-off dedicated verifier records an independently prepared lifecycle plan and bounded review. This is unapproved and does not authorize a provider effect.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expectedRevision, plan, review]
+              properties:
+                expectedRevision: { type: integer, minimum: 1 }
+                plan: { type: object, description: Exact source, account, state and digest binding }
+                review: { $ref: '#/components/schemas/LifecyclePlanReview' }
+      responses:
+        '201': { description: Signed unapproved plan and review }
+        '400': { description: Invalid review or action }
+        '403': { description: Dedicated lifecycle plan verifier required }
+        '409': { description: Operation, account or revision differs }
+        '503': { description: Publication may be recorded; inspect readback }
+    get:
+      operationId: readVerifiedLifecyclePlan
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed unapproved plan and review }
+        '403': { description: Dedicated lifecycle plan verifier required }
+        '404': { description: Review not found }
+        '503': { description: Review could not be verified }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}:
+    post:
+      operationId: requestExternalRemovalStage
+      description: Default-off managed operator request for a single verifier preparation stage. A repeated request reopens the same signed stage; this does not approve or apply a plan.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: stage, in: path, required: true, schema: { type: string, enum: [refresh-inputs, plan, reserve, approval-request, admit] } }
+      responses:
+        '200': { description: Existing signed request and current stage evidence }
+        '201': { description: Signed queued request }
+        '400': { description: Invalid selector or non-empty body }
+        '403': { description: Managed operator scope required }
+        '409': { description: Prerequisites do not match current authority state }
+        '503': { description: Request may be recorded; inspect lifecycle record }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}/claim:
+    post:
+      operationId: claimExternalRemovalStage
+      description: Dedicated verifier atomically claims one queued stage once. A lost claim response never permits dispatch.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: stage, in: path, required: true, schema: { type: string, enum: [refresh-inputs, plan, reserve, approval-request, admit] } }
+      responses:
+        '201': { description: Signed one-shot claim; outcome remains unconfirmed until evidence is recorded }
+        '400': { description: Invalid selector or non-empty body }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Stage already claimed or prerequisites changed }
+        '503': { description: Claim may be recorded; do not dispatch without confirmed response }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}/observation:
+    post:
+      operationId: recordExternalRemovalStageObservation
+      description: The claiming verifier records one bounded diagnostic for an unconfirmed broker dispatch, or a historical non-authorizing refresh-input report. The observation does not establish that retry is safe or that state is current.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: stage, in: path, required: true, schema: { type: string, enum: [refresh-inputs, plan, reserve, approval-request, admit] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { type: string, enum: [broker_auth_rejected, broker_credential_unavailable, broker_transport_unconfirmed, broker_response_unconfirmed, refresh_inputs_reported] }
+      responses:
+        '201': { description: Signed non-authorizing diagnostic }
+        '400': { description: Invalid diagnostic }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Claim or prior diagnostic differs }
+        '503': { description: Diagnostic publication unconfirmed; inspect the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}/progress:
+    post:
+      operationId: recordExternalRemovalStageProgress
+      description: The claiming verifier records that its controller is monitoring a plan broker request. It does not prove broker acceptance or plan completion. Freshness is computed on read and is not an authorization.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: stage, in: path, required: true, schema: { type: string, enum: [plan] } }
+      responses:
+        '201': { description: Signed non-authorizing controller heartbeat }
+        '400': { description: Invalid stage or nonempty body }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Claim or stage changed }
+        '503': { description: Progress publication unconfirmed; inspect the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-stages/{stage}/wait-observation:
+    post:
+      operationId: recordExternalRemovalStageWait
+      description: Dedicated verifier records the latest bounded historical reason an admission, refresh-input, or plan request remains unclaimed. This is not current readiness, a claim, or an authorization.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: stage, in: path, required: true, schema: { type: string, enum: [admit, refresh-inputs, plan] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { type: string, enum: [implementation_unavailable, implementation_unconfirmed, broker_auth_rejected, broker_credential_unavailable] }
+      responses:
+        '201': { description: Signed historical non-authorizing wait observation, including idempotent readback }
+        '400': { description: Invalid diagnostic }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Stage was claimed or changed }
+        '503': { description: Publication unconfirmed; inspect the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-execution-request:
+    post:
+      operationId: requestExternalRemovalExecution
+      description: A managed operator records one request for an admitted reconciliation. The request does not authorize an effect. If the response is lost, reopen the operation before acting.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Signed non-authorizing request }
+        '400': { description: Invalid selector or nonempty body }
+        '403': { description: Managed operator required }
+        '409': { description: Admission, reservation, or existing request differs }
+        '503': { description: Request may have been recorded; inspect the operation }
+    get:
+      operationId: getExternalRemovalExecutionRequest
+      description: Read the historical signed request; it is not an effect grant.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed request material }
+        '404': { description: No request recorded }
+        '503': { description: Record could not be verified }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-execution-request/withdraw:
+    post:
+      operationId: withdrawExternalRemovalExecution
+      description: Withdraw an undispatched, unstarted request. This does not release admission or either fence; inspect their current status and recover separately. A concurrent dispatch or start prevents withdrawal.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Signed non-authorizing withdrawal }
+        '200': { description: Existing withdrawal returned }
+        '400': { description: Invalid selector or nonempty body }
+        '403': { description: Managed operator required }
+        '409': { description: Dispatch or start may be recorded; inspect the operation }
+        '503': { description: Withdrawal may be recorded; inspect the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-execution-request/preflight:
+    post:
+      operationId: recordExternalRemovalExecutionPreflight
+      description: A dedicated verifier records a bounded historical reason the request could not be dispatched. This does not establish current readiness or authorize an effect.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { type: string, enum: [authority_unconfirmed, admission_expired, containment_unavailable, containment_unconfirmed, executor_unavailable, executor_not_ready] }
+      responses:
+        '201': { description: Signed historical non-authorizing diagnostic }
+        '400': { description: Invalid selector or diagnostic }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Request, dispatch, or start changed }
+        '503': { description: Diagnostic publication unconfirmed; reopen the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-execution-dispatch:
+    post:
+      operationId: recordExternalRemovalExecutionDispatch
+      description: A dedicated verifier records one dispatch marker under the current authority fence. It confirms neither delivery nor permission to apply; a lost response must not be resent.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Signed non-authorizing dispatch marker with deliveryConfirmed false }
+        '400': { description: Invalid selector or nonempty body }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Request, fence, admission, start, or prior dispatch differs }
+        '503': { description: Dispatch may be recorded; inspect without resending }
+    get:
+      operationId: getExternalRemovalExecutionDispatch
+      description: Read the historical signed dispatch marker. Delivery and effect are not implied.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed dispatch material }
+        '404': { description: No dispatch recorded }
+        '503': { description: Record could not be verified }
+  /api/v1/fleet/external-removal/execution-queue:
+    get:
+      operationId: listExternalRemovalExecutionQueue
+      description: Dedicated verifier reads bounded pages of signed requests without a dispatch or start marker. This advisory queue does not establish readiness or grant execution.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Bounded queue page with nextCursor and authorizesApply false }
+        '400': { description: Invalid cursor }
+        '403': { description: Dedicated verifier required }
+        '503': { description: Queue evidence could not be verified }
+  /api/v1/fleet/external-removal/stage-queue:
+    get:
+      operationId: listExternalRemovalStageQueue
+      description: Dedicated verifier reads bounded pages of signed queued stages. A returned stage must still be claimed atomically.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string } }
+      responses:
+        '200': { description: Bounded queue page with nextCursor and authorizesApply false }
+        '400': { description: Invalid cursor }
+        '403': { description: Dedicated verifier required }
+        '503': { description: Queue evidence could not be verified }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-admission:
+    post:
+      operationId: recordExternalRemovalAdmission
+      description: The dedicated verifier records a signed historical PostgreSQL admission observation. Its fence status is point-in-time and does not authorize apply or release.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [bindingSha256, ownerApprovalSha256, preAdmissionEvidenceSha256, writerGeneration, writerHolder, journalAdmittedAt, journalExpiresAt, observedAt, backendFenceHeld]
+              properties:
+                bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                ownerApprovalSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                preAdmissionEvidenceSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                writerGeneration: { type: integer, minimum: 1 }
+                writerHolder: { type: string, format: uuid }
+                journalAdmittedAt: { type: string, format: date-time }
+                journalExpiresAt: { type: string, format: date-time }
+                observedAt: { type: string, format: date-time }
+                backendFenceHeld: { type: boolean }
+      responses:
+        '201': { description: Signed non-authorizing historical admission observation }
+        '400': { description: Invalid admission evidence }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Request or reservation differs, or observation exists }
+        '503': { description: Publication unconfirmed; inspect readback }
+    get:
+      operationId: readExternalRemovalAdmission
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed historical observation }
+        '403': { description: Dedicated verifier required }
+        '404': { description: Observation absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-approval:
+    post:
+      operationId: recordExternalRemovalApproval
+      description: Dedicated verifier records exact owner and GitHub review evidence for the signed plan, held reservation, retained approval request and signed backend admission observation. This observation does not authorize apply.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [plan, bindingSha256, approvalBindingSha256, ownerApprovalSha256, githubReviewSha256, githubRunId, preflightSha256, expiresAt]
+              properties:
+                plan: { type: object, description: Exact signed lifecycle plan }
+                bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                approvalBindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                ownerApprovalSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                githubReviewSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                githubRunId: { type: integer, minimum: 1 }
+                preflightSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                expiresAt: { type: string, format: date-time }
+      responses:
+        '201': { description: Signed non-authorizing approval observation }
+        '400': { description: Invalid evidence or expiry }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Plan, reservation or evidence conflicts }
+        '503': { description: Observation unconfirmed; do not start, inspect readback }
+    get:
+      operationId: readExternalRemovalApproval
+      description: Historical non-authorizing approval observation.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed historical observation }
+        '403': { description: Dedicated verifier required }
+        '404': { description: Observation absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-start:
+    post:
+      operationId: recordExternalRemovalStart
+      description: Default-off, dedicated-verifier-only one-shot start marker. A lost response is uncertain and must not be retried or treated as permission to apply.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [bindingSha256, preflightSha256, expiresAt]
+              properties:
+                bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                preflightSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                expiresAt: { type: string, format: date-time }
+      responses:
+        '201': { description: Start marker recorded; backend and provider gates remain required }
+        '400': { description: Invalid operation, binding or expiry }
+        '403': { description: Dedicated verifier credential required }
+        '409': { description: Reservation changed or start already recorded }
+        '503': { description: Start unconfirmed; do not replay }
+    get:
+      operationId: readExternalRemovalStart
+      description: Dedicated-verifier-only observational readback; it never authorizes an apply.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Marker and authorizesApply false }
+        '403': { description: Dedicated verifier credential required }
+        '404': { description: Start marker absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/execution-controller/poll:
+    get:
+      operationId: readFleetLifecycleControllerPoll
+      description: Latest signed report by one controller. Recency describes report age only and does not establish current liveness or executor readiness.
+      responses:
+        '200':
+          description: Historical non-authorizing report
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [report, recency, readiness, authorizesApply]
+                properties:
+                  report:
+                    oneOf:
+                      - { $ref: '#/components/schemas/FleetLifecycleControllerPoll' }
+                      - { type: 'null' }
+                  recency: { type: string, enum: [recent, stale, clock_unconfirmed, never_recorded] }
+                  readiness: { const: not_checked }
+                  authorizesApply: { const: false }
+        '503': { description: Controller report cannot be verified }
+    post:
+      operationId: recordFleetLifecycleControllerPoll
+      description: Default-off, dedicated lifecycle execution verifier credential only; a report does not authorize apply.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: { type: string, enum: [poll_completed, poll_failed] }
+      responses:
+        '201': { description: Signed historical report recorded }
+        '400': { description: Invalid status }
+        '403': { description: Dedicated controller credential required }
+        '409': { description: Concurrent report conflict }
+        '503': { description: Report may be unconfirmed }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-terminal:
+    post:
+      operationId: recordExternalRemovalTerminal
+      description: Default-off, independent terminal-verifier-only observation. Records signed post-state and provider evidence without releasing a fence or claiming protected destroy.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [bindingSha256, postLineage, postSerial, postVersion, postBackendVersionId, postStateSha256, firstProviderZeroSha256, secondProviderZeroSha256, terminalEvidenceSha256]
+              properties:
+                bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                postLineage: { type: string, format: uuid }
+                postSerial: { type: integer, minimum: 1 }
+                postVersion: { type: integer, minimum: 1 }
+                postBackendVersionId: { type: string }
+                postStateSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                firstProviderZeroSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                secondProviderZeroSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                terminalEvidenceSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                contractDisclosure:
+                  type: object
+                  additionalProperties: false
+                  description: Optional exact JSON strings opening the terminal and contract observation digests; no execution or fence release authority.
+                  required: [validationJson, observationJson]
+                  properties:
+                    validationJson: { type: string, maxLength: 16384 }
+                    observationJson: { type: string, maxLength: 16384 }
+      responses:
+        '201': { description: Signed terminal observation recorded; fence remains held }
+        '400': { description: Invalid evidence }
+        '403': { description: Dedicated terminal-verifier credential required }
+        '409': { description: Fence, evidence or existing terminal receipt conflicts }
+        '503': { description: Receipt unconfirmed; inspect readback }
+    get:
+      operationId: readExternalRemovalTerminal
+      description: Dedicated terminal verifier readback; it never authorizes apply or releases a fence.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed receipt and explicit false fence-release claim }
+        '403': { description: Dedicated terminal-verifier credential required }
+        '404': { description: Receipt absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-backend:
+    post:
+      operationId: recordExternalRemovalBackend
+      description: Default-off terminal-verifier observation of a completed backend journal while its fence was held. Historical only; does not authorize apply or release either fence.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [bindingSha256, terminalEvidenceSha256, writerGeneration, writerHolder, journalCompletedAt, backendFenceHeld]
+              properties:
+                bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                terminalEvidenceSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                writerGeneration: { type: integer, minimum: 1 }
+                writerHolder: { type: string, format: uuid }
+                journalCompletedAt: { type: string, format: date-time }
+                backendFenceHeld: { const: true }
+      responses:
+        '201': { description: Signed historical backend observation }
+        '400': { description: Invalid observation }
+        '403': { description: Dedicated terminal verifier required }
+        '409': { description: Observation or target reservation conflicts }
+        '503': { description: Observation unconfirmed; inspect readback }
+    get:
+      operationId: readExternalRemovalBackend
+      description: Signed historical readback, not a current fence check or release grant.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed historical backend observation }
+        '403': { description: Dedicated terminal verifier required }
+        '404': { description: Observation absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests:
+    post:
+      operationId: requestExternalRemovalMarkerCandidate
+      description: Record an inert candidate identity bound to signed reconciliation terminal evidence. This does not start planning, approve a plan, execute a state write, or release a fence.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid }, description: Unique candidate UUID; retain it for exact readback. }
+      responses:
+        '200': { description: Exact request replayed, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerRequest' } } } }
+        '201': { description: Inert request recorded, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerRequest' } } } }
+        '400': { description: Invalid operation or candidate }
+        '403': { description: Managed operator required }
+        '409': { description: Candidate identity or preceding reconciliation differs }
+        '503': { description: Request unconfirmed; reopen the exact candidate }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}:
+    get:
+      operationId: readExternalRemovalMarkerCandidate
+      description: Read signed historical candidate intent; current state, planner activity and fence ownership remain unconfirmed.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: candidateID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed historical intent, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerRequest' } } } }
+        '404': { description: Candidate not found }
+        '503': { description: Signed record could not be verified }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: candidateID, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: reportExternalRemovalMarkerReview
+      description: Dedicated verifier reports an immutable historical marker plan assertion under the held predecessor fence. It is not approval, execution authority or fence release.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExternalRemovalMarkerReviewEvidence' }
+      responses:
+        '200': { description: Exact verifier report replayed, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerReview' } } } }
+        '201': { description: Historical verifier report recorded, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerReview' } } } }
+        '400': { description: Invalid evidence }
+        '403': { description: Dedicated external-removal verifier required }
+        '409': { description: Candidate, evidence or held reservation differs }
+        '503': { description: Publication unconfirmed; reopen the candidate review }
+    get:
+      operationId: readExternalRemovalMarkerReview
+      description: Read a historical signed assertion; current containment and plan approval are not established.
+      responses:
+        '200': { description: Historical verifier report, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerReview' } } } }
+        '404': { description: Review not found }
+        '503': { description: Review could not be verified }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/approval-challenge:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: candidateID, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: requestExternalRemovalMarkerChallenge
+      description: Record a signed review challenge bound to the exact historical marker review and held predecessor fence. This is not an approval or execution grant.
+      responses:
+        '200': { description: Exact challenge replayed, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerChallenge' } } } }
+        '201': { description: Historical challenge recorded, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerChallenge' } } } }
+        '400': { description: Invalid identity or body }
+        '403': { description: Managed operator required }
+        '409': { description: Signed review or held reservation differs }
+        '503': { description: Challenge unconfirmed; reopen this candidate }
+    get:
+      operationId: readExternalRemovalMarkerChallenge
+      description: Read the historical signed challenge; current state, containment and approval are not established.
+      responses:
+        '200': { description: Historical challenge, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerChallenge' } } } }
+        '404': { description: Challenge not found }
+        '503': { description: Challenge could not be verified }
+  /api/v1/fleet/external-removal/marker-approval-review-queue:
+    get:
+      operationId: listExternalRemovalMarkerApprovalReviewQueue
+      description: Dedicated verifier reads selected marker review runs that lack a matching historical observation. The cursor advances over scanned records; the queue grants no execution or fence release.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Non-authorizing marker review queue page
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [schemaVersion, items, nextCursor, authorizesApply, releasesFence]
+                properties:
+                  schemaVersion: { const: norn.external-removal-marker-approval-review-queue/v1 }
+                  items: { type: array, maxItems: 128, items: { $ref: '#/components/schemas/ExternalRemovalMarkerReviewSelection' } }
+                  nextCursor: { type: string, description: Empty when no later records remain. }
+                  authorizesApply: { type: boolean, enum: [false] }
+                  releasesFence: { type: boolean, enum: [false] }
+        '400': { description: Invalid cursor }
+        '403': { description: Dedicated verifier required }
+        '503': { description: Queue could not be verified }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-selection:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: candidateID, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: selectExternalRemovalMarkerReview
+      description: Select one independent review run against the held reservation. Replacement must name the current run; selection is not approval or an execution grant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reviewRunId, replacesReviewRunId]
+              properties:
+                reviewRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                replacesReviewRunId: { type: integer, minimum: 0, maximum: 9007199254740991 }
+      responses:
+        '200': { description: Exact selection replayed, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerReviewSelection' } } } }
+        '201': { description: Selection recorded, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerReviewSelection' } } } }
+        '400': { description: Invalid identity or selection }
+        '403': { description: Managed operator required }
+        '409': { description: Challenge, reservation or prior selection differs }
+        '503': { description: Selection unconfirmed; reopen this candidate }
+    get:
+      operationId: readExternalRemovalMarkerReviewSelection
+      responses:
+        '200': { description: Historical signed selection, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerReviewSelection' } } } }
+        '404': { description: Selection not found }
+        '503': { description: Selection could not be verified }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-observation:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: candidateID, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: recordExternalRemovalMarkerApprovalObservation
+      description: Dedicated verifier records historical evidence; fresh state and containment checks remain required and no effect is authorized.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExternalRemovalMarkerApprovalEvidence' }
+      responses:
+        '201': { description: Observation recorded, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerApprovalObservation' } } } }
+        '400': { description: Invalid or stale evidence }
+        '403': { description: Dedicated verifier required }
+        '409': { description: Selection or challenge differs }
+        '503': { description: Observation unconfirmed; inspect exact run readback }
+    get:
+      operationId: readExternalRemovalMarkerApprovalObservation
+      responses:
+        '200': { description: Observation for the current selection, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerApprovalObservation' } } } }
+        '404': { description: Observation not found }
+        '503': { description: Observation could not be verified }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-observation/{runID}:
+    parameters:
+      - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: candidateID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: runID, in: path, required: true, schema: { type: integer, minimum: 1, maximum: 9007199254740991 } }
+    get:
+      operationId: readExternalRemovalMarkerApprovalObservationRun
+      responses:
+        '200': { description: Historical observation for the exact run, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalMarkerApprovalObservation' } } } }
+        '404': { description: Observation not found }
+        '503': { description: Observation could not be verified }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-inspection:
+    post:
+      operationId: requestExternalRemovalInspection
+      description: Request an independent read-only inspection. A replacement names the current attempt and fences its publication. Neither request nor inspection releases a fence.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid }, description: The new inspection attempt UUID; reuse it only for the same request. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [replacesAttemptId]
+              properties:
+                replacesAttemptId: { type: string, description: Empty for the first request, or the exact current attempt UUID. }
+      responses:
+        '200': { description: Same request replayed }
+        '201': { description: Inspection queued }
+        '400': { description: Invalid request }
+        '403': { description: Managed operator required }
+        '409': { description: Stale prior attempt or missing prerequisites }
+        '503': { description: Outcome unconfirmed; reopen the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-inspection/{attemptID}/claim:
+    post:
+      operationId: claimExternalRemovalInspection
+      description: The dedicated inspector claims the current exact attempt. A missing claim response is not permission to inspect.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attemptID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Inspection claimed }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Claim already held or attempt superseded }
+        '503': { description: Claim unconfirmed }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-inspection/{attemptID}/failure:
+    post:
+      operationId: reportExternalRemovalInspectionFailure
+      description: Record a bounded inspector diagnostic and fence delayed publication for the exact attempt; does not authorize release.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attemptID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { enum: [inspection_failed, publication_unconfirmed] }
+      responses:
+        '201': { description: Diagnostic recorded }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Claim, attempt or receipt changed }
+        '503': { description: Diagnostic unconfirmed }
+  /api/v1/fleet/external-removal/inspection-queue:
+    get:
+      operationId: listExternalRemovalInspections
+      description: Bounded queue of current unclaimed inspection requests, available only to the dedicated inspector.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Queued inspection requests }
+        '403': { description: Dedicated inspector required }
+        '503': { description: Queue unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-interruption-inspection:
+    post:
+      operationId: requestExternalRemovalInterruptionInspection
+      description: Request an independent read-only interruption inspection. A replacement names the current attempt and fences its publication. Neither request nor inspection releases a fence.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid }, description: The new inspection attempt UUID; reuse it only for the same request. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [replacesAttemptId]
+              properties:
+                replacesAttemptId: { type: string, description: Empty for the first request, or the exact current attempt UUID. }
+      responses:
+        '200': { description: Same request replayed }
+        '201': { description: Inspection queued }
+        '400': { description: Invalid request }
+        '403': { description: Managed operator required }
+        '409': { description: Stale prior attempt or missing prerequisites }
+        '503': { description: Outcome unconfirmed; reopen the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-interruption-inspection/{attemptID}/claim:
+    post:
+      operationId: claimExternalRemovalInterruptionInspection
+      description: The dedicated inspector claims the current exact attempt. A missing claim response is not permission to inspect.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attemptID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Inspection claimed }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Claim already held or attempt superseded }
+        '503': { description: Claim unconfirmed }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-interruption-inspection/{attemptID}/failure:
+    post:
+      operationId: reportExternalRemovalInterruptionInspectionFailure
+      description: Record a bounded inspector diagnostic and fence delayed publication for the exact attempt; does not authorize release.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attemptID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { enum: [inspection_failed, publication_unconfirmed] }
+      responses:
+        '201': { description: Diagnostic recorded }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Claim, attempt or receipt changed }
+        '503': { description: Diagnostic unconfirmed }
+  /api/v1/fleet/external-removal/interruption-inspection-queue:
+    get:
+      operationId: listExternalRemovalInterruptionInspections
+      description: Bounded queue of current unclaimed inspection requests, available only to the dedicated inspector.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Queued inspection requests }
+        '403': { description: Dedicated inspector required }
+        '503': { description: Queue unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-interruption-observation:
+    post:
+      operationId: recordExternalRemovalInterruptionObservation
+      description: Publish a historical observation for the claimed attempt. It does not authorize an apply, retry, or release.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExternalRemovalInterruptionEvidence' }
+      responses:
+        '201': { description: Signed historical observation recorded }
+        '400': { description: Invalid or stale observation }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Inspection or reservation changed }
+        '503': { description: Publication unconfirmed; inspect exact attempt readback }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-interruption-observation/{attemptID}:
+    get:
+      operationId: readExternalRemovalInterruptionObservation
+      description: Read a historical attempt receipt; this is not a current fence check.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attemptID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed historical observation }
+        '403': { description: Dedicated inspector required }
+        '404': { description: Observation absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/interruption-inspection:
+    post:
+      operationId: requestReviewedLifecycleInterruptionInspection
+      description: Request an independent read-only interruption inspection. A replacement names the current attempt and fences its publication. Neither request nor inspection releases a fence.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid }, description: The new inspection attempt UUID; reuse it only for the same request. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [replacesAttemptId]
+              properties:
+                replacesAttemptId: { type: string, description: Empty for the first request, or the exact current attempt UUID. }
+      responses:
+        '200': { description: Same request replayed }
+        '201': { description: Inspection queued }
+        '400': { description: Invalid request }
+        '403': { description: Managed operator required }
+        '409': { description: Stale prior attempt or missing prerequisites }
+        '503': { description: Outcome unconfirmed; reopen the operation }
+  /api/v1/fleet/lifecycle/operations/{operationID}/interruption-inspection/{attemptID}/claim:
+    post:
+      operationId: claimReviewedLifecycleInterruptionInspection
+      description: The dedicated inspector claims the current exact attempt. A missing claim response is not permission to inspect.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attemptID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Inspection claimed }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Claim already held or attempt superseded }
+        '503': { description: Claim unconfirmed }
+  /api/v1/fleet/lifecycle/operations/{operationID}/interruption-inspection/{attemptID}/failure:
+    post:
+      operationId: reportReviewedLifecycleInterruptionInspectionFailure
+      description: Record a bounded inspector diagnostic and fence delayed publication for the exact attempt; does not authorize release.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attemptID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { enum: [inspection_failed, publication_unconfirmed] }
+      responses:
+        '201': { description: Diagnostic recorded }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Claim, attempt or receipt changed }
+        '503': { description: Diagnostic unconfirmed }
+  /api/v1/fleet/lifecycle/interruption-inspection-queue:
+    get:
+      operationId: listReviewedLifecycleInterruptionInspections
+      description: Bounded queue of current unclaimed inspection requests, available only to the dedicated inspector.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Queued inspection requests }
+        '403': { description: Dedicated inspector required }
+        '503': { description: Queue unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/interruption-observation:
+    post:
+      operationId: recordReviewedLifecycleInterruptionObservation
+      description: Publish a historical observation for the claimed attempt. It does not authorize an apply, retry, or release.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReviewedLifecycleInterruptionEvidence' }
+      responses:
+        '201': { description: Signed historical observation recorded }
+        '400': { description: Invalid or stale observation }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Inspection or reservation changed }
+        '503': { description: Publication unconfirmed; inspect exact attempt readback }
+  /api/v1/fleet/lifecycle/operations/{operationID}/interruption-observation/{attemptID}:
+    get:
+      operationId: readReviewedLifecycleInterruptionObservation
+      description: Read a historical attempt receipt; this is not a current fence check.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attemptID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed historical observation }
+        '403': { description: Dedicated inspector required }
+        '404': { description: Observation absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-release-preflight:
+    post:
+      operationId: recordExternalRemovalReleasePreflight
+      description: Default-off dedicated-inspector publication of historical evidence. Does not release either fence or authorize an apply.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [attemptId, bindingSha256, terminalEvidenceSha256, preflightSha256, writerKeySha256, writerGeneration, writerHolder, observedAt, executorIsolated, writerKeyAbsent, nativeLockAbsent, backendFenceHeld, targetFenceHeld]
+              properties:
+                attemptId: { type: string, format: uuid }
+                bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                terminalEvidenceSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                preflightSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                writerKeySha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                writerGeneration: { type: integer, minimum: 1 }
+                writerHolder: { type: string, format: uuid }
+                observedAt: { type: string, format: date-time }
+                executorIsolated: { const: true }
+                writerKeyAbsent: { const: true }
+                nativeLockAbsent: { const: true }
+                backendFenceHeld: { const: true }
+                targetFenceHeld: { const: true }
+      responses:
+        '201': { description: Signed historical observation }
+        '400': { description: Invalid or stale observation }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Observation or reservation conflicts }
+        '503': { description: Publication unconfirmed; inspect the exact attempt }
+    get:
+      operationId: readExternalRemovalReleasePreflight
+      description: Read the latest signed historical observation; not a current fence check.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Latest signed historical observation }
+        '403': { description: Dedicated inspector required }
+        '404': { description: Observation absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-catalog-intent:
+    post:
+      operationId: recordExternalRemovalCatalogIntent
+      description: Separately gated dedicated-inspector report retained before catalog commit. It is not independent evidence of database identity, approval or containment and authorizes no effect.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [bindingSha256, intent]
+              properties:
+                bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 of the canonical JSON object containing operationId. }
+                intent: { $ref: '#/components/schemas/ExternalRemovalCatalogIntent' }
+      responses:
+        '201': { description: Signed non-authorizing inspector report, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalCatalogIntentRecord' } } } }
+        '400': { description: Invalid intent or operation binding }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Intent already exists }
+        '503': { description: Publication unconfirmed; inspect readback }
+    get:
+      operationId: readExternalRemovalCatalogIntent
+      description: Read the immutable signed inspector report; it does not authorize install or establish current catalog state.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed non-authorizing inspector report, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalCatalogIntentRecord' } } } }
+        '403': { description: Dedicated inspector required }
+        '404': { description: Report absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-handoff-observation:
+    post:
+      operationId: recordExternalRemovalHandoffObservation
+      description: Separately gated dedicated-inspector publication of a historical backend handoff observation. It does not establish current containment or authorize apply or release.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [inspectionAttemptId, handoffAttemptId, handoffIntentSha256, bindingSha256, terminalEvidenceSha256, postStateSha256, postBackendVersionId, writerGeneration, writerHolder, observedAt, backendFenceHeld]
+              properties:
+                inspectionAttemptId: { type: string, format: uuid }
+                handoffAttemptId: { type: string, format: uuid }
+                handoffIntentSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                terminalEvidenceSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                postStateSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                postBackendVersionId: { type: string, minLength: 1, maxLength: 1024 }
+                writerGeneration: { type: integer, minimum: 1 }
+                writerHolder: { type: string, format: uuid }
+                observedAt: { type: string, format: date-time }
+                backendFenceHeld: { const: true }
+      responses:
+        '201': { description: Signed non-authorizing historical observation, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalHandoffObservation' } } } }
+        '400': { description: Invalid or stale observation }
+        '403': { description: Dedicated inspector required }
+        '409': { description: Observation or reservation conflicts }
+        '503': { description: Publication unconfirmed; inspect readback }
+    get:
+      operationId: readExternalRemovalHandoffObservation
+      description: Read the signed historical handoff observation; it does not establish current fence state.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed non-authorizing historical observation, content: { application/json: { schema: { $ref: '#/components/schemas/ExternalRemovalHandoffObservation' } } } }
+        '403': { description: Dedicated inspector required }
+        '404': { description: Observation absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/lifecycle/operations/{operationID}/external-removal-release-preflight/{attemptID}:
+    get:
+      operationId: readExternalRemovalReleasePreflightAttempt
+      description: Read one immutable attempt to recover an ambiguous publication, even after a newer observation.
+      parameters:
+        - { name: operationID, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: attemptID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Signed historical attempt }
+        '403': { description: Dedicated inspector required }
+        '404': { description: Attempt absent }
+        '503': { description: Readback unavailable }
+  /api/v1/fleet/target-registration-actor:
+    get:
+      operationId: readFleetTargetRegistrationActor
+      description: Return this managed operator's opaque target-registration retry binding when fleet-target-registration-actor-v1 is advertised. This is not a credential or an authorization.
+      responses:
+        '200':
+          description: Non-authorizing registration retry binding
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [schemaVersion, actorSha256, authorizesApply]
+                properties:
+                  schemaVersion: { const: norn.fleet-target-registration-actor/v1 }
+                  actorSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                  authorizesApply: { const: false }
+        '403': { description: Managed platform operator required }
   /api/v1/fleet/targets:
+    get:
+      operationId: listFleetTargets
+      description: List registered target identities at a consistent authority snapshot when fleet-target-directory-v1 is advertised. Reopen a target for its current fence and occupancy. Requires api:read. Restart listing if the snapshot expires.
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, maxLength: 256 } }
+      responses:
+        '200':
+          description: Registered identities, not provider inventory or current fence state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schemaVersion, items, nextCursor]
+                properties:
+                  schemaVersion: { const: norn.fleet-target-directory/v1 }
+                  items:
+                    type: array
+                    maxItems: 50
+                    items:
+                      type: object
+                      required: [targetId, provider, providerAccount, stateBackend, aliases, createdAt]
+                      properties:
+                        targetId: { type: string, pattern: '^tgt_[0-9a-f]{64}$' }
+                        provider: { type: string }
+                        providerAccount: { type: string }
+                        stateBackend: { type: string }
+                        aliases: { type: array, items: { type: string } }
+                        createdAt: { type: string, format: date-time }
+                  nextCursor: { type: string, maxLength: 256 }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: registerFleetTarget
       description: Registers a Fleet target identity with immutable aliases as the signed operation fleet.target.register. Idempotent for an identical target. The body is intent only. Served by the Fleet authority-only router and the etcd Fleet runtime. Requires a non-CI managed platform:operate principal (or an admin-scoped principal).
-      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { name: X-Norn-Target-Registration-Actor, in: header, required: false, description: Previously observed registration actor binding; a changed actor is rejected before acceptance. A verified binding is echoed as targetActorSha256 in the response., schema: { type: string, pattern: '^[0-9a-f]{64}$' } }
       requestBody:
         required: true
         content:
@@ -2613,6 +5004,820 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Operation' }
   schemas:
+    LifecycleTopologyDiagnostic:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, draftId, targetId, code, reportedBy, recordedAt, authorizesPlan, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-topology-draft-diagnostic/v1 }
+        operationId: { type: string, format: uuid }
+        draftId: { type: string, format: uuid }
+        targetId: { type: string }
+        code: { enum: [draft_unconfirmed, publication_unconfirmed] }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        authorizesPlan: { const: false }
+        authorizesApply: { const: false }
+        releasesFence: { const: false }
+    LifecycleTopologyPollReport:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, status, reportedBy, recordedAt, authorizesPlan, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-topology-controller-poll/v1 }
+        status: { enum: [poll_completed, poll_incomplete, poll_failed] }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        authorizesPlan: { const: false }
+        authorizesApply: { const: false }
+        releasesFence: { const: false }
+    LifecycleDraftRevisionPollReport:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, status, reportedBy, recordedAt, authorizesPlan, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-draft-revision-controller-poll/v1 }
+        status: { enum: [poll_completed, poll_incomplete, poll_failed] }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        authorizesPlan: { const: false }
+        authorizesApply: { const: false }
+        releasesFence: { const: false }
+    LifecycleTopologyDraftRequest:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, draftId, targetId, sourceCommit, change, requestedBy, requestedAt, authorizesPlan, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-topology-draft-request/v1 }
+        operationId: { type: string, format: uuid }
+        draftId: { type: string, format: uuid }
+        targetId: { type: string }
+        sourceCommit: { type: string }
+        change: { $ref: '#/components/schemas/LifecycleTopologyDraftChange' }
+        requestedBy: { type: string }
+        requestedAt: { type: string, format: date-time }
+        authorizesPlan: { const: false }
+        authorizesApply: { const: false }
+        releasesFence: { const: false }
+    LifecycleTopologyDraftRequestResult:
+      type: object
+      additionalProperties: false
+      required: [request, replayed]
+      properties:
+        request: { $ref: '#/components/schemas/LifecycleTopologyDraftRequest' }
+        replayed: { type: boolean }
+    LifecycleTopologyDraftChange:
+      type: object
+      additionalProperties: false
+      required: [pool]
+      anyOf:
+        - { required: [size] }
+        - { required: [min] }
+        - { required: [desired] }
+        - { required: [max] }
+      properties:
+        pool: { type: string }
+        size: { type: string }
+        min: { type: integer, minimum: 0 }
+        desired: { type: integer, minimum: 0 }
+        max: { type: integer, minimum: 0 }
+    LifecycleDraftRevisionRequest:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, predecessorId, draftId, successorId, targetId, sourceCommit, documentDigest, requestedBy, requestedAt, authorizesPlan, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { type: string, enum: [norn.fleet-lifecycle-draft-revision-request/v1] }
+        predecessorId: { type: string, format: uuid }
+        draftId: { type: string, format: uuid }
+        successorId: { type: string, format: uuid }
+        targetId: { type: string }
+        sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+        documentDigest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        requestedBy: { type: string }
+        requestedAt: { type: string, format: date-time }
+        authorizesPlan: { type: boolean, enum: [false] }
+        authorizesApply: { type: boolean, enum: [false] }
+        releasesFence: { type: boolean, enum: [false] }
+    LifecycleDraftRevisionRequestResult:
+      type: object
+      additionalProperties: false
+      required: [request, replayed]
+      properties:
+        request: { $ref: '#/components/schemas/LifecycleDraftRevisionRequest' }
+        replayed: { type: boolean }
+    LifecycleDraftRevisionQueue:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, items, nextCursor, authorizesPlan, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { type: string, enum: [norn.fleet-lifecycle-draft-revision-queue/v1] }
+        items: { type: array, maxItems: 128, items: { $ref: '#/components/schemas/LifecycleDraftRevisionRequest' } }
+        nextCursor: { type: string }
+        authorizesPlan: { type: boolean, enum: [false] }
+        authorizesApply: { type: boolean, enum: [false] }
+        releasesFence: { type: boolean, enum: [false] }
+    LifecycleDraftRevisionResult:
+      type: object
+      additionalProperties: false
+      required: [revision, replayed]
+      properties:
+        revision: { $ref: '#/components/schemas/LifecycleDraftRevision' }
+        replayed: { type: boolean }
+    LifecycleDraftRevision:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, predecessorId, draftId, successorId, targetId, sourceCommit, sourcePath, documentDigest, reportedBy, recordedAt, authorizesPlan, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { type: string, enum: [norn.fleet-lifecycle-draft-revision/v1] }
+        predecessorId: { type: string, format: uuid }
+        draftId: { type: string, format: uuid }
+        successorId: { type: string, format: uuid }
+        targetId: { type: string }
+        sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+        sourcePath: { type: string }
+        documentDigest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        authorizesPlan: { type: boolean, enum: [false] }
+        authorizesApply: { type: boolean, enum: [false] }
+        releasesFence: { type: boolean, enum: [false] }
+    LifecycleTopologyDraft:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, draftId, targetId, sourceCommit, repository, sourcePath, sourceDigest, resultDigest, source, document, change, changes, reportedBy, recordedAt, requiresNewCommit, authorizesPlan, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-topology-draft/v1 }
+        operationId: { type: string, format: uuid }
+        draftId: { type: string, format: uuid }
+        targetId: { type: string }
+        sourceCommit: { type: string }
+        repository: { type: string }
+        sourcePath: { type: string }
+        sourceDigest: { type: string }
+        resultDigest: { type: string }
+        source: { type: string, contentEncoding: base64, description: Original source document; sensitive. }
+        document: { type: string, contentEncoding: base64, description: Proposed document; sensitive. }
+        change: { $ref: '#/components/schemas/LifecycleTopologyDraftChange' }
+        changes:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [field, before, after]
+            properties:
+              field: { enum: [size, min, desired, max] }
+              before: { oneOf: [{ type: string }, { type: integer }] }
+              after: { oneOf: [{ type: string }, { type: integer }] }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        requiresNewCommit: { const: true }
+        authorizesPlan: { const: false }
+        authorizesApply: { const: false }
+        releasesFence: { const: false }
+    LifecycleTopologyDraftResult:
+      type: object
+      additionalProperties: false
+      required: [draft, replayed]
+      properties:
+        draft: { $ref: '#/components/schemas/LifecycleTopologyDraft' }
+        replayed: { type: boolean }
+    ExternalRemovalMarkerReviewSelection:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, candidateId, targetId, challengeSha256, reviewRunId, replacesReviewRunId, requestedBy, requestedAt, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { const: norn.external-removal-marker-review-selection/v1 }
+        operationId: { type: string, format: uuid }
+        candidateId: { type: string, format: uuid }
+        targetId: { type: string }
+        challengeSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        reviewRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        replacesReviewRunId: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        requestedBy: { type: string }
+        requestedAt: { type: string, format: date-time }
+        authorizesApply: { type: boolean, enum: [false] }
+        releasesFence: { type: boolean, enum: [false] }
+    ExternalRemovalMarkerApprovalEvidence:
+      type: object
+      additionalProperties: false
+      required: [challengeSha256, reviewRunId, repositoryId, environmentId, reviewerId, workflowSha256, workflowCommit, transcriptSha256, sourceCommit, observedAt]
+      properties:
+        challengeSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        reviewRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        repositoryId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        environmentId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        reviewerId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        workflowSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        workflowCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+        transcriptSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+        observedAt: { type: string, format: date-time }
+    ExternalRemovalMarkerApprovalObservation:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, candidateId, targetId, evidence, recordedAt, requiresFreshStateVerification, requiresFreshContainmentVerification, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { const: norn.external-removal-marker-approval-observation/v1 }
+        operationId: { type: string, format: uuid }
+        candidateId: { type: string, format: uuid }
+        targetId: { type: string }
+        evidence: { $ref: '#/components/schemas/ExternalRemovalMarkerApprovalEvidence' }
+        recordedAt: { type: string, format: date-time }
+        requiresFreshStateVerification: { type: boolean, enum: [true] }
+        requiresFreshContainmentVerification: { type: boolean, enum: [true] }
+        authorizesApply: { type: boolean, enum: [false] }
+        releasesFence: { type: boolean, enum: [false] }
+    ExternalRemovalMarkerChallenge:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, binding, bindingJson, bindingSha256, requestedBy, requestedAt, requiresFreshStateVerification, requiresFreshContainmentVerification, approved, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { const: norn.external-removal-marker-challenge/v1 }
+        binding:
+          type: object
+          additionalProperties: false
+          required: [schemaVersion, operationId, candidateId, review]
+          properties:
+            schemaVersion: { const: norn.external-removal-marker-approval-binding/v1 }
+            operationId: { type: string, format: uuid }
+            candidateId: { type: string, format: uuid }
+            review: { $ref: '#/components/schemas/ExternalRemovalMarkerReview' }
+        bindingJson: { type: string, description: Exact authority-marshaled UTF-8 binding bytes represented as a string. }
+        bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        requestedBy: { type: string }
+        requestedAt: { type: string, format: date-time }
+        requiresFreshStateVerification: { type: boolean, enum: [true] }
+        requiresFreshContainmentVerification: { type: boolean, enum: [true] }
+        approved: { type: boolean, enum: [false] }
+        authorizesApply: { type: boolean, enum: [false] }
+        releasesFence: { type: boolean, enum: [false] }
+    ExternalRemovalMarkerReviewEvidence:
+      type: object
+      additionalProperties: false
+      required: [planSha256, planJsonSha256, markerIdSha256, outputs]
+      properties:
+        planSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        planJsonSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        markerIdSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        outputs:
+          type: array
+          maxItems: 256
+          description: Unique output names in ascending order; values are never included.
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, sensitive]
+            properties:
+              name: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_-]{0,127}$' }
+              sensitive: { type: boolean }
+    ExternalRemovalMarkerReview:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, candidateId, targetId, account, stateBackend, sourceCommit, terminalEvidenceSha256, postStateSha256, postBackendVersionId, postLineage, postSerial, fenceGeneration, authorityEpoch, evidence, reportedBy, recordedAt, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { const: norn.external-removal-marker-review/v1 }
+        operationId: { type: string, format: uuid }
+        candidateId: { type: string, format: uuid }
+        targetId: { type: string }
+        account: { type: string }
+        stateBackend: { type: string }
+        sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+        terminalEvidenceSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        postStateSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        postBackendVersionId: { type: string }
+        postLineage: { type: string, format: uuid }
+        postSerial: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        fenceGeneration: { type: integer, minimum: 1 }
+        authorityEpoch: { type: integer, minimum: 1 }
+        evidence: { $ref: '#/components/schemas/ExternalRemovalMarkerReviewEvidence' }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        authorizesApply: { type: boolean, enum: [false] }
+        releasesFence: { type: boolean, enum: [false] }
+    ExternalRemovalMarkerRequest:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, candidateId, targetId, sourceCommit, terminalEvidenceSha256, postStateSha256, postBackendVersionId, postLineage, postSerial, requestedBy, requestedAt, authorizesApply, releasesFence]
+      properties:
+        schemaVersion: { type: string, enum: [norn.external-removal-marker-request/v1] }
+        operationId: { type: string, format: uuid }
+        candidateId: { type: string, format: uuid }
+        targetId: { type: string }
+        sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+        terminalEvidenceSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        postStateSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        postBackendVersionId: { type: string }
+        postLineage: { type: string, format: uuid }
+        postSerial: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        requestedBy: { type: string }
+        requestedAt: { type: string, format: date-time }
+        authorizesApply: { type: boolean, enum: [false] }
+        releasesFence: { type: boolean, enum: [false] }
+    ExternalRemovalCatalogIntent:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, installAttemptId, backend, baseCatalogSHA256, journalCatalogSHA256, sourceSHA256, extendedCatalogSHA256, writerGeneration, journalData, database, active, authorizesApply, authorizesRelease]
+      properties:
+        schemaVersion: { const: norn.external-removal-handoff-install-intent/v2 }
+        operationId: { type: string, format: uuid }
+        installAttemptId: { type: string, format: uuid }
+        backend: { const: norn-work-fleet-state/staging/nyc3/terraform.tfstate }
+        baseCatalogSHA256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        journalCatalogSHA256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        sourceSHA256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        extendedCatalogSHA256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        writerGeneration: { type: integer, minimum: 0, maximum: 9223372036854775807 }
+        journalData:
+          type: array
+          minItems: 4
+          maxItems: 4
+          description: Ordered admission, preflight, started and completion table name, row count, and row digest tuples.
+          items:
+            type: array
+            minItems: 3
+            maxItems: 3
+            prefixItems:
+              - { type: string }
+              - { type: integer, minimum: 0, maximum: 9223372036854775807 }
+              - { type: string, pattern: '^[0-9a-f]{64}$' }
+        database:
+          type: object
+          additionalProperties: false
+          required: [name, oid, systemIdentifier, owner]
+          properties:
+            name: { type: string, minLength: 1, maxLength: 256 }
+            oid: { type: integer, minimum: 1, maximum: 4294967295 }
+            systemIdentifier: { type: string, pattern: '^[0-9]{1,20}$' }
+            owner: { type: string, minLength: 1, maxLength: 256 }
+        active: { const: false }
+        authorizesApply: { const: false }
+        authorizesRelease: { const: false }
+    ExternalRemovalCatalogIntentRecord:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, intent, reportedBy, recordedAt, authorizesApply, authorizesRelease]
+      properties:
+        schemaVersion: { const: norn.external-removal-catalog-intent-record/v1 }
+        operationId: { type: string, format: uuid }
+        intent: { $ref: '#/components/schemas/ExternalRemovalCatalogIntent' }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        authorizesApply: { const: false }
+        authorizesRelease: { const: false }
+    ExternalRemovalHandoffObservation:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, targetId, fenceGeneration, authorityEpoch, planDigest, evidence, reportedBy, recordedAt, authorizesRelease, authorizesApply]
+      properties:
+        schemaVersion: { const: norn.external-removal-handoff-observation/v1 }
+        operationId: { type: string, format: uuid }
+        targetId: { type: string }
+        fenceGeneration: { type: integer, minimum: 1 }
+        authorityEpoch: { type: integer, minimum: 1 }
+        planDigest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        evidence:
+          type: object
+          additionalProperties: false
+          required: [inspectionAttemptId, handoffAttemptId, handoffIntentSha256, bindingSha256, terminalEvidenceSha256, postStateSha256, postBackendVersionId, writerGeneration, writerHolder, observedAt, backendFenceHeld]
+          properties:
+            inspectionAttemptId: { type: string, format: uuid }
+            handoffAttemptId: { type: string, format: uuid }
+            handoffIntentSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+            bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+            terminalEvidenceSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+            postStateSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+            postBackendVersionId: { type: string, minLength: 1, maxLength: 1024 }
+            writerGeneration: { type: integer, minimum: 1 }
+            writerHolder: { type: string, format: uuid }
+            observedAt: { type: string, format: date-time }
+            backendFenceHeld: { const: true }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        authorizesRelease: { const: false }
+        authorizesApply: { const: false }
+    FleetLifecycleControllerPoll:
+      type: object
+      required: [schemaVersion, status, reportedBy, recordedAt, authorizesApply]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-controller-poll/v1 }
+        status: { type: string, enum: [poll_completed, poll_failed] }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time, description: Time the authority recorded the report; the controller sweep time is not recorded. }
+        authorizesApply: { const: false }
+    LifecycleTerminalDiagnostic:
+      type: object
+      additionalProperties: false
+      description: Historical bounded terminal-verifier diagnostic, not current health or a recovery grant.
+      required: [schemaVersion, operationId, targetId, attemptId, bindingSha256, writerGeneration, code, reportedBy, recordedAt, releasesFence, authorizesApply]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-terminal-diagnostic/v1 }
+        operationId: { type: string, format: uuid }
+        targetId: { type: string }
+        attemptId: { type: string, format: uuid }
+        bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        writerGeneration: { type: integer, minimum: 1 }
+        code: { const: verification_unconfirmed }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        releasesFence: { const: false }
+        authorizesApply: { const: false }
+    LifecycleExecutionReturned:
+      type: object
+      additionalProperties: false
+      description: Historical controller report; it does not independently verify scope, workload readiness or fence state.
+      required: [schemaVersion, operationId, targetId, attemptId, planDigest, bindingSha256, writerGeneration, reportedBy, recordedAt, scopeVerified, workloadReadiness, releasesFence, authorizesApply]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-execution-returned/v1 }
+        operationId: { type: string, format: uuid }
+        targetId: { type: string }
+        attemptId: { type: string, format: uuid }
+        planDigest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        writerGeneration: { type: integer, minimum: 1 }
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        scopeVerified: { const: false }
+        workloadReadiness: { const: not_checked }
+        releasesFence: { const: false }
+        authorizesApply: { const: false }
+    LifecycleExecutionDispatch:
+      type: object
+      additionalProperties: false
+      description: Historical pre-dispatch intent; neither delivery nor an effect is established.
+      required: [schemaVersion, operationId, targetId, attemptId, planDigest, bindingSha256, writerGeneration, recordedBy, recordedAt, deliveryConfirmed, authorizesApply]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-execution-dispatch/v1 }
+        operationId: { type: string, format: uuid }
+        targetId: { type: string }
+        attemptId: { type: string, format: uuid }
+        planDigest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        writerGeneration: { type: integer, minimum: 1 }
+        recordedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        deliveryConfirmed: { const: false }
+        authorizesApply: { const: false }
+    ExternalRemovalInterruptionEvidence:
+      type: object
+      additionalProperties: false
+      required: [attemptId, bindingSha256, writerGeneration, writerHolder, authorityStartObserved, journalStartObserved, authorityTerminalObserved, journalCompletionObserved, observationsConsistent, stateRelation, observedStateSha256, observedBackendVersionId, nextAction, targetFenceHeld, backendFenceHeld, observedAt]
+      properties:
+        attemptId: { type: string, format: uuid }
+        bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        writerGeneration: { type: integer, minimum: 1 }
+        writerHolder: { type: string, format: uuid }
+        authorityStartObserved: { type: boolean }
+        journalStartObserved: { type: boolean }
+        authorityTerminalObserved: { type: boolean }
+        journalCompletionObserved: { type: boolean }
+        observationsConsistent: { type: boolean }
+        stateRelation: { enum: [matches_authority_terminal, matches_reviewed_state, same_bytes_different_version, different_state] }
+        observedStateSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        observedBackendVersionId: { type: string }
+        nextAction: { enum: [inspect_unconfirmed_start, inspect_interrupted_effect, inspect_terminal_and_journal, investigate_current_state, investigate_conflicting_records, review_held_fence_recovery] }
+        targetFenceHeld: { const: true }
+        backendFenceHeld: { const: true }
+        observedAt: { type: string, format: date-time }
+    ExternalRemovalInterruptionObservation:
+      type: object
+      additionalProperties: false
+      description: Historical signed-authority receipt; it is not proof of current fence conditions or provider absence.
+      required: [schemaVersion, operationId, targetId, fenceGeneration, authorityEpoch, planDigest, inspectedBy, evidence, recordedAt, authorizesApply, authorizesRetry, releasesFence, providerAbsenceEstablished, protectedDestroyPerformed]
+      properties:
+        schemaVersion: { const: norn.external-removal-interruption-observation/v1 }
+        operationId: { type: string, format: uuid }
+        targetId: { type: string }
+        fenceGeneration: { type: integer, minimum: 1 }
+        authorityEpoch: { type: integer, minimum: 1 }
+        planDigest: { type: string }
+        inspectedBy: { type: string }
+        evidence: { $ref: '#/components/schemas/ExternalRemovalInterruptionEvidence' }
+        recordedAt: { type: string, format: date-time }
+        authorizesApply: { const: false }
+        authorizesRetry: { const: false }
+        releasesFence: { const: false }
+        providerAbsenceEstablished: { const: false }
+        protectedDestroyPerformed: { const: false }
+    ReviewedLifecycleInterruptionEvidence:
+      type: object
+      additionalProperties: false
+      required: [attemptId, bindingSha256, writerGeneration, writerHolder, authorityStartObserved, journalStartObserved, authorityTerminalObserved, journalCompletionObserved, observationsConsistent, stateRelation, observedStateSha256, observedBackendVersionId, nextAction, targetFenceHeld, backendFenceHeld, observedAt]
+      properties:
+        attemptId: { type: string, format: uuid }
+        bindingSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        writerGeneration: { type: integer, minimum: 1 }
+        writerHolder: { type: string, format: uuid }
+        authorityStartObserved: { type: boolean }
+        journalStartObserved: { type: boolean }
+        authorityTerminalObserved: { type: boolean }
+        journalCompletionObserved: { type: boolean }
+        observationsConsistent: { type: boolean }
+        stateRelation: { enum: [matches_authority_terminal, matches_reviewed_state, same_bytes_different_version, different_state, state_absent] }
+        observedStateSha256: { type: string, pattern: '^([0-9a-f]{64})?$' }
+        observedBackendVersionId: { type: string }
+        nextAction: { enum: [inspect_unconfirmed_start, inspect_interrupted_effect, inspect_terminal_and_journal, investigate_current_state, investigate_conflicting_records, review_held_fence_recovery] }
+        targetFenceHeld: { const: true }
+        backendFenceHeld: { const: true }
+        observedAt: { type: string, format: date-time }
+    ReviewedLifecycleInterruptionObservation:
+      type: object
+      additionalProperties: false
+      description: Historical signed-authority receipt; it is not proof of current fence conditions or provider absence.
+      required: [schemaVersion, operationId, targetId, fenceGeneration, authorityEpoch, planDigest, inspectedBy, evidence, recordedAt, authorizesApply, authorizesRetry, releasesFence, workloadReadiness]
+      properties:
+        schemaVersion: { const: norn.reviewed-lifecycle-interruption-observation/v1 }
+        operationId: { type: string, format: uuid }
+        targetId: { type: string }
+        fenceGeneration: { type: integer, minimum: 1 }
+        authorityEpoch: { type: integer, minimum: 1 }
+        planDigest: { type: string }
+        inspectedBy: { type: string }
+        evidence: { $ref: '#/components/schemas/ReviewedLifecycleInterruptionEvidence' }
+        recordedAt: { type: string, format: date-time }
+        authorizesApply: { const: false }
+        authorizesRetry: { const: false }
+        releasesFence: { const: false }
+        workloadReadiness: { const: not_checked }
+    LifecycleExecutionPreflight:
+      type: object
+      required: [schemaVersion, operationId, targetId, challengeSha256, reviewRunId, code, reportedBy, recordedAt, authorizesApply]
+      properties:
+        schemaVersion: { type: string, enum: [norn.fleet-lifecycle-execution-preflight/v1] }
+        operationId: { type: string, format: uuid }
+        targetId: { type: string }
+        challengeSha256: { type: string }
+        reviewRunId: { type: integer, minimum: 1 }
+        code: { type: string, enum: [review_unconfirmed, broker_unavailable, containment_unavailable, containment_unconfirmed, isolation_unconfirmed, protected_scope_unconfirmed, executor_unavailable, executor_not_ready, source_unconfirmed, state_unconfirmed, authority_changed] }
+        detail:
+          type: string
+          enum: [containment_unavailable, containment_unconfirmed, load_balancer_vpc_unknown, load_balancer_vpc_protected]
+          description: Optional signed containment detail bound to the isolation_unconfirmed diagnostic.
+        reportedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        authorizesApply: { type: boolean, enum: [false] }
+    LifecycleExecutionRequest:
+      type: object
+      additionalProperties: false
+      required: [request, status, reviewCurrent, authorizesApply]
+      properties:
+        request:
+          type: object
+          additionalProperties: false
+          required: [schemaVersion, operationId, targetId, action, planDigest, challengeSha256, reviewRunId, requestedBy, requestedAt, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-execution-request/v1 }
+            operationId: { type: string, format: uuid }
+            targetId: { type: string }
+            action: { enum: [install, change, refresh, teardown] }
+            planDigest: { type: string, pattern: '^[0-9a-f]{64}$' }
+            challengeSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+            reviewRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+            requestedBy: { type: string }
+            requestedAt: { type: string, format: date-time }
+            authorizesApply: { const: false }
+        claim:
+          type: object
+          additionalProperties: false
+          required: [schemaVersion, operationId, attemptId, claimedBy, claimedAt, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-execution-claim/v1 }
+            operationId: { type: string, format: uuid }
+            attemptId: { type: string, format: uuid }
+            claimedBy: { type: string }
+            claimedAt: { type: string, format: date-time }
+            authorizesApply: { const: false }
+        retiredClaim:
+          type: object
+          description: Original signed claim retained when an unreserved claim is retired; its proof digest is bound to the withdrawal.
+          additionalProperties: false
+          required: [schemaVersion, operationId, attemptId, claimedBy, claimedAt, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-execution-claim/v1 }
+            operationId: { type: string, format: uuid }
+            attemptId: { type: string, format: uuid }
+            claimedBy: { type: string }
+            claimedAt: { type: string, format: date-time }
+            authorizesApply: { const: false }
+        withdrawal:
+          type: object
+          additionalProperties: false
+          required: [schemaVersion, operationId, targetId, challengeSha256, reviewRunId, withdrawnBy, withdrawnAt, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-execution-withdrawal/v1 }
+            operationId: { type: string, format: uuid }
+            targetId: { type: string }
+            challengeSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+            reviewRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+            withdrawnBy: { type: string }
+            withdrawnAt: { type: string, format: date-time }
+            retiredClaimSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+            authorizesApply: { const: false }
+        status: { enum: [queued, dispatch_unconfirmed, review_superseded, withdrawn] }
+        reviewCurrent: { type: boolean }
+        authorizesApply: { const: false }
+    LifecyclePlanLaunch:
+      type: object
+      description: Durable non-authorizing plan launch; a claimed dispatch may have an unknown outcome and is not automatically retried.
+      additionalProperties: false
+      required: [request, status, authorizesApply]
+      properties:
+        request:
+          type: object
+          additionalProperties: false
+          required: [schemaVersion, operationId, targetId, action, sourceCommit, requestedBy, requestedAt, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-plan-launch-request/v1 }
+            operationId: { type: string, format: uuid }
+            targetId: { type: string }
+            action: { enum: [install, change, refresh, teardown] }
+            sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+            requestedBy: { type: string }
+            requestedAt: { type: string, format: date-time }
+            authorizesApply: { const: false }
+        claim:
+          type: object
+          additionalProperties: false
+          required: [schemaVersion, operationId, attemptId, claimedBy, claimedAt, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-plan-launch-claim/v1 }
+            operationId: { type: string, format: uuid }
+            attemptId: { type: string, format: uuid }
+            claimedBy: { type: string }
+            claimedAt: { type: string, format: date-time }
+            authorizesApply: { const: false }
+        report:
+          type: object
+          additionalProperties: false
+          required: [schemaVersion, operationId, attemptId, runId, reportedBy, reportedAt, independentlyVerified, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-plan-launch-report/v1 }
+            operationId: { type: string, format: uuid }
+            attemptId: { type: string, format: uuid }
+            runId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+            reportedBy: { type: string }
+            reportedAt: { type: string, format: date-time }
+            independentlyVerified: { const: false }
+            authorizesApply: { const: false }
+        status: { enum: [queued, dispatch_unconfirmed, dispatch_reported, run_selected] }
+        authorizesApply: { const: false }
+    LifecyclePlanVerification:
+      type: object
+      additionalProperties: false
+      required: [request, status, authorizesApply]
+      properties:
+        request:
+          type: object
+          required: [schemaVersion, operationId, targetId, planRunId, requestedBy, requestedAt, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-plan-verification-request/v1 }
+            operationId: { type: string, format: uuid }
+            targetId: { type: string }
+            planRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+            requestedBy: { type: string }
+            requestedAt: { type: string, format: date-time }
+            authorizesApply: { const: false }
+        claim:
+          type: object
+          required: [schemaVersion, operationId, planRunId, attemptId, generation, claimedBy, claimedAt, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-plan-verification-claim/v1 }
+            operationId: { type: string, format: uuid }
+            planRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+            attemptId: { type: string, format: uuid }
+            generation: { type: integer, minimum: 1 }
+            claimedBy: { type: string }
+            claimedAt: { type: string, format: date-time }
+            authorizesApply: { const: false }
+        retry:
+          type: object
+          required: [schemaVersion, operationId, planRunId, generation, previousAttemptId, requestedBy, requestedAt, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-plan-verification-retry/v1 }
+            operationId: { type: string, format: uuid }
+            planRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+            generation: { type: integer, minimum: 2 }
+            previousAttemptId: { type: string, format: uuid }
+            requestedBy: { type: string }
+            requestedAt: { type: string, format: date-time }
+            authorizesApply: { const: false }
+        claimedRetry:
+          type: object
+          description: Verified retry that created the current claim; historical and non-authorizing.
+          required: [schemaVersion, operationId, planRunId, generation, previousAttemptId, requestedBy, requestedAt, authorizesApply]
+          properties:
+            schemaVersion: { const: norn.fleet-lifecycle-plan-verification-retry/v1 }
+            operationId: { type: string, format: uuid }
+            planRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+            generation: { type: integer, minimum: 2 }
+            previousAttemptId: { type: string, format: uuid }
+            requestedBy: { type: string }
+            requestedAt: { type: string, format: date-time }
+            authorizesApply: { const: false }
+        status: { enum: [queued, retry_queued, dispatch_unconfirmed, review_recorded] }
+        authorizesApply: { const: false }
+    LifecyclePlanSelection:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, operationId, targetId, action, sourceCommit, planRunId, requestedBy, requestedAt, authorizesApply]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-plan-selection/v1 }
+        operationId: { type: string, format: uuid }
+        targetId: { type: string }
+        action: { enum: [install, change, refresh, teardown] }
+        sourceCommit: { type: string, pattern: '^[0-9a-f]{40}$' }
+        planRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        requestedBy: { type: string }
+        requestedAt: { type: string, format: date-time }
+        authorizesApply: { const: false }
+    LifecyclePlanReview:
+      type: object
+      additionalProperties: false
+      description: Non-authorizing review derived by an independent verifier; unknown output values are never represented as known.
+      required: [schemaVersion, reviewSha256, action, planRunId, verificationAttemptId, outcome, resources, outputs, databaseAddresses]
+      properties:
+        schemaVersion: { const: norn.fleet-lifecycle-plan-review/v1 }
+        reviewSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        action: { enum: [install, change, refresh, teardown] }
+        planRunId: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        verificationAttemptId: { type: string, format: uuid }
+        outcome: { enum: [no_changes, changes, unknown] }
+        resources:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [address, type, change]
+            properties:
+              address: { type: string }
+              type: { type: string }
+              change: { enum: [create, update, delete, replace, unknown] }
+              beforeId: { type: string }
+              afterId: { type: string }
+              topologyDetails:
+                type: array
+                maxItems: 16
+                description: Selected non-sensitive topology attributes only; review the protected plan for the complete diff.
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [field, beforeJson]
+                  properties:
+                    field: { type: string }
+                    beforeJson: { type: string, maxLength: 512 }
+                    afterJson: { type: string, maxLength: 512 }
+                    afterUnknown: { type: boolean }
+        outputs:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, sensitive]
+            properties:
+              name: { type: string }
+              sensitive: { type: boolean }
+              beforeJson: { type: string }
+              afterJson: { type: string }
+              afterUnknown: { type: boolean, description: The after value is not known and is omitted. }
+        databaseAddresses: { type: array, maxItems: 256, items: { type: string } }
+    ExternalRemovalPlanReview:
+      type: object
+      additionalProperties: false
+      description: Verifier-derived review bound to the signed plan; sensitive output values are omitted.
+      required: [schemaVersion, reviewSha256, resources, outputs, databaseAddresses]
+      properties:
+        schemaVersion: { const: norn.external-removal-plan-review/v1 }
+        reviewSha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        resources:
+          type: array
+          minItems: 1
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [address, type, id, change]
+            properties:
+              address: { type: string }
+              type: { type: string }
+              id: { type: string }
+              change: { const: state_forget_external_absence }
+        outputs:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, sensitive]
+            properties:
+              name: { type: string }
+              sensitive: { type: boolean }
+              beforeJson: { type: string, description: Present only for non-sensitive output values }
+              afterJson: { type: string, description: Present only for non-sensitive output values }
+        databaseAddresses:
+          type: array
+          maxItems: 256
+          items: { type: string }
     LaunchReviewSummaryList:
       type: object
       additionalProperties: false
@@ -4667,6 +7872,7 @@ components:
         app: { type: string }
         sagaId: { type: string }
         ref: { type: string }
+        targetActorSha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Present only on a target-registration response with a verified actor precondition. }
         status: { type: string, enum: [queued, running, succeeded, failed, canceled] }
         risk: { type: string }
         source: { type: string }

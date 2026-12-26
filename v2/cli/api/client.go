@@ -1,18 +1,27 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+// ErrLifecycleRequestNotSent identifies a local validation refusal before any
+// lifecycle mutation request was attempted. Transport errors do not use it.
+var ErrLifecycleRequestNotSent = errors.New("this lifecycle request was not sent")
 
 type Client struct {
 	BaseURL    string
@@ -2540,6 +2549,14 @@ func (c *Client) postJSONWithIdempotency(path, body, idempotencyKey string, v an
 }
 
 func (c *Client) postJSONRequest(path, body, idempotencyKey string, v any) error {
+	return c.postJSONRequestWithPrecondition(path, body, idempotencyKey, "", "", v)
+}
+
+func (c *Client) postJSONRequestWithActor(path, body, idempotencyKey, actorBinding string, v any) error {
+	return c.postJSONRequestWithPrecondition(path, body, idempotencyKey, "X-Norn-Lifecycle-Request-Actor", actorBinding, v)
+}
+
+func (c *Client) postJSONRequestWithPrecondition(path, body, idempotencyKey, header, actorBinding string, v any) error {
 	req, err := http.NewRequest(http.MethodPost, c.BaseURL+path, strings.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
@@ -2547,6 +2564,9 @@ func (c *Client) postJSONRequest(path, body, idempotencyKey string, v any) error
 	req.Header.Set("Content-Type", "application/json")
 	if idempotencyKey != "" {
 		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	if actorBinding != "" {
+		req.Header.Set(header, actorBinding)
 	}
 	c.authorize(req)
 	resp, err := c.HTTPClient.Do(req)
@@ -3015,6 +3035,57 @@ type FleetTarget struct {
 	Fence                   FleetTargetFence `json:"fence"`
 }
 
+type FleetTargetDirectoryEntry struct {
+	TargetID        string   `json:"targetId"`
+	Provider        string   `json:"provider"`
+	ProviderAccount string   `json:"providerAccount"`
+	StateBackend    string   `json:"stateBackend"`
+	Aliases         []string `json:"aliases"`
+	CreatedAt       string   `json:"createdAt"`
+}
+type FleetTargetDirectory struct {
+	SchemaVersion string                      `json:"schemaVersion"`
+	Items         []FleetTargetDirectoryEntry `json:"items"`
+	NextCursor    string                      `json:"nextCursor"`
+}
+
+func (c *Client) FleetTargets(cursor string) (*FleetTargetDirectory, error) {
+	validCursor := regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
+	if cursor != "" && !validCursor.MatchString(cursor) {
+		return nil, fmt.Errorf("invalid target cursor")
+	}
+	path := "/api/v1/fleet/targets"
+	if cursor != "" {
+		path += "?cursor=" + url.QueryEscape(cursor)
+	}
+	var result FleetTargetDirectory
+	if err := c.get(path, &result); err != nil {
+		return nil, err
+	}
+	if result.SchemaVersion != "norn.fleet-target-directory/v1" || result.Items == nil || len(result.Items) > 50 ||
+		(result.NextCursor != "" && (len(result.Items) != 50 || !validCursor.MatchString(result.NextCursor))) {
+		return nil, fmt.Errorf("invalid target directory response")
+	}
+	seen := map[string]bool{}
+	for _, item := range result.Items {
+		u, err := url.Parse(item.StateBackend)
+		_, timeErr := time.Parse(time.RFC3339Nano, item.CreatedAt)
+		if !regexp.MustCompile(`^tgt_[0-9a-f]{64}$`).MatchString(item.TargetID) || seen[item.TargetID] || item.Provider == "" || item.ProviderAccount == "" ||
+			err != nil || !u.IsAbs() || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || timeErr != nil || item.Aliases == nil {
+			return nil, fmt.Errorf("invalid target directory entry")
+		}
+		aliases := map[string]bool{}
+		for _, alias := range item.Aliases {
+			if aliases[alias] || !(strings.HasPrefix(alias, "cluster:") && len(alias) > len("cluster:") || strings.HasPrefix(alias, "environment:") && len(alias) > len("environment:")) {
+				return nil, fmt.Errorf("invalid target alias")
+			}
+			aliases[alias] = true
+		}
+		seen[item.TargetID] = true
+	}
+	return &result, nil
+}
+
 // FleetWatchDecision is the rescan response (controller.WatchDecision).
 type FleetWatchDecision struct {
 	Resource  string `json:"resource"`
@@ -3105,6 +3176,74 @@ func (c *Client) FleetTarget(targetID string) (*FleetTarget, error) {
 	return &out, nil
 }
 
+// RegisterLifecycleTarget records and independently reads back the target
+// identity. The key must be reused if either response is unconfirmed.
+func (c *Client) RegisterLifecycleTarget(account, backend, alias, key string) (*FleetTarget, error) {
+	return c.RegisterLifecycleTargetWithActor(account, backend, alias, key, "")
+}
+
+func (c *Client) FleetTargetRegistrationActor() (string, error) {
+	var result struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		ActorSHA256     string `json:"actorSha256"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	}
+	if err := c.get("/api/v1/fleet/target-registration-actor", &result); err != nil {
+		return "", err
+	}
+	if result.SchemaVersion != "norn.fleet-target-registration-actor/v1" || len(result.ActorSHA256) != 64 || strings.Trim(result.ActorSHA256, "0123456789abcdef") != "" || result.AuthorizesApply == nil || *result.AuthorizesApply {
+		return "", fmt.Errorf("invalid target registration actor response")
+	}
+	return result.ActorSHA256, nil
+}
+
+func (c *Client) RegisterLifecycleTargetWithActor(account, backend, alias, key, actorBinding string) (*FleetTarget, error) {
+	account = strings.ToLower(strings.TrimSpace(account))
+	alias = strings.TrimSpace(alias)
+	u, err := url.Parse(strings.TrimSpace(backend))
+	if err != nil || u == nil || !strings.EqualFold(u.Scheme, "s3") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || account == "" || key == "" || !(strings.HasPrefix(alias, "cluster:") && len(alias) > len("cluster:") || strings.HasPrefix(alias, "environment:") && len(alias) > len("environment:")) {
+		return nil, fmt.Errorf("account, credential-free s3 state URI and cluster: or environment: alias required")
+	}
+	u.Scheme, u.Host = strings.ToLower(u.Scheme), strings.ToLower(u.Host)
+	u.Path, u.RawPath = strings.TrimSuffix(u.Path, "/"), strings.TrimSuffix(u.RawPath, "/")
+	backend = u.String()
+	if strings.TrimSpace(key) != key || len(key) > 200 || (actorBinding != "" && (len(actorBinding) != 64 || strings.Trim(actorBinding, "0123456789abcdef") != "")) {
+		return nil, fmt.Errorf("invalid registration key or actor binding")
+	}
+	body, err := json.Marshal(map[string]any{"provider": "digitalocean", "providerAccount": account, "stateBackend": backend, "aliases": []string{alias}})
+	if err != nil {
+		return nil, err
+	}
+	var receipt struct {
+		Operation
+		TargetActorSHA256 string `json:"targetActorSha256"`
+	}
+	if err := c.postJSONRequestWithPrecondition("/api/v1/fleet/targets", string(body), key, "X-Norn-Target-Registration-Actor", actorBinding, &receipt); err != nil {
+		return nil, err
+	}
+	if actorBinding != "" && receipt.TargetActorSHA256 != actorBinding {
+		return nil, fmt.Errorf("registration actor acknowledgment unconfirmed")
+	}
+	op := &receipt.Operation
+	if op.ID == "" || op.Kind != "fleet.target.register" || op.Status != "succeeded" || len(op.Ref) != 68 || !strings.HasPrefix(op.Ref, "tgt_") || strings.Trim(op.Ref[4:], "0123456789abcdef") != "" {
+		return nil, fmt.Errorf("registration receipt unconfirmed")
+	}
+	target, err := c.FleetTarget(op.Ref)
+	if err != nil {
+		return nil, err
+	}
+	found := false
+	for _, item := range target.Aliases {
+		if item == alias {
+			found = true
+		}
+	}
+	if target.TargetID != op.Ref || target.Provider != "digitalocean" || target.ProviderAccount != account || target.StateBackend != backend || !found {
+		return nil, fmt.Errorf("registered target identity differs")
+	}
+	return target, nil
+}
+
 func (c *Client) FleetTargetFence(targetID string) (*FleetTargetFence, error) {
 	var out FleetTargetFence
 	if err := c.get("/api/v1/fleet/targets/"+url.PathEscape(targetID)+"/fence", &out); err != nil {
@@ -3135,4 +3274,1634 @@ func (c *Client) AbandonFleetPlan(planID, reason string, evidence *FleetProvider
 		body["providerEvidence"] = evidence
 	}
 	return c.fleetOperation("/api/v1/fleet/targets/abandon-plan", body, idempotencyKey)
+}
+
+// FleetLifecycleOperation is the read-only lifecycle record; a plan or
+// approval here is not evidence that a provider effect completed.
+type FleetLifecycleOperation struct {
+	SchemaVersion      string `json:"schemaVersion"`
+	ID                 string `json:"id"`
+	TargetID           string `json:"targetId"`
+	Authority          string `json:"authority"`
+	Actor              string `json:"actor"`
+	Action             string `json:"action"`
+	SourceCommit       string `json:"sourceCommit"`
+	RequestActorSHA256 string `json:"requestActorSha256,omitempty"`
+	Phase              string `json:"phase"`
+	Revision           uint64 `json:"revision"`
+	Progress           *struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		Code            string `json:"code"`
+		Message         string `json:"message"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+		ReleasesFence   *bool  `json:"releasesFence"`
+	} `json:"progress,omitempty"`
+	PlanSelection                      *FleetLifecyclePlanSelection                 `json:"planSelection,omitempty"`
+	PlanLaunch                         *FleetLifecyclePlanLaunch                    `json:"planLaunch,omitempty"`
+	PlanVerification                   *FleetLifecyclePlanVerification              `json:"planVerification,omitempty"`
+	ExecutionRequest                   *FleetLifecycleExecutionRequest              `json:"executionRequest,omitempty"`
+	ExternalRemovalExecutionRequest    *FleetExternalRemovalExecutionRequest        `json:"externalRemovalExecutionRequest,omitempty"`
+	ExternalRemovalExecutionDispatch   *FleetExternalRemovalExecutionDispatch       `json:"externalRemovalExecutionDispatch,omitempty"`
+	ExternalRemovalExecutionWithdrawal *FleetExternalRemovalExecutionWithdrawal     `json:"externalRemovalExecutionWithdrawal,omitempty"`
+	ExternalRemovalExecutionPreflight  *FleetExternalRemovalExecutionPreflight      `json:"externalRemovalExecutionPreflight,omitempty"`
+	TerminalDiagnostic                 *FleetLifecycleTerminalDiagnostic            `json:"terminalDiagnostic,omitempty"`
+	ExecutionReturned                  *FleetLifecycleExecutionReturned             `json:"executionReturned,omitempty"`
+	ExecutionDispatch                  *FleetLifecycleExecutionDispatch             `json:"executionDispatch,omitempty"`
+	ExecutionPreflight                 *FleetLifecycleExecutionPreflight            `json:"executionPreflight,omitempty"`
+	ApprovalChallenge                  *FleetLifecycleApprovalChallenge             `json:"approvalChallenge,omitempty"`
+	ApprovalReviewSelection            *FleetLifecycleApprovalReviewSelection       `json:"approvalReviewSelection,omitempty"`
+	ApprovalReview                     *FleetLifecycleApprovalReview                `json:"approvalReview,omitempty"`
+	Inspection                         *FleetExternalRemovalInspection              `json:"inspection,omitempty"`
+	InterruptionInspection             *FleetExternalRemovalInterruptionInspection  `json:"interruptionInspection,omitempty"`
+	InterruptionObservation            *FleetExternalRemovalInterruptionObservation `json:"interruptionObservation,omitempty"`
+	LifecycleInterruptionInspection    *FleetExternalRemovalInterruptionInspection  `json:"lifecycleInterruptionInspection,omitempty"`
+	LifecycleInterruptionObservation   *FleetLifecycleInterruptionObservation       `json:"lifecycleInterruptionObservation,omitempty"`
+	Plan                               *struct {
+		Digest                string `json:"digest"`
+		Account               string `json:"account"`
+		SourceCommit          string `json:"sourceCommit"`
+		DatabaseScopeSHA256   string `json:"databaseScopeSha256"`
+		ResourceReviewSHA256  string `json:"resourceReviewSha256"`
+		SourceManifestSHA256  string `json:"sourceManifestSha256,omitempty"`
+		TeardownOverlaySHA256 string `json:"teardownOverlaySha256,omitempty"`
+		State                 struct {
+			Absent         bool   `json:"absent,omitempty"`
+			Lineage        string `json:"lineage"`
+			Serial         uint64 `json:"serial"`
+			BackendVersion string `json:"backendVersion"`
+			SnapshotSHA256 string `json:"snapshotSha256"`
+		} `json:"state"`
+	} `json:"plan,omitempty"`
+	PlanReview *struct {
+		SchemaVersion string `json:"schemaVersion"`
+		ReviewSHA256  string `json:"reviewSha256"`
+		Resources     []struct {
+			Address string `json:"address"`
+			Type    string `json:"type"`
+			ID      string `json:"id"`
+			Change  string `json:"change"`
+		} `json:"resources"`
+		Outputs []struct {
+			Name       string `json:"name"`
+			Sensitive  *bool  `json:"sensitive"`
+			BeforeJSON string `json:"beforeJson"`
+			AfterJSON  string `json:"afterJson"`
+		} `json:"outputs"`
+		DatabaseAddresses []string `json:"databaseAddresses"`
+	} `json:"planReview,omitempty"`
+	LifecyclePlanReview *struct {
+		SchemaVersion         string `json:"schemaVersion"`
+		ReviewSHA256          string `json:"reviewSha256"`
+		Action                string `json:"action"`
+		PlanRunID             uint64 `json:"planRunId"`
+		VerificationAttemptID string `json:"verificationAttemptId,omitempty"`
+		Outcome               string `json:"outcome"`
+		Resources             []struct {
+			Address         string `json:"address"`
+			Type            string `json:"type"`
+			Change          string `json:"change"`
+			BeforeID        string `json:"beforeId"`
+			AfterID         string `json:"afterId"`
+			TopologyDetails []struct {
+				Field        string `json:"field"`
+				BeforeJSON   string `json:"beforeJson"`
+				AfterJSON    string `json:"afterJson"`
+				AfterUnknown bool   `json:"afterUnknown"`
+			} `json:"topologyDetails,omitempty"`
+		} `json:"resources"`
+		Outputs []struct {
+			Name         string `json:"name"`
+			Sensitive    *bool  `json:"sensitive"`
+			BeforeJSON   string `json:"beforeJson"`
+			AfterJSON    string `json:"afterJson"`
+			AfterUnknown bool   `json:"afterUnknown,omitempty"`
+		} `json:"outputs"`
+		DatabaseAddresses []string `json:"databaseAddresses"`
+	} `json:"lifecyclePlanReview,omitempty"`
+	ReservationObservation *struct {
+		Status          string `json:"status"`
+		ObservedAt      string `json:"observedAt"`
+		FenceGeneration int64  `json:"fenceGeneration"`
+		AuthorityEpoch  int64  `json:"authorityEpoch"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"reservationObservation,omitempty"`
+	ApprovalRequest *struct {
+		SchemaVersion string `json:"schemaVersion"`
+		OperationID   string `json:"operationId"`
+		Binding       struct {
+			OperationID           string `json:"operationId"`
+			TargetID              string `json:"targetId"`
+			AccountID             string `json:"accountId,omitempty"`
+			Backend               string `json:"backend,omitempty"`
+			StateBackendURI       string `json:"stateBackendURI,omitempty"`
+			SourceCommit          string `json:"sourceCommit,omitempty"`
+			PlanBinarySHA256      string `json:"planBinarySHA256"`
+			PlanJSONSHA256        string `json:"planJSONSHA256,omitempty"`
+			HostID                string `json:"hostId"`
+			InvocationID          string `json:"invocationId"`
+			SpacesWriterKeySHA256 string `json:"spacesWriterKeySHA256,omitempty"`
+			SourceManifestSHA256  string `json:"sourceManifestSHA256,omitempty"`
+		} `json:"binding"`
+		ApprovalBindingSHA256     string `json:"approvalBindingSHA256"`
+		RecordedAt                string `json:"recordedAt"`
+		AuthorizesApply           *bool  `json:"authorizesApply"`
+		RequiresFreshVerification *bool  `json:"requiresFreshVerification"`
+	} `json:"approvalRequest,omitempty"`
+	AdmissionObservation *struct {
+		RecordedAt                    string `json:"recordedAt"`
+		JournalAdmittedAt             string `json:"journalAdmittedAt"`
+		JournalExpiresAt              string `json:"journalExpiresAt"`
+		ObservedAt                    string `json:"observedAt"`
+		WriterGeneration              int64  `json:"writerGeneration"`
+		BackendFenceHeldAtObservation *bool  `json:"backendFenceHeldAtObservation"`
+		Expired                       *bool  `json:"expired"`
+		AuthorizesApply               *bool  `json:"authorizesApply"`
+	} `json:"admissionObservation,omitempty"`
+	StageRequests       []FleetLifecycleStage `json:"stageRequests,omitempty"`
+	ApprovalObservation *struct {
+		RecordedAt          string `json:"recordedAt"`
+		ExpiresAt           string `json:"expiresAt"`
+		GitHubRunURL        string `json:"githubRunUrl"`
+		OwnerApprovalSHA256 string `json:"ownerApprovalSha256"`
+		GitHubReviewSHA256  string `json:"githubReviewSha256"`
+		Expired             *bool  `json:"expired"`
+		AuthorizesApply     *bool  `json:"authorizesApply"`
+	} `json:"approvalObservation,omitempty"`
+	ApprovalSHA256    string `json:"approvalSha256,omitempty"`
+	ApprovalExpiresAt string `json:"approvalExpiresAt,omitempty"`
+	AttemptID         string `json:"attemptId,omitempty"`
+	EvidenceSHA256    string `json:"evidenceSha256,omitempty"`
+	EffectStart       *struct {
+		Status          string `json:"status"`
+		RecordedAt      string `json:"recordedAt"`
+		FenceGeneration int64  `json:"fenceGeneration"`
+		AuthorityEpoch  int64  `json:"authorityEpoch"`
+		PreflightSHA256 string `json:"preflightSha256"`
+	} `json:"effectStart,omitempty"`
+	TerminalObservation *struct {
+		RecordedAt                string `json:"recordedAt"`
+		PostLineage               string `json:"postLineage"`
+		PostSerial                uint64 `json:"postSerial"`
+		PostVersion               *int   `json:"postVersion,omitempty"`
+		PostBackendVersionID      string `json:"postBackendVersionId"`
+		PostStateSHA256           string `json:"postStateSha256"`
+		FirstProviderZeroSHA256   string `json:"firstProviderZeroSha256,omitempty"`
+		SecondProviderZeroSHA256  string `json:"secondProviderZeroSha256,omitempty"`
+		TerminalEvidenceSHA256    string `json:"terminalEvidenceSha256"`
+		ReceiptReleasesFence      *bool  `json:"receiptReleasesFence"`
+		ProtectedDestroyPerformed *bool  `json:"protectedDestroyPerformed"`
+		ContractReport            *struct {
+			Status          string `json:"status"`
+			PlanJSONSHA256  string `json:"planJsonSha256"`
+			PostStateSHA256 string `json:"postStateSha256"`
+			InstanceCount   int    `json:"instanceCount"`
+		} `json:"contractReport,omitempty"`
+	} `json:"terminalObservation,omitempty"`
+	ScopedTerminalObservation *struct {
+		RecordedAt             string `json:"recordedAt"`
+		PostLineage            string `json:"postLineage"`
+		PostSerial             uint64 `json:"postSerial"`
+		PostBackendVersionID   string `json:"postBackendVersionId"`
+		PostStateSHA256        string `json:"postStateSha256"`
+		TerminalEvidenceSHA256 string `json:"terminalEvidenceSha256"`
+		WorkloadReadiness      string `json:"workloadReadiness"`
+		ReleasesFence          *bool  `json:"releasesFence"`
+	} `json:"scopedTerminalObservation,omitempty"`
+	ReleasePreflightObservation *struct {
+		VisibleWritableKeyCount       *int   `json:"visibleWritableKeyCount,omitempty"`
+		AttemptID                     string `json:"attemptId"`
+		ObservedAt                    string `json:"observedAt"`
+		RecordedAt                    string `json:"recordedAt"`
+		WriterGeneration              int64  `json:"writerGeneration"`
+		ExecutorIsolatedAtObservation *bool  `json:"executorIsolatedAtObservation"`
+		WriterKeyAbsentAtObservation  *bool  `json:"writerKeyAbsentAtObservation"`
+		NativeLockAbsentAtObservation *bool  `json:"nativeLockAbsentAtObservation"`
+		BackendFenceHeldAtObservation *bool  `json:"backendFenceHeldAtObservation"`
+		TargetFenceHeldAtObservation  *bool  `json:"targetFenceHeldAtObservation"`
+		CredentialsRevoked            *bool  `json:"credentialsRevoked"`
+		AuthorizesRelease             *bool  `json:"authorizesRelease"`
+	} `json:"releasePreflightObservation,omitempty"`
+	HandoffObservation *struct {
+		InspectionAttemptID           string `json:"inspectionAttemptId"`
+		HandoffAttemptID              string `json:"handoffAttemptId"`
+		HandoffIntentSHA256           string `json:"handoffIntentSha256"`
+		ObservedAt                    string `json:"observedAt"`
+		RecordedAt                    string `json:"recordedAt"`
+		WriterGeneration              int64  `json:"writerGeneration"`
+		BackendFenceHeldAtObservation *bool  `json:"backendFenceHeldAtObservation"`
+		AuthorizesRelease             *bool  `json:"authorizesRelease"`
+		AuthorizesApply               *bool  `json:"authorizesApply"`
+	} `json:"handoffObservation,omitempty"`
+	BackendObservation *struct {
+		RecordedAt                    string `json:"recordedAt"`
+		JournalCompletedAt            string `json:"journalCompletedAt"`
+		WriterGeneration              int64  `json:"writerGeneration"`
+		BackendFenceHeldAtObservation *bool  `json:"backendFenceHeldAtObservation"`
+		ReceiptReleasesFence          *bool  `json:"receiptReleasesFence"`
+	} `json:"backendObservation,omitempty"`
+}
+
+var lifecycleAttemptIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func validLifecycleAttemptID(value string) bool { return lifecycleAttemptIDPattern.MatchString(value) }
+
+type FleetLifecycleApprovalReviewSelection struct {
+	SchemaVersion       string `json:"schemaVersion"`
+	OperationID         string `json:"operationId"`
+	TargetID            string `json:"targetId"`
+	ChallengeSHA256     string `json:"challengeSha256"`
+	ReviewRunID         uint64 `json:"reviewRunId"`
+	ReplacesReviewRunID uint64 `json:"replacesReviewRunId"`
+	RequestedBy         string `json:"requestedBy"`
+	RequestedAt         string `json:"requestedAt"`
+	AuthorizesApply     *bool  `json:"authorizesApply"`
+}
+type FleetLifecycleApprovalReview struct {
+	ChallengeSHA256                string `json:"challengeSha256"`
+	ReviewRunID                    uint64 `json:"reviewRunId"`
+	GitHubRunURL                   string `json:"githubRunUrl"`
+	ObservedAt                     string `json:"observedAt"`
+	RecordedAt                     string `json:"recordedAt"`
+	RequiresFreshStateVerification *bool  `json:"requiresFreshStateVerification"`
+	AuthorizesApply                *bool  `json:"authorizesApply"`
+}
+
+func validLifecycleApprovalReviewSelection(s *FleetLifecycleApprovalReviewSelection, id, challenge string) bool {
+	return s != nil && s.SchemaVersion == "norn.fleet-lifecycle-approval-review-selection/v1" && s.OperationID == id && s.TargetID != "" && s.ChallengeSHA256 == challenge && s.ReviewRunID > 0 && s.ReviewRunID <= 1<<53-1 && s.ReplacesReviewRunID <= 1<<53-1 && s.ReplacesReviewRunID != s.ReviewRunID && s.RequestedBy != "" && s.RequestedAt != "" && s.AuthorizesApply != nil && !*s.AuthorizesApply
+}
+
+type FleetLifecycleApprovalChallenge struct {
+	SchemaVersion string `json:"schemaVersion"`
+	Binding       struct {
+		SchemaVersion string `json:"schemaVersion"`
+		OperationID   string `json:"operationId"`
+		TargetID      string `json:"targetId"`
+		Target        struct {
+			Provider        string `json:"provider"`
+			ProviderAccount string `json:"providerAccount"`
+			StateBackend    string `json:"stateBackend"`
+		} `json:"target"`
+		Action                string          `json:"action"`
+		SourceCommit          string          `json:"sourceCommit"`
+		PlanRunID             uint64          `json:"planRunId"`
+		VerificationAttemptID string          `json:"verificationAttemptId"`
+		Plan                  json.RawMessage `json:"plan"`
+	} `json:"binding"`
+	BindingJSON                    string `json:"bindingJson"`
+	BindingSHA256                  string `json:"bindingSha256"`
+	RequestedBy                    string `json:"requestedBy"`
+	RequestedAt                    string `json:"requestedAt"`
+	RequiresFreshStateVerification *bool  `json:"requiresFreshStateVerification"`
+	Approved                       *bool  `json:"approved"`
+	AuthorizesApply                *bool  `json:"authorizesApply"`
+}
+
+func lifecycleJSONEqual(left, right []byte) bool {
+	var a, b any
+	first := json.NewDecoder(strings.NewReader(string(left)))
+	first.UseNumber()
+	second := json.NewDecoder(strings.NewReader(string(right)))
+	second.UseNumber()
+	return first.Decode(&a) == nil && second.Decode(&b) == nil && reflect.DeepEqual(a, b)
+}
+
+func validLifecycleApprovalChallenge(c *FleetLifecycleApprovalChallenge, id string) bool {
+	if c == nil || c.SchemaVersion != "norn.fleet-lifecycle-approval-challenge/v1" || c.Binding.SchemaVersion != "norn.fleet-lifecycle-approval-binding/v1" || c.Binding.OperationID != id || c.Binding.TargetID == "" || c.Binding.Target.Provider == "" || c.Binding.Target.ProviderAccount == "" || c.Binding.Target.StateBackend == "" || c.Binding.Action == "" || c.Binding.SourceCommit == "" || c.Binding.PlanRunID < 1 || !validLifecycleAttemptID(c.Binding.VerificationAttemptID) || c.RequestedBy == "" || c.RequestedAt == "" || c.RequiresFreshStateVerification == nil || !*c.RequiresFreshStateVerification || c.Approved == nil || *c.Approved || c.AuthorizesApply == nil || *c.AuthorizesApply {
+		return false
+	}
+	digest := sha256.Sum256([]byte(c.BindingJSON))
+	if hex.EncodeToString(digest[:]) != c.BindingSHA256 {
+		return false
+	}
+	raw, err := json.Marshal(c.Binding)
+	if err != nil {
+		return false
+	}
+	return lifecycleJSONEqual(raw, []byte(c.BindingJSON))
+}
+
+type FleetExternalRemovalInspection struct {
+	Request struct {
+		SchemaVersion     string `json:"schemaVersion"`
+		OperationID       string `json:"operationId"`
+		TargetID          string `json:"targetId"`
+		AttemptID         string `json:"attemptId"`
+		ReplacesAttemptID string `json:"replacesAttemptId"`
+		WriterGeneration  int64  `json:"writerGeneration"`
+		RequestedBy       string `json:"requestedBy"`
+		RequestedAt       string `json:"requestedAt"`
+		AuthorizesRelease *bool  `json:"authorizesRelease"`
+	} `json:"request"`
+	Claim *struct {
+		SchemaVersion     string `json:"schemaVersion"`
+		OperationID       string `json:"operationId"`
+		AttemptID         string `json:"attemptId"`
+		ClaimedBy         string `json:"claimedBy"`
+		ClaimedAt         string `json:"claimedAt"`
+		AuthorizesRelease *bool  `json:"authorizesRelease"`
+	} `json:"claim,omitempty"`
+	Failure *struct {
+		OperationID       string `json:"operationId"`
+		AttemptID         string `json:"attemptId"`
+		Code              string `json:"code"`
+		ReportedBy        string `json:"reportedBy"`
+		RecordedAt        string `json:"recordedAt"`
+		AuthorizesRelease *bool  `json:"authorizesRelease"`
+	} `json:"failure,omitempty"`
+	Status            string `json:"status"`
+	AuthorizesRelease *bool  `json:"authorizesRelease"`
+}
+
+func validExternalRemovalInspection(v *FleetExternalRemovalInspection, id, target string) bool {
+	if v == nil || v.Request.SchemaVersion != "norn.external-removal-inspection-request/v1" || v.Request.OperationID != id || (target != "" && v.Request.TargetID != target) || v.Request.TargetID == "" || !validLifecycleAttemptID(v.Request.AttemptID) || (v.Request.ReplacesAttemptID != "" && !validLifecycleAttemptID(v.Request.ReplacesAttemptID)) || v.Request.WriterGeneration < 1 || v.Request.RequestedBy == "" || v.Request.RequestedAt == "" || v.Request.AuthorizesRelease == nil || *v.Request.AuthorizesRelease || v.AuthorizesRelease == nil || *v.AuthorizesRelease {
+		return false
+	}
+	if v.Status == "queued" {
+		return v.Claim == nil && v.Failure == nil
+	}
+	failed := v.Status == "inspection_failed" || v.Status == "publication_unconfirmed"
+	if failed != (v.Failure != nil) || (failed && (v.Failure.OperationID != id || v.Failure.AttemptID != v.Request.AttemptID || v.Failure.Code != v.Status || v.Failure.ReportedBy == "" || v.Failure.RecordedAt == "" || v.Failure.AuthorizesRelease == nil || *v.Failure.AuthorizesRelease)) {
+		return false
+	}
+	if v.Status != "inspection_unconfirmed" && v.Status != "observed" && !failed {
+		return false
+	}
+	return v.Claim != nil && v.Claim.SchemaVersion == "norn.external-removal-inspection-claim/v1" && v.Claim.OperationID == id && v.Claim.AttemptID == v.Request.AttemptID && v.Claim.ClaimedBy != "" && v.Claim.ClaimedAt != "" && v.Claim.AuthorizesRelease != nil && !*v.Claim.AuthorizesRelease
+}
+
+type FleetExternalRemovalInterruptionInspection struct {
+	Request struct {
+		SchemaVersion     string `json:"schemaVersion"`
+		OperationID       string `json:"operationId"`
+		TargetID          string `json:"targetId"`
+		AttemptID         string `json:"attemptId"`
+		ReplacesAttemptID string `json:"replacesAttemptId"`
+		WriterGeneration  int64  `json:"writerGeneration"`
+		RequestedBy       string `json:"requestedBy"`
+		RequestedAt       string `json:"requestedAt"`
+		AuthorizesRelease *bool  `json:"authorizesRelease"`
+	} `json:"request"`
+	Claim *struct {
+		SchemaVersion     string `json:"schemaVersion"`
+		OperationID       string `json:"operationId"`
+		AttemptID         string `json:"attemptId"`
+		ClaimedBy         string `json:"claimedBy"`
+		ClaimedAt         string `json:"claimedAt"`
+		AuthorizesRelease *bool  `json:"authorizesRelease"`
+	} `json:"claim,omitempty"`
+	Failure *struct {
+		OperationID       string `json:"operationId"`
+		AttemptID         string `json:"attemptId"`
+		Code              string `json:"code"`
+		ReportedBy        string `json:"reportedBy"`
+		RecordedAt        string `json:"recordedAt"`
+		AuthorizesRelease *bool  `json:"authorizesRelease"`
+	} `json:"failure,omitempty"`
+	Status            string `json:"status"`
+	AuthorizesRelease *bool  `json:"authorizesRelease"`
+}
+
+func validExternalRemovalInterruptionInspection(v *FleetExternalRemovalInterruptionInspection, id, target string) bool {
+	return validInterruptionInspection(v, id, target, "norn.external-removal-interruption-inspection-")
+}
+
+func validInterruptionInspection(v *FleetExternalRemovalInterruptionInspection, id, target, schema string) bool {
+	if v == nil || v.Request.SchemaVersion != schema+"request/v1" || v.Request.OperationID != id || (target != "" && v.Request.TargetID != target) || v.Request.TargetID == "" || !validLifecycleAttemptID(v.Request.AttemptID) || (v.Request.ReplacesAttemptID != "" && !validLifecycleAttemptID(v.Request.ReplacesAttemptID)) || v.Request.WriterGeneration < 1 || v.Request.RequestedBy == "" || v.Request.RequestedAt == "" || v.Request.AuthorizesRelease == nil || *v.Request.AuthorizesRelease || v.AuthorizesRelease == nil || *v.AuthorizesRelease {
+		return false
+	}
+	if v.Status == "queued" {
+		return v.Claim == nil && v.Failure == nil
+	}
+	failed := v.Status == "inspection_failed" || v.Status == "publication_unconfirmed"
+	if failed != (v.Failure != nil) || (failed && (v.Failure.OperationID != id || v.Failure.AttemptID != v.Request.AttemptID || v.Failure.Code != v.Status || v.Failure.ReportedBy == "" || v.Failure.RecordedAt == "" || v.Failure.AuthorizesRelease == nil || *v.Failure.AuthorizesRelease)) {
+		return false
+	}
+	if v.Status != "inspection_unconfirmed" && v.Status != "observed" && !failed {
+		return false
+	}
+	return v.Claim != nil && v.Claim.SchemaVersion == schema+"claim/v1" && v.Claim.OperationID == id && v.Claim.AttemptID == v.Request.AttemptID && v.Claim.ClaimedBy != "" && v.Claim.ClaimedAt != "" && v.Claim.AuthorizesRelease != nil && !*v.Claim.AuthorizesRelease
+}
+
+type FleetExternalRemovalInterruptionObservation struct {
+	SchemaVersion              string `json:"schemaVersion"`
+	OperationID                string `json:"operationId"`
+	TargetID                   string `json:"targetId"`
+	FenceGeneration            int64  `json:"fenceGeneration"`
+	AuthorityEpoch             int64  `json:"authorityEpoch"`
+	PlanDigest                 string `json:"planDigest"`
+	InspectedBy                string `json:"inspectedBy"`
+	RecordedAt                 string `json:"recordedAt"`
+	AuthorizesApply            *bool  `json:"authorizesApply"`
+	AuthorizesRetry            *bool  `json:"authorizesRetry"`
+	ReleasesFence              *bool  `json:"releasesFence"`
+	ProviderAbsenceEstablished *bool  `json:"providerAbsenceEstablished"`
+	ProtectedDestroyPerformed  *bool  `json:"protectedDestroyPerformed"`
+	Evidence                   struct {
+		AttemptID                 string `json:"attemptId"`
+		BindingSHA256             string `json:"bindingSha256"`
+		WriterGeneration          int64  `json:"writerGeneration"`
+		WriterHolder              string `json:"writerHolder"`
+		AuthorityStartObserved    *bool  `json:"authorityStartObserved"`
+		JournalStartObserved      *bool  `json:"journalStartObserved"`
+		AuthorityTerminalObserved *bool  `json:"authorityTerminalObserved"`
+		JournalCompletionObserved *bool  `json:"journalCompletionObserved"`
+		ObservationsConsistent    *bool  `json:"observationsConsistent"`
+		StateRelation             string `json:"stateRelation"`
+		ObservedStateSHA256       string `json:"observedStateSha256"`
+		ObservedBackendVersionID  string `json:"observedBackendVersionId"`
+		NextAction                string `json:"nextAction"`
+		TargetFenceHeld           *bool  `json:"targetFenceHeld"`
+		BackendFenceHeld          *bool  `json:"backendFenceHeld"`
+		ObservedAt                string `json:"observedAt"`
+	} `json:"evidence"`
+}
+
+type FleetLifecycleInterruptionObservation struct {
+	FleetExternalRemovalInterruptionObservation
+	WorkloadReadiness string `json:"workloadReadiness"`
+}
+
+type FleetLifecyclePlanSelection struct {
+	SchemaVersion   string `json:"schemaVersion"`
+	OperationID     string `json:"operationId"`
+	TargetID        string `json:"targetId"`
+	Action          string `json:"action"`
+	SourceCommit    string `json:"sourceCommit"`
+	PlanRunID       uint64 `json:"planRunId"`
+	RequestedBy     string `json:"requestedBy"`
+	RequestedAt     string `json:"requestedAt"`
+	AuthorizesApply *bool  `json:"authorizesApply"`
+}
+
+type FleetLifecyclePlanLaunch struct {
+	Request struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		OperationID     string `json:"operationId"`
+		TargetID        string `json:"targetId"`
+		Action          string `json:"action"`
+		SourceCommit    string `json:"sourceCommit"`
+		RequestedBy     string `json:"requestedBy"`
+		RequestedAt     string `json:"requestedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"request"`
+	Claim *struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		OperationID     string `json:"operationId"`
+		AttemptID       string `json:"attemptId"`
+		ClaimedBy       string `json:"claimedBy"`
+		ClaimedAt       string `json:"claimedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"claim,omitempty"`
+	Report *struct {
+		SchemaVersion         string `json:"schemaVersion"`
+		OperationID           string `json:"operationId"`
+		AttemptID             string `json:"attemptId"`
+		RunID                 uint64 `json:"runId"`
+		ReportedBy            string `json:"reportedBy"`
+		ReportedAt            string `json:"reportedAt"`
+		IndependentlyVerified *bool  `json:"independentlyVerified"`
+		AuthorizesApply       *bool  `json:"authorizesApply"`
+	} `json:"report,omitempty"`
+	Status          string `json:"status"`
+	AuthorizesApply *bool  `json:"authorizesApply"`
+}
+
+type FleetLifecycleTerminalDiagnostic struct {
+	SchemaVersion    string `json:"schemaVersion"`
+	OperationID      string `json:"operationId"`
+	TargetID         string `json:"targetId"`
+	AttemptID        string `json:"attemptId"`
+	BindingSHA256    string `json:"bindingSha256"`
+	WriterGeneration int64  `json:"writerGeneration"`
+	Code             string `json:"code"`
+	ReportedBy       string `json:"reportedBy"`
+	RecordedAt       string `json:"recordedAt"`
+	ReleasesFence    *bool  `json:"releasesFence"`
+	AuthorizesApply  *bool  `json:"authorizesApply"`
+}
+
+type FleetLifecycleExecutionReturned struct {
+	SchemaVersion     string `json:"schemaVersion"`
+	OperationID       string `json:"operationId"`
+	TargetID          string `json:"targetId"`
+	AttemptID         string `json:"attemptId"`
+	PlanDigest        string `json:"planDigest"`
+	BindingSHA256     string `json:"bindingSha256"`
+	WriterGeneration  int64  `json:"writerGeneration"`
+	ReportedBy        string `json:"reportedBy"`
+	RecordedAt        string `json:"recordedAt"`
+	ScopeVerified     *bool  `json:"scopeVerified"`
+	WorkloadReadiness string `json:"workloadReadiness"`
+	ReleasesFence     *bool  `json:"releasesFence"`
+	AuthorizesApply   *bool  `json:"authorizesApply"`
+}
+
+var lifecycleDispatchSHA = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var lifecycleCanonicalUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+type FleetExternalRemovalExecutionRequest struct {
+	SchemaVersion    string `json:"schemaVersion"`
+	OperationID      string `json:"operationId"`
+	TargetID         string `json:"targetId"`
+	PlanDigest       string `json:"planDigest"`
+	BindingSHA256    string `json:"bindingSha256"`
+	WriterGeneration int64  `json:"writerGeneration"`
+	WriterHolder     string `json:"writerHolder"`
+	RequestedBy      string `json:"requestedBy"`
+	RequestedAt      string `json:"requestedAt"`
+	AuthorizesApply  *bool  `json:"authorizesApply"`
+}
+type FleetExternalRemovalExecutionDispatch struct {
+	SchemaVersion     string `json:"schemaVersion"`
+	OperationID       string `json:"operationId"`
+	TargetID          string `json:"targetId"`
+	PlanDigest        string `json:"planDigest"`
+	BindingSHA256     string `json:"bindingSha256"`
+	WriterGeneration  int64  `json:"writerGeneration"`
+	WriterHolder      string `json:"writerHolder"`
+	DispatchID        string `json:"dispatchId"`
+	RecordedBy        string `json:"recordedBy"`
+	RecordedAt        string `json:"recordedAt"`
+	DeliveryConfirmed *bool  `json:"deliveryConfirmed"`
+	AuthorizesApply   *bool  `json:"authorizesApply"`
+}
+type FleetExternalRemovalExecutionWithdrawal struct {
+	SchemaVersion    string `json:"schemaVersion"`
+	OperationID      string `json:"operationId"`
+	TargetID         string `json:"targetId"`
+	PlanDigest       string `json:"planDigest"`
+	BindingSHA256    string `json:"bindingSha256"`
+	WriterGeneration int64  `json:"writerGeneration"`
+	WriterHolder     string `json:"writerHolder"`
+	WithdrawnBy      string `json:"withdrawnBy"`
+	WithdrawnAt      string `json:"withdrawnAt"`
+	AuthorizesApply  *bool  `json:"authorizesApply"`
+	ReleasesFence    *bool  `json:"releasesFence"`
+}
+type FleetExternalRemovalExecutionPreflight struct {
+	SchemaVersion    string `json:"schemaVersion"`
+	OperationID      string `json:"operationId"`
+	TargetID         string `json:"targetId"`
+	BindingSHA256    string `json:"bindingSha256"`
+	WriterGeneration int64  `json:"writerGeneration"`
+	Code             string `json:"code"`
+	ReportedBy       string `json:"reportedBy"`
+	RecordedAt       string `json:"recordedAt"`
+	AuthorizesApply  *bool  `json:"authorizesApply"`
+}
+
+type FleetLifecycleExecutionDispatch struct {
+	SchemaVersion     string `json:"schemaVersion"`
+	OperationID       string `json:"operationId"`
+	TargetID          string `json:"targetId"`
+	AttemptID         string `json:"attemptId"`
+	PlanDigest        string `json:"planDigest"`
+	BindingSHA256     string `json:"bindingSha256"`
+	WriterGeneration  int64  `json:"writerGeneration"`
+	RecordedBy        string `json:"recordedBy"`
+	RecordedAt        string `json:"recordedAt"`
+	DeliveryConfirmed *bool  `json:"deliveryConfirmed"`
+	AuthorizesApply   *bool  `json:"authorizesApply"`
+}
+
+type FleetLifecycleExecutionPreflight struct {
+	SchemaVersion   string  `json:"schemaVersion"`
+	OperationID     string  `json:"operationId"`
+	TargetID        string  `json:"targetId"`
+	ChallengeSHA256 string  `json:"challengeSha256"`
+	ReviewRunID     uint64  `json:"reviewRunId"`
+	Code            string  `json:"code"`
+	Detail          *string `json:"detail,omitempty"`
+	ReportedBy      string  `json:"reportedBy"`
+	RecordedAt      string  `json:"recordedAt"`
+	AuthorizesApply *bool   `json:"authorizesApply"`
+}
+
+type FleetLifecycleExecutionClaim struct {
+	SchemaVersion   string `json:"schemaVersion"`
+	OperationID     string `json:"operationId"`
+	AttemptID       string `json:"attemptId"`
+	ClaimedBy       string `json:"claimedBy"`
+	ClaimedAt       string `json:"claimedAt"`
+	AuthorizesApply *bool  `json:"authorizesApply"`
+}
+
+type FleetLifecycleExecutionRequest struct {
+	Request struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		OperationID     string `json:"operationId"`
+		TargetID        string `json:"targetId"`
+		Action          string `json:"action"`
+		PlanDigest      string `json:"planDigest"`
+		ChallengeSHA256 string `json:"challengeSha256"`
+		ReviewRunID     uint64 `json:"reviewRunId"`
+		RequestedBy     string `json:"requestedBy"`
+		RequestedAt     string `json:"requestedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"request"`
+	Claim        *FleetLifecycleExecutionClaim `json:"claim,omitempty"`
+	RetiredClaim *FleetLifecycleExecutionClaim `json:"retiredClaim,omitempty"`
+	Withdrawal   *struct {
+		SchemaVersion      string `json:"schemaVersion"`
+		OperationID        string `json:"operationId"`
+		TargetID           string `json:"targetId"`
+		ChallengeSHA256    string `json:"challengeSha256"`
+		ReviewRunID        uint64 `json:"reviewRunId"`
+		WithdrawnBy        string `json:"withdrawnBy"`
+		WithdrawnAt        string `json:"withdrawnAt"`
+		RetiredClaimSHA256 string `json:"retiredClaimSha256,omitempty"`
+		AuthorizesApply    *bool  `json:"authorizesApply"`
+	} `json:"withdrawal,omitempty"`
+	Status          string `json:"status"`
+	ReviewCurrent   *bool  `json:"reviewCurrent"`
+	AuthorizesApply *bool  `json:"authorizesApply"`
+}
+
+type FleetLifecyclePlanVerificationRetry struct {
+	SchemaVersion     string `json:"schemaVersion"`
+	OperationID       string `json:"operationId"`
+	PlanRunID         uint64 `json:"planRunId"`
+	Generation        uint64 `json:"generation"`
+	PreviousAttemptID string `json:"previousAttemptId"`
+	RequestedBy       string `json:"requestedBy"`
+	RequestedAt       string `json:"requestedAt"`
+	AuthorizesApply   *bool  `json:"authorizesApply"`
+}
+
+type FleetLifecyclePlanVerification struct {
+	Request struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		OperationID     string `json:"operationId"`
+		TargetID        string `json:"targetId"`
+		PlanRunID       uint64 `json:"planRunId"`
+		RequestedBy     string `json:"requestedBy"`
+		RequestedAt     string `json:"requestedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"request"`
+	Claim *struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		OperationID     string `json:"operationId"`
+		PlanRunID       uint64 `json:"planRunId"`
+		AttemptID       string `json:"attemptId"`
+		Generation      uint64 `json:"generation"`
+		ClaimedBy       string `json:"claimedBy"`
+		ClaimedAt       string `json:"claimedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"claim,omitempty"`
+	Retry        *FleetLifecyclePlanVerificationRetry `json:"retry,omitempty"`
+	ClaimedRetry *FleetLifecyclePlanVerificationRetry `json:"claimedRetry,omitempty"`
+	Diagnostic   *struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		OperationID     string `json:"operationId"`
+		PlanRunID       uint64 `json:"planRunId"`
+		AttemptID       string `json:"attemptId"`
+		Generation      uint64 `json:"generation"`
+		Code            string `json:"code"`
+		ReportedBy      string `json:"reportedBy"`
+		RecordedAt      string `json:"recordedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"diagnostic,omitempty"`
+	Status          string `json:"status"`
+	AuthorizesApply *bool  `json:"authorizesApply"`
+}
+
+func validPlanVerification(v *FleetLifecyclePlanVerification, id, target string, runID uint64) bool {
+	if v == nil || v.Request.SchemaVersion != "norn.fleet-lifecycle-plan-verification-request/v1" || v.Request.OperationID != id || (target != "" && v.Request.TargetID != target) || v.Request.PlanRunID != runID || v.Request.RequestedBy == "" || v.Request.RequestedAt == "" || v.Request.AuthorizesApply == nil || *v.Request.AuthorizesApply || v.AuthorizesApply == nil || *v.AuthorizesApply {
+		return false
+	}
+	if retry := v.ClaimedRetry; retry != nil {
+		if v.Claim == nil || v.Status == "queued" || v.Claim.Generation < 2 || retry.SchemaVersion != "norn.fleet-lifecycle-plan-verification-retry/v1" || retry.OperationID != id || retry.PlanRunID != runID || retry.Generation != v.Claim.Generation || retry.PreviousAttemptID == "" || retry.PreviousAttemptID == v.Claim.AttemptID || retry.RequestedBy == "" || retry.RequestedAt == "" || retry.AuthorizesApply == nil || *retry.AuthorizesApply {
+			return false
+		}
+	}
+	if diagnostic := v.Diagnostic; diagnostic != nil {
+		if v.Claim == nil || diagnostic.SchemaVersion != "norn.fleet-lifecycle-plan-verification-diagnostic/v1" || diagnostic.OperationID != id || diagnostic.PlanRunID != runID || diagnostic.AttemptID != v.Claim.AttemptID || diagnostic.Generation != v.Claim.Generation || (diagnostic.Code != "plan_checks_unqualified" && diagnostic.Code != "plan_state_review_required" && diagnostic.Code != "plan_inputs_changed") || diagnostic.ReportedBy != v.Claim.ClaimedBy || diagnostic.RecordedAt == "" || diagnostic.AuthorizesApply == nil || *diagnostic.AuthorizesApply || v.Status == "review_recorded" {
+			return false
+		}
+	}
+	if v.Status == "queued" {
+		return v.Claim == nil && v.Diagnostic == nil
+	}
+	if v.Status == "retry_queued" {
+		return v.Claim != nil && v.Claim.SchemaVersion == "norn.fleet-lifecycle-plan-verification-claim/v1" && v.Claim.OperationID == id && v.Claim.PlanRunID == runID && v.Claim.AttemptID != "" && v.Claim.Generation > 0 && v.Claim.ClaimedBy != "" && v.Claim.ClaimedAt != "" && v.Claim.AuthorizesApply != nil && !*v.Claim.AuthorizesApply && v.Retry != nil && v.Retry.SchemaVersion == "norn.fleet-lifecycle-plan-verification-retry/v1" && v.Retry.OperationID == id && v.Retry.PlanRunID == runID && v.Retry.Generation == v.Claim.Generation+1 && v.Retry.PreviousAttemptID == v.Claim.AttemptID && v.Retry.RequestedAt != "" && v.Retry.RequestedBy != "" && v.Retry.AuthorizesApply != nil && !*v.Retry.AuthorizesApply
+	}
+	return (v.Status == "dispatch_unconfirmed" || v.Status == "review_recorded") && v.Claim != nil && v.Claim.SchemaVersion == "norn.fleet-lifecycle-plan-verification-claim/v1" && v.Claim.OperationID == id && v.Claim.PlanRunID == runID && v.Claim.ClaimedBy != "" && v.Claim.ClaimedAt != "" && v.Claim.AuthorizesApply != nil && !*v.Claim.AuthorizesApply
+}
+
+type FleetLifecycleStage struct {
+	Request struct {
+		OperationID     string `json:"operationId"`
+		TargetID        string `json:"targetId"`
+		Stage           string `json:"stage"`
+		RequestedAt     string `json:"requestedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"request"`
+	Claim *struct {
+		OperationID     string `json:"operationId"`
+		Stage           string `json:"stage"`
+		ClaimedAt       string `json:"claimedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"claim,omitempty"`
+	Observation *struct {
+		OperationID     string `json:"operationId"`
+		Stage           string `json:"stage"`
+		Code            string `json:"code"`
+		RecordedAt      string `json:"recordedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"observation,omitempty"`
+	WaitObservation *struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		OperationID     string `json:"operationId"`
+		Stage           string `json:"stage"`
+		Code            string `json:"code"`
+		ReportedBy      string `json:"reportedBy"`
+		RecordedAt      string `json:"recordedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"waitObservation,omitempty"`
+	Progress *struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		OperationID     string `json:"operationId"`
+		Stage           string `json:"stage"`
+		ReportedBy      string `json:"reportedBy"`
+		RecordedAt      string `json:"recordedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"progress,omitempty"`
+	ProgressRecent  bool   `json:"progressRecent"`
+	Status          string `json:"status"`
+	AuthorizesApply *bool  `json:"authorizesApply"`
+}
+
+func validLifecycleStage(stage FleetLifecycleStage, id, target string) bool {
+	validStage := map[string]bool{"refresh-inputs": true, "plan": true, "reserve": true, "approval-request": true, "admit": true}
+	validStatus := map[string]bool{"queued": true, "dispatch_unconfirmed": true, "evidence_unconfirmed": true, "evidence_recorded": true}
+	if stage.Request.OperationID != id || (target != "" && stage.Request.TargetID != target) || !validStage[stage.Request.Stage] ||
+		stage.Request.RequestedAt == "" || stage.Request.AuthorizesApply == nil || *stage.Request.AuthorizesApply ||
+		stage.AuthorizesApply == nil || *stage.AuthorizesApply || !validStatus[stage.Status] {
+		return false
+	}
+	if stage.Claim != nil && (stage.Claim.OperationID != id || stage.Claim.Stage != stage.Request.Stage || stage.Claim.ClaimedAt == "" || stage.Claim.AuthorizesApply == nil || *stage.Claim.AuthorizesApply) {
+		return false
+	}
+	if observation := stage.Observation; observation != nil {
+		validCodes := map[string]bool{"broker_auth_rejected": true, "broker_credential_unavailable": true, "broker_transport_unconfirmed": true, "broker_response_unconfirmed": true, "refresh_inputs_reported": true}
+		if (observation.Code == "refresh_inputs_reported" && stage.Request.Stage != "refresh-inputs") || stage.Claim == nil || observation.OperationID != id || observation.Stage != stage.Request.Stage || !validCodes[observation.Code] || observation.RecordedAt == "" || observation.AuthorizesApply == nil || *observation.AuthorizesApply {
+			return false
+		}
+	}
+	if stage.Request.Stage == "refresh-inputs" && stage.Status == "evidence_recorded" && (stage.Observation == nil || stage.Observation.Code != "refresh_inputs_reported") {
+		return false
+	}
+	if progress := stage.Progress; progress != nil {
+		if stage.Request.Stage != "plan" || stage.Claim == nil || progress.SchemaVersion != "norn.external-removal-stage-progress/v1" || progress.OperationID != id || progress.Stage != "plan" || progress.ReportedBy == "" || progress.RecordedAt == "" || progress.AuthorizesApply == nil || *progress.AuthorizesApply {
+			return false
+		}
+	} else if stage.ProgressRecent {
+		return false
+	}
+	if wait := stage.WaitObservation; wait != nil {
+		if (stage.Request.Stage != "admit" && stage.Request.Stage != "refresh-inputs" && stage.Request.Stage != "plan") || wait.SchemaVersion != "norn.external-removal-stage-wait/v1" || wait.OperationID != id || wait.Stage != stage.Request.Stage || (wait.Code != "implementation_unavailable" && wait.Code != "implementation_unconfirmed" && !(stage.Request.Stage == "plan" && (wait.Code == "broker_auth_rejected" || wait.Code == "broker_credential_unavailable"))) || wait.ReportedBy == "" || wait.RecordedAt == "" || wait.AuthorizesApply == nil || *wait.AuthorizesApply {
+			return false
+		}
+	}
+	return true
+}
+
+func validLifecycleExecutionRequest(result FleetLifecycleOperation) bool {
+	if execution := result.ExecutionRequest; execution != nil {
+		req := execution.Request
+		if result.Plan == nil || result.ApprovalChallenge == nil || req.SchemaVersion != "norn.fleet-lifecycle-execution-request/v1" || req.OperationID != result.ID || req.TargetID != result.TargetID || req.Action != result.Action || req.PlanDigest != result.Plan.Digest || req.ChallengeSHA256 != result.ApprovalChallenge.BindingSHA256 || req.ReviewRunID == 0 || req.ReviewRunID > 1<<53-1 || req.RequestedBy == "" || req.RequestedAt == "" || req.AuthorizesApply == nil || *req.AuthorizesApply || execution.AuthorizesApply == nil || *execution.AuthorizesApply || execution.ReviewCurrent == nil {
+			return false
+		}
+		if execution.Status != "queued" && execution.Status != "dispatch_unconfirmed" && execution.Status != "review_superseded" && execution.Status != "withdrawn" {
+			return false
+		}
+		if execution.Status == "queued" && (!*execution.ReviewCurrent || execution.Claim != nil) || execution.Status == "review_superseded" && (*execution.ReviewCurrent || execution.Claim != nil) || execution.Status == "dispatch_unconfirmed" && execution.Claim == nil {
+			return false
+		}
+		if *execution.ReviewCurrent && (result.ApprovalReviewSelection == nil || result.ApprovalReviewSelection.ReviewRunID != req.ReviewRunID) {
+			return false
+		}
+		if claim := execution.Claim; claim != nil && (claim.SchemaVersion != "norn.fleet-lifecycle-execution-claim/v1" || claim.OperationID != result.ID || claim.AttemptID == "" || claim.ClaimedBy == "" || claim.ClaimedAt == "" || claim.AuthorizesApply == nil || *claim.AuthorizesApply) {
+			return false
+		}
+		if (execution.Status == "withdrawn") != (execution.Withdrawal != nil) {
+			return false
+		}
+		if v := execution.Withdrawal; v != nil && (execution.Claim != nil || result.EffectStart != nil || result.AdmissionObservation != nil || v.SchemaVersion != "norn.fleet-lifecycle-execution-withdrawal/v1" || v.OperationID != result.ID || v.TargetID != result.TargetID || v.ChallengeSHA256 != req.ChallengeSHA256 || v.ReviewRunID != req.ReviewRunID || v.WithdrawnBy == "" || v.WithdrawnAt == "" || v.AuthorizesApply == nil || *v.AuthorizesApply) {
+			return false
+		}
+		if retired := execution.RetiredClaim; retired != nil {
+			if execution.Withdrawal == nil || !lifecycleDispatchSHA.MatchString(execution.Withdrawal.RetiredClaimSHA256) || retired.SchemaVersion != "norn.fleet-lifecycle-execution-claim/v1" || retired.OperationID != result.ID || !validLifecycleAttemptID(retired.AttemptID) || retired.ClaimedBy == "" || retired.ClaimedAt == "" || retired.AuthorizesApply == nil || *retired.AuthorizesApply {
+				return false
+			}
+		} else if execution.Withdrawal != nil && execution.Withdrawal.RetiredClaimSHA256 != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// RetireLifecycleExecutionClaim requests a race-safe withdrawal before any
+// backend reservation. A failure after POST remains unconfirmed.
+func (c *Client) RetireLifecycleExecutionClaim(operation FleetLifecycleOperation) (*FleetLifecycleExecutionRequest, error) {
+	execution := operation.ExecutionRequest
+	if operation.ID == "" || execution == nil || execution.Status != "dispatch_unconfirmed" || execution.Claim == nil || !validLifecycleAttemptID(execution.Claim.AttemptID) || operation.ReservationObservation != nil || operation.AdmissionObservation != nil || operation.ExecutionDispatch != nil || operation.EffectStart != nil || !validLifecycleEvidence(operation) {
+		return nil, fmt.Errorf("%w: an exact claimed request with no recorded reservation is required", ErrLifecycleRequestNotSent)
+	}
+	expectedAttempt := execution.Claim.AttemptID
+	expectedClaim := *execution.Claim
+	expectedRequest := execution.Request
+	body, err := json.Marshal(map[string]string{"attemptId": expectedAttempt})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrLifecycleRequestNotSent, err)
+	}
+	var response FleetLifecycleExecutionRequest
+	if err = c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(operation.ID)+"/execution-request/retire-claim", string(body), &response); err != nil {
+		return nil, err
+	}
+	operation.ExecutionRequest = &response
+	actual := response.Request
+	retired := response.RetiredClaim
+	if response.Status != "withdrawn" || retired == nil || retired.AttemptID != expectedAttempt || retired.ClaimedBy != expectedClaim.ClaimedBy || retired.ClaimedAt != expectedClaim.ClaimedAt || actual.SchemaVersion != expectedRequest.SchemaVersion || actual.OperationID != expectedRequest.OperationID || actual.TargetID != expectedRequest.TargetID || actual.Action != expectedRequest.Action || actual.PlanDigest != expectedRequest.PlanDigest || actual.ChallengeSHA256 != expectedRequest.ChallengeSHA256 || actual.ReviewRunID != expectedRequest.ReviewRunID || actual.RequestedBy != expectedRequest.RequestedBy || actual.RequestedAt != expectedRequest.RequestedAt || !validLifecycleEvidence(operation) {
+		return nil, fmt.Errorf("claim retirement unconfirmed; reopen the operation")
+	}
+	return &response, nil
+}
+
+// WithdrawLifecycleExecution only withdraws an unclaimed request.
+func (c *Client) WithdrawLifecycleExecution(operation FleetLifecycleOperation) (*FleetLifecycleExecutionRequest, error) {
+	if operation.ID == "" || operation.ExecutionRequest == nil || (operation.ExecutionRequest.Status != "queued" && operation.ExecutionRequest.Status != "review_superseded" && operation.ExecutionRequest.Status != "withdrawn") || !validLifecycleEvidence(operation) {
+		return nil, fmt.Errorf("%w: an unclaimed execution request is required; reopen the operation", ErrLifecycleRequestNotSent)
+	}
+	var result FleetLifecycleExecutionRequest
+	expected := operation.ExecutionRequest.Request
+	if err := c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(operation.ID)+"/execution-request/withdraw", "", &result); err != nil {
+		return nil, err
+	}
+	operation.ExecutionRequest = &result
+	actual := result.Request
+	if result.Status != "withdrawn" || !validLifecycleEvidence(operation) || actual.SchemaVersion != expected.SchemaVersion || actual.OperationID != expected.OperationID || actual.TargetID != expected.TargetID || actual.Action != expected.Action || actual.PlanDigest != expected.PlanDigest || actual.ChallengeSHA256 != expected.ChallengeSHA256 || actual.ReviewRunID != expected.ReviewRunID || actual.RequestedBy != expected.RequestedBy || actual.RequestedAt != expected.RequestedAt {
+		return nil, fmt.Errorf("withdrawal unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+func validLifecycleEvidence(result FleetLifecycleOperation) bool {
+	if p := result.Progress; p != nil {
+		validCode, _ := regexp.MatchString(`^[a-z][a-z0-9_]{0,63}$`, p.Code)
+		if p.SchemaVersion != "norn.fleet-lifecycle-progress/v1" || !validCode || p.Message == "" || len(p.Message) > 512 || p.AuthorizesApply == nil || *p.AuthorizesApply || p.ReleasesFence == nil || *p.ReleasesFence {
+			return false
+		}
+	}
+	if v := result.ExternalRemovalExecutionWithdrawal; v != nil {
+		r := result.ExternalRemovalExecutionRequest
+		if r == nil || result.ExternalRemovalExecutionDispatch != nil || result.EffectStart != nil || v.SchemaVersion != "norn.external-removal-execution-withdrawal/v1" || v.OperationID != r.OperationID || v.TargetID != r.TargetID || v.PlanDigest != r.PlanDigest || v.BindingSHA256 != r.BindingSHA256 || v.WriterGeneration != r.WriterGeneration || v.WriterHolder != r.WriterHolder || v.WithdrawnBy == "" || v.WithdrawnAt == "" || v.AuthorizesApply == nil || *v.AuthorizesApply || v.ReleasesFence == nil || *v.ReleasesFence {
+			return false
+		}
+	}
+	if result.Plan != nil && result.Plan.TeardownOverlaySHA256 != "" && (result.Action != "teardown" || !lifecycleDispatchSHA.MatchString(result.Plan.TeardownOverlaySHA256)) {
+		return false
+	}
+	if result.Plan != nil && result.Plan.SourceManifestSHA256 != "" && !lifecycleDispatchSHA.MatchString(result.Plan.SourceManifestSHA256) {
+		return false
+	}
+	if req := result.ExternalRemovalExecutionRequest; req != nil {
+		if result.Action != "reconcile_external_removal" || result.Plan == nil || result.AdmissionObservation == nil || req.SchemaVersion != "norn.external-removal-execution-request/v1" || req.OperationID != result.ID || req.TargetID != result.TargetID || req.PlanDigest != result.Plan.Digest || !lifecycleDispatchSHA.MatchString(req.BindingSHA256) || req.WriterGeneration != result.AdmissionObservation.WriterGeneration || !lifecycleCanonicalUUID.MatchString(req.WriterHolder) || req.RequestedBy == "" || req.RequestedAt == "" || req.AuthorizesApply == nil || *req.AuthorizesApply {
+			return false
+		}
+	}
+	if d := result.ExternalRemovalExecutionDispatch; d != nil {
+		req := result.ExternalRemovalExecutionRequest
+		if req == nil || d.SchemaVersion != "norn.external-removal-execution-dispatch/v1" || d.OperationID != req.OperationID || d.TargetID != req.TargetID || d.PlanDigest != req.PlanDigest || d.BindingSHA256 != req.BindingSHA256 || d.WriterGeneration != req.WriterGeneration || d.WriterHolder != req.WriterHolder || !lifecycleCanonicalUUID.MatchString(d.DispatchID) || d.RecordedBy == "" || d.RecordedAt == "" || d.DeliveryConfirmed == nil || *d.DeliveryConfirmed || d.AuthorizesApply == nil || *d.AuthorizesApply {
+			return false
+		}
+	}
+	if p := result.ExternalRemovalExecutionPreflight; p != nil {
+		req := result.ExternalRemovalExecutionRequest
+		codes := map[string]bool{"authority_unconfirmed": true, "admission_expired": true, "containment_unavailable": true, "containment_unconfirmed": true, "executor_unavailable": true, "executor_not_ready": true}
+		if req == nil || p.SchemaVersion != "norn.external-removal-execution-preflight/v1" || p.OperationID != req.OperationID || p.TargetID != req.TargetID || p.BindingSHA256 != req.BindingSHA256 || p.WriterGeneration != req.WriterGeneration || !codes[p.Code] || p.ReportedBy == "" || p.RecordedAt == "" || p.AuthorizesApply == nil || *p.AuthorizesApply {
+			return false
+		}
+	}
+	if d := result.TerminalDiagnostic; d != nil {
+		r := result.ExecutionReturned
+		if r == nil || d.SchemaVersion != "norn.fleet-lifecycle-terminal-diagnostic/v1" || d.OperationID != result.ID || d.TargetID != result.TargetID || d.AttemptID != r.AttemptID || d.BindingSHA256 != r.BindingSHA256 || d.WriterGeneration != r.WriterGeneration || d.Code != "verification_unconfirmed" || d.ReportedBy == "" || d.RecordedAt == "" || d.ReleasesFence == nil || *d.ReleasesFence || d.AuthorizesApply == nil || *d.AuthorizesApply {
+			return false
+		}
+	}
+
+	if r := result.ExecutionReturned; r != nil {
+		d := result.ExecutionDispatch
+		if d == nil || r.SchemaVersion != "norn.fleet-lifecycle-execution-returned/v1" || r.OperationID != result.ID || r.TargetID != result.TargetID || r.AttemptID != d.AttemptID || r.PlanDigest != d.PlanDigest || r.BindingSHA256 != d.BindingSHA256 || r.WriterGeneration != d.WriterGeneration || r.ReportedBy != d.RecordedBy || r.RecordedAt == "" || r.ScopeVerified == nil || *r.ScopeVerified || r.WorkloadReadiness != "not_checked" || r.ReleasesFence == nil || *r.ReleasesFence || r.AuthorizesApply == nil || *r.AuthorizesApply {
+			return false
+		}
+	}
+
+	if d := result.ExecutionDispatch; d != nil {
+		req := result.ExecutionRequest
+		if req == nil || req.Claim == nil || d.SchemaVersion != "norn.fleet-lifecycle-execution-dispatch/v1" || d.OperationID != result.ID || d.TargetID != result.TargetID || d.AttemptID != req.Claim.AttemptID || d.RecordedBy != req.Claim.ClaimedBy || d.PlanDigest != req.Request.PlanDigest || len(d.BindingSHA256) != 64 || !lifecycleDispatchSHA.MatchString(d.BindingSHA256) || d.WriterGeneration < 1 || d.RecordedAt == "" || d.DeliveryConfirmed == nil || *d.DeliveryConfirmed || d.AuthorizesApply == nil || *d.AuthorizesApply {
+			return false
+		}
+	}
+
+	if p := result.ExecutionPreflight; p != nil {
+		req := result.ExecutionRequest
+		codes := map[string]bool{"review_unconfirmed": true, "broker_unavailable": true, "containment_unavailable": true, "containment_unconfirmed": true, "isolation_unconfirmed": true, "protected_scope_unconfirmed": true, "executor_unavailable": true, "executor_not_ready": true, "source_unconfirmed": true, "state_unconfirmed": true, "authority_changed": true}
+		if req == nil || p.SchemaVersion != "norn.fleet-lifecycle-execution-preflight/v1" || p.OperationID != result.ID || p.TargetID != result.TargetID || p.ChallengeSHA256 != req.Request.ChallengeSHA256 || p.ReviewRunID != req.Request.ReviewRunID || !codes[p.Code] || (p.Detail != nil && !((p.Code == "isolation_unconfirmed" && (*p.Detail == "containment_unavailable" || *p.Detail == "containment_unconfirmed")) || (p.Code == "protected_scope_unconfirmed" && (*p.Detail == "load_balancer_vpc_unknown" || *p.Detail == "load_balancer_vpc_protected")))) || p.ReportedBy == "" || p.RecordedAt == "" || p.AuthorizesApply == nil || *p.AuthorizesApply {
+			return false
+		}
+	}
+	if !validLifecycleExecutionRequest(result) {
+		return false
+	}
+	if launch := result.PlanLaunch; launch != nil {
+		req := launch.Request
+		if req.SchemaVersion != "norn.fleet-lifecycle-plan-launch-request/v1" || req.OperationID != result.ID || req.TargetID != result.TargetID || req.Action != result.Action || req.SourceCommit != result.SourceCommit || req.RequestedBy == "" || req.RequestedAt == "" || req.AuthorizesApply == nil || *req.AuthorizesApply || launch.AuthorizesApply == nil || *launch.AuthorizesApply {
+			return false
+		}
+		if launch.Status != "queued" && launch.Status != "dispatch_unconfirmed" && launch.Status != "dispatch_reported" && launch.Status != "run_selected" {
+			return false
+		}
+		if launch.Status == "queued" && (launch.Claim != nil || launch.Report != nil) || launch.Status == "dispatch_unconfirmed" && (launch.Claim == nil || launch.Report != nil) || launch.Status == "dispatch_reported" && launch.Report == nil || launch.Status == "run_selected" && result.PlanSelection == nil {
+			return false
+		}
+		if claim := launch.Claim; claim != nil {
+			if claim.SchemaVersion != "norn.fleet-lifecycle-plan-launch-claim/v1" || claim.OperationID != result.ID || claim.AttemptID == "" || claim.ClaimedBy == "" || claim.ClaimedAt == "" || claim.AuthorizesApply == nil || *claim.AuthorizesApply {
+				return false
+			}
+		}
+		if report := launch.Report; report != nil {
+			if launch.Claim == nil || report.SchemaVersion != "norn.fleet-lifecycle-plan-launch-report/v1" || report.OperationID != result.ID || report.AttemptID != launch.Claim.AttemptID || report.ReportedBy != launch.Claim.ClaimedBy || report.ReportedAt == "" || report.RunID == 0 || report.RunID > 1<<53-1 || report.IndependentlyVerified == nil || *report.IndependentlyVerified || report.AuthorizesApply == nil || *report.AuthorizesApply {
+				return false
+			}
+		}
+	}
+	if selection := result.PlanSelection; selection != nil {
+		if selection.SchemaVersion != "norn.fleet-lifecycle-plan-selection/v1" || selection.OperationID != result.ID || selection.TargetID != result.TargetID || selection.Action != result.Action || selection.SourceCommit != result.SourceCommit || selection.PlanRunID == 0 || selection.PlanRunID > 1<<53-1 || selection.RequestedBy == "" || selection.RequestedAt == "" || selection.AuthorizesApply == nil || *selection.AuthorizesApply {
+			return false
+		}
+	}
+	if result.PlanVerification != nil && (result.PlanSelection == nil || !validPlanVerification(result.PlanVerification, result.ID, result.TargetID, result.PlanSelection.PlanRunID) || (result.PlanVerification.Status == "review_recorded" && result.LifecyclePlanReview == nil)) {
+		return false
+	}
+	if result.Plan != nil && result.Plan.State.Absent {
+		s := result.Plan.State
+		if result.Action != "install" || s.Lineage != "" || s.Serial != 0 || s.BackendVersion != "" || s.SnapshotSHA256 != "" {
+			return false
+		}
+	}
+	if review := result.LifecyclePlanReview; review != nil {
+		if verification := result.PlanVerification; verification != nil && (verification.Status != "review_recorded" || verification.Claim == nil || ((verification.Claim.AttemptID != "" || review.VerificationAttemptID != "") && verification.Claim.AttemptID != review.VerificationAttemptID)) {
+			return false
+		}
+		if result.Plan == nil || result.PlanSelection == nil || review.PlanRunID != result.PlanSelection.PlanRunID || result.Action == "reconcile_external_removal" || review.SchemaVersion != "norn.fleet-lifecycle-plan-review/v1" || review.ReviewSHA256 != result.Plan.ResourceReviewSHA256 || review.Action != result.Action || review.Resources == nil || review.Outputs == nil || review.DatabaseAddresses == nil {
+			return false
+		}
+		unknown := false
+		databases := []string{}
+		for _, r := range review.Resources {
+			if r.Address == "" || r.Type == "" {
+				return false
+			}
+			fields := map[string]map[string]bool{
+				"digitalocean_droplet":          {"backups": true, "image": true, "ipv6": true, "monitoring": true, "name": true, "region": true, "size": true},
+				"digitalocean_database_cluster": {"engine": true, "name": true, "node_count": true, "region": true, "size": true, "version": true},
+				"digitalocean_loadbalancer":     {"algorithm": true, "name": true, "region": true, "size_unit": true},
+			}
+			if len(r.TopologyDetails) > 16 {
+				return false
+			}
+			priorField := ""
+			for _, d := range r.TopologyDetails {
+				if !fields[r.Type][d.Field] || (priorField != "" && priorField >= d.Field) || !lifecycleReviewScalar(d.BeforeJSON) || (d.AfterUnknown && d.AfterJSON != "") || (!d.AfterUnknown && !lifecycleReviewScalar(d.AfterJSON)) {
+					return false
+				}
+				priorField = d.Field
+			}
+			switch r.Change {
+			case "unknown":
+				unknown = true
+			case "create", "update", "delete", "replace":
+			default:
+				return false
+			}
+			if result.Action == "refresh" && r.Change != "unknown" {
+				return false
+			}
+			if result.Action == "install" && (r.Change == "delete" || r.Change == "replace") {
+				return false
+			}
+			if result.Action == "teardown" && r.Change != "delete" && r.Change != "unknown" {
+				return false
+			}
+			if r.Type == "digitalocean_database_cluster" || r.Type == "digitalocean_database_db" || r.Type == "digitalocean_database_firewall" {
+				databases = append(databases, r.Address)
+			}
+		}
+		if len(databases) != len(review.DatabaseAddresses) {
+			return false
+		}
+		for i := range databases {
+			if databases[i] != review.DatabaseAddresses[i] {
+				return false
+			}
+		}
+		for _, o := range review.Outputs {
+			if o.AfterUnknown {
+				unknown = true
+			}
+		}
+		outcome := "changes"
+		if unknown {
+			outcome = "unknown"
+		} else if len(review.Resources) == 0 && len(review.Outputs) == 0 {
+			outcome = "no_changes"
+		}
+		if review.Outcome != outcome {
+			return false
+		}
+		for _, o := range review.Outputs {
+			if o.Name == "" || o.Sensitive == nil || (*o.Sensitive && (o.BeforeJSON != "" || o.AfterJSON != "")) || (!*o.Sensitive && (!json.Valid([]byte(o.BeforeJSON)) || (o.AfterUnknown && o.AfterJSON != "") || (!o.AfterUnknown && !json.Valid([]byte(o.AfterJSON))))) {
+				return false
+			}
+		}
+	}
+	for _, stage := range result.StageRequests {
+		if !validLifecycleStage(stage, result.ID, result.TargetID) {
+			return false
+		}
+	}
+	start, terminal, backend := result.EffectStart, result.TerminalObservation, result.BackendObservation
+	if terminal != nil && (terminal.PostVersion != nil || terminal.FirstProviderZeroSHA256 != "" || terminal.SecondProviderZeroSHA256 != "") {
+		if terminal.PostVersion == nil || *terminal.PostVersion < 1 || !lifecycleDispatchSHA.MatchString(terminal.FirstProviderZeroSHA256) || !lifecycleDispatchSHA.MatchString(terminal.SecondProviderZeroSHA256) || terminal.FirstProviderZeroSHA256 == terminal.SecondProviderZeroSHA256 {
+			return false
+		}
+	}
+	if terminal != nil && terminal.ContractReport != nil {
+		r := terminal.ContractReport
+		if result.ApprovalRequest == nil || r.Status != "reported_passed" || !lifecycleDispatchSHA.MatchString(r.PlanJSONSHA256) || r.PlanJSONSHA256 != result.ApprovalRequest.Binding.PlanJSONSHA256 || !lifecycleDispatchSHA.MatchString(r.PostStateSHA256) || r.PostStateSHA256 != terminal.PostStateSHA256 || r.InstanceCount < 1 || r.InstanceCount > 256 {
+			return false
+		}
+	}
+	if review := result.PlanReview; review != nil {
+		if result.Plan == nil || result.Action != "reconcile_external_removal" || review.SchemaVersion != "norn.external-removal-plan-review/v1" || review.ReviewSHA256 != result.Plan.ResourceReviewSHA256 || len(review.Resources) == 0 || review.Outputs == nil || review.DatabaseAddresses == nil {
+			return false
+		}
+		for _, r := range review.Resources {
+			if r.Address == "" || r.Type == "" || r.ID == "" || r.Change != "state_forget_external_absence" {
+				return false
+			}
+		}
+		databases := make([]string, 0)
+		for _, r := range review.Resources {
+			if r.Type == "digitalocean_database_cluster" || r.Type == "digitalocean_database_db" || r.Type == "digitalocean_database_firewall" {
+				databases = append(databases, r.Address)
+			}
+		}
+		if len(databases) != len(review.DatabaseAddresses) {
+			return false
+		}
+		for i := range databases {
+			if databases[i] != review.DatabaseAddresses[i] {
+				return false
+			}
+		}
+		for _, o := range review.Outputs {
+			if o.Name == "" || o.Sensitive == nil || (*o.Sensitive && (o.BeforeJSON != "" || o.AfterJSON != "")) || (!*o.Sensitive && (!json.Valid([]byte(o.BeforeJSON)) || !json.Valid([]byte(o.AfterJSON)))) {
+				return false
+			}
+		}
+	}
+	if reservation := result.ReservationObservation; reservation != nil {
+		if result.Plan == nil || reservation.AuthorizesApply == nil || *reservation.AuthorizesApply {
+			return false
+		}
+		switch reservation.Status {
+		case "held":
+			if reservation.ObservedAt == "" || reservation.FenceGeneration < 1 || reservation.AuthorityEpoch < 1 {
+				return false
+			}
+		case "unconfirmed":
+		default:
+			return false
+		}
+	}
+	if request := result.ApprovalRequest; request != nil {
+		if result.Plan == nil || result.PlanReview == nil || request.SchemaVersion != "norn.external-removal-approval-request/v1" ||
+			request.OperationID != result.ID || request.Binding.OperationID != result.ID || request.Binding.TargetID != result.TargetID ||
+			request.Binding.PlanBinarySHA256 != result.Plan.Digest || request.Binding.HostID == "" || request.Binding.InvocationID == "" ||
+			(request.Binding.SpacesWriterKeySHA256 != "" && (len(request.Binding.SpacesWriterKeySHA256) != 64 || strings.Trim(request.Binding.SpacesWriterKeySHA256, "0123456789abcdef") != "")) ||
+			(request.Binding.SourceManifestSHA256 != "" && !lifecycleDispatchSHA.MatchString(request.Binding.SourceManifestSHA256)) ||
+			len(request.ApprovalBindingSHA256) != 64 || strings.Trim(request.ApprovalBindingSHA256, "0123456789abcdef") != "" ||
+			request.RecordedAt == "" || request.AuthorizesApply == nil || *request.AuthorizesApply || request.RequiresFreshVerification == nil || !*request.RequiresFreshVerification {
+			return false
+		}
+	}
+	if admission := result.AdmissionObservation; admission != nil {
+		if ((result.Action == "reconcile_external_removal" && result.ApprovalRequest == nil) || (result.Action != "reconcile_external_removal" && result.ApprovalReview == nil)) || admission.RecordedAt == "" || admission.JournalAdmittedAt == "" || admission.JournalExpiresAt == "" || admission.ObservedAt == "" ||
+			admission.WriterGeneration < 1 || admission.BackendFenceHeldAtObservation == nil || admission.Expired == nil || admission.AuthorizesApply == nil || *admission.AuthorizesApply {
+			return false
+		}
+	}
+	if approval := result.ApprovalObservation; approval != nil {
+		prefix := "https://github.com/antiartificial/norn-fleet/actions/runs/"
+		run := strings.TrimPrefix(approval.GitHubRunURL, prefix)
+		if result.PlanReview == nil || approval.RecordedAt == "" || approval.ExpiresAt == "" || approval.OwnerApprovalSHA256 == "" || approval.GitHubReviewSHA256 == "" || approval.Expired == nil || approval.AuthorizesApply == nil || *approval.AuthorizesApply || run == approval.GitHubRunURL || run == "" || run[0] == '0' {
+			return false
+		}
+		for _, c := range run {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+	}
+	if backend != nil && (terminal == nil || backend.RecordedAt == "" || backend.JournalCompletedAt == "" || backend.WriterGeneration < 1 || backend.BackendFenceHeldAtObservation == nil || !*backend.BackendFenceHeldAtObservation || backend.ReceiptReleasesFence == nil || *backend.ReceiptReleasesFence) {
+		return false
+	}
+	if challenge := result.ApprovalChallenge; challenge != nil {
+		if !validLifecycleApprovalChallenge(challenge, result.ID) || result.Plan == nil || result.PlanSelection == nil || result.PlanVerification == nil || result.PlanVerification.Claim == nil || result.PlanVerification.Status != "review_recorded" || challenge.Binding.TargetID != result.TargetID || challenge.Binding.Action != result.Action || challenge.Binding.SourceCommit != result.SourceCommit || challenge.Binding.PlanRunID != result.PlanSelection.PlanRunID || challenge.Binding.VerificationAttemptID != result.PlanVerification.Claim.AttemptID || challenge.Binding.Target.ProviderAccount != result.Plan.Account {
+			return false
+		}
+		raw, err := json.Marshal(result.Plan)
+		if err != nil {
+			return false
+		}
+		if !lifecycleJSONEqual(raw, challenge.Binding.Plan) {
+			return false
+		}
+		if result.LifecyclePlanReview == nil {
+			return false
+		}
+		for _, resource := range result.LifecyclePlanReview.Resources {
+			if resource.Change == "unknown" {
+				return false
+			}
+		}
+	}
+	if selection := result.ApprovalReviewSelection; selection != nil {
+		if result.ApprovalChallenge == nil || !validLifecycleApprovalReviewSelection(selection, result.ID, result.ApprovalChallenge.BindingSHA256) || selection.TargetID != result.TargetID {
+			return false
+		}
+	}
+	if review := result.ApprovalReview; review != nil {
+		selection := result.ApprovalReviewSelection
+		if selection == nil || review.ChallengeSHA256 != selection.ChallengeSHA256 || review.ReviewRunID != selection.ReviewRunID || review.GitHubRunURL != fmt.Sprintf("https://github.com/antiartificial/norn-fleet/actions/runs/%d", selection.ReviewRunID) || review.ObservedAt == "" || review.RecordedAt == "" || review.RequiresFreshStateVerification == nil || !*review.RequiresFreshStateVerification || review.AuthorizesApply == nil || *review.AuthorizesApply {
+			return false
+		}
+	}
+	if v := result.LifecycleInterruptionInspection; v != nil {
+		if result.Action == "reconcile_external_removal" || result.AdmissionObservation == nil || !validInterruptionInspection(v, result.ID, result.TargetID, "norn.reviewed-lifecycle-interruption-inspection-") || v.Request.WriterGeneration != result.AdmissionObservation.WriterGeneration || (v.Status == "observed") != (result.LifecycleInterruptionObservation != nil) {
+			return false
+		}
+	} else if result.LifecycleInterruptionObservation != nil {
+		return false
+	}
+	if o := result.LifecycleInterruptionObservation; o != nil {
+		v, e := result.LifecycleInterruptionInspection, o.Evidence
+		if result.Plan == nil || o.SchemaVersion != "norn.reviewed-lifecycle-interruption-observation/v1" || o.OperationID != result.ID || o.TargetID != result.TargetID || o.PlanDigest != result.Plan.Digest || o.FenceGeneration < 1 || o.AuthorityEpoch < 1 || v.Claim == nil || o.InspectedBy != v.Claim.ClaimedBy || o.RecordedAt == "" || o.AuthorizesApply == nil || *o.AuthorizesApply || o.AuthorizesRetry == nil || *o.AuthorizesRetry || o.ReleasesFence == nil || *o.ReleasesFence || o.WorkloadReadiness != "not_checked" || e.AttemptID != v.Request.AttemptID || e.WriterGeneration != v.Request.WriterGeneration || !lifecycleDispatchSHA.MatchString(e.BindingSHA256) || e.WriterHolder == "" || e.ObservedAt == "" || e.AuthorityStartObserved == nil || e.JournalStartObserved == nil || e.AuthorityTerminalObserved == nil || e.JournalCompletionObserved == nil || e.ObservationsConsistent == nil || e.TargetFenceHeld == nil || !*e.TargetFenceHeld || e.BackendFenceHeld == nil || !*e.BackendFenceHeld {
+			return false
+		}
+		if (e.ObservedStateSHA256 == "") != (e.ObservedBackendVersionID == "") || (e.ObservedStateSHA256 != "" && !lifecycleDispatchSHA.MatchString(e.ObservedStateSHA256)) || !map[string]bool{"matches_authority_terminal": true, "matches_reviewed_state": true, "same_bytes_different_version": true, "different_state": true, "state_absent": true}[e.StateRelation] || !map[string]bool{"inspect_unconfirmed_start": true, "inspect_interrupted_effect": true, "inspect_terminal_and_journal": true, "investigate_conflicting_records": true, "investigate_current_state": true, "review_held_fence_recovery": true}[e.NextAction] {
+			return false
+		}
+	}
+	if v := result.InterruptionInspection; v != nil {
+		if result.Action != "reconcile_external_removal" || result.AdmissionObservation == nil || !validExternalRemovalInterruptionInspection(v, result.ID, result.TargetID) || v.Request.WriterGeneration != result.AdmissionObservation.WriterGeneration || (v.Status == "observed") != (result.InterruptionObservation != nil) {
+			return false
+		}
+	} else if result.InterruptionObservation != nil {
+		return false
+	}
+	if o := result.InterruptionObservation; o != nil {
+		v := result.InterruptionInspection
+		e := o.Evidence
+		if result.Plan == nil || o.SchemaVersion != "norn.external-removal-interruption-observation/v1" || o.OperationID != result.ID || o.TargetID != result.TargetID || o.PlanDigest != result.Plan.Digest || o.FenceGeneration < 1 || o.AuthorityEpoch < 1 || v.Claim == nil || o.InspectedBy != v.Claim.ClaimedBy || o.RecordedAt == "" || o.AuthorizesApply == nil || *o.AuthorizesApply || o.AuthorizesRetry == nil || *o.AuthorizesRetry || o.ReleasesFence == nil || *o.ReleasesFence || o.ProviderAbsenceEstablished == nil || *o.ProviderAbsenceEstablished || o.ProtectedDestroyPerformed == nil || *o.ProtectedDestroyPerformed || e.AttemptID != v.Request.AttemptID || e.WriterGeneration != v.Request.WriterGeneration || len(e.BindingSHA256) != 64 || strings.Trim(e.BindingSHA256, "0123456789abcdef") != "" || len(e.ObservedStateSHA256) != 64 || strings.Trim(e.ObservedStateSHA256, "0123456789abcdef") != "" || e.WriterHolder == "" || e.ObservedBackendVersionID == "" || e.ObservedAt == "" || e.AuthorityStartObserved == nil || e.JournalStartObserved == nil || e.AuthorityTerminalObserved == nil || e.JournalCompletionObserved == nil || e.ObservationsConsistent == nil || e.TargetFenceHeld == nil || !*e.TargetFenceHeld || e.BackendFenceHeld == nil || !*e.BackendFenceHeld {
+			return false
+		}
+		if !map[string]bool{"matches_authority_terminal": true, "matches_reviewed_state": true, "same_bytes_different_version": true, "different_state": true}[e.StateRelation] || !map[string]bool{"inspect_unconfirmed_start": true, "inspect_interrupted_effect": true, "inspect_terminal_and_journal": true, "investigate_conflicting_records": true, "investigate_current_state": true, "review_held_fence_recovery": true}[e.NextAction] {
+			return false
+		}
+	}
+	if inspection := result.Inspection; inspection != nil {
+		if backend == nil || !validExternalRemovalInspection(inspection, result.ID, result.TargetID) || inspection.Request.WriterGeneration != backend.WriterGeneration || (inspection.Status == "observed" && (result.ReleasePreflightObservation == nil || result.ReleasePreflightObservation.AttemptID != inspection.Request.AttemptID)) {
+			return false
+		}
+	}
+	if p := result.ReleasePreflightObservation; p != nil {
+		if (p.VisibleWritableKeyCount != nil && (*p.VisibleWritableKeyCount < 0 || *p.VisibleWritableKeyCount > 20000)) || backend == nil || !validLifecycleAttemptID(p.AttemptID) || p.ObservedAt == "" || p.RecordedAt == "" || p.WriterGeneration != backend.WriterGeneration ||
+			p.ExecutorIsolatedAtObservation == nil || !*p.ExecutorIsolatedAtObservation || p.WriterKeyAbsentAtObservation == nil || !*p.WriterKeyAbsentAtObservation ||
+			p.NativeLockAbsentAtObservation == nil || !*p.NativeLockAbsentAtObservation || p.BackendFenceHeldAtObservation == nil || !*p.BackendFenceHeldAtObservation ||
+			p.TargetFenceHeldAtObservation == nil || !*p.TargetFenceHeldAtObservation || p.CredentialsRevoked == nil || *p.CredentialsRevoked || p.AuthorizesRelease == nil || *p.AuthorizesRelease {
+			return false
+		}
+	}
+	if p := result.HandoffObservation; p != nil {
+		if backend == nil || !validLifecycleAttemptID(p.InspectionAttemptID) || !validLifecycleAttemptID(p.HandoffAttemptID) ||
+			!lifecycleDispatchSHA.MatchString(p.HandoffIntentSHA256) || p.ObservedAt == "" || p.RecordedAt == "" || p.WriterGeneration != backend.WriterGeneration ||
+			p.BackendFenceHeldAtObservation == nil || !*p.BackendFenceHeldAtObservation || p.AuthorizesRelease == nil || *p.AuthorizesRelease || p.AuthorizesApply == nil || *p.AuthorizesApply {
+			return false
+		}
+	}
+	if start == nil {
+		return terminal == nil && result.ScopedTerminalObservation == nil
+	}
+	if start.RecordedAt == "" || start.FenceGeneration < 1 || start.AuthorityEpoch < 1 {
+		return false
+	}
+	switch start.Status {
+	case "outcome_unknown":
+		return terminal == nil && result.ScopedTerminalObservation == nil
+	case "scope_verified":
+		scoped := result.ScopedTerminalObservation
+		return result.Action != "reconcile_external_removal" && result.ApprovalReview != nil && result.AdmissionObservation != nil && terminal == nil && scoped != nil && scoped.RecordedAt != "" && scoped.PostLineage != "" && scoped.PostBackendVersionID != "" && scoped.PostStateSHA256 != "" && scoped.TerminalEvidenceSHA256 != "" && scoped.WorkloadReadiness == "not_checked" && scoped.ReleasesFence != nil && !*scoped.ReleasesFence
+	case "poststate_verified":
+		return result.ScopedTerminalObservation == nil && terminal != nil && terminal.RecordedAt != "" && terminal.PostLineage != "" && terminal.PostBackendVersionID != "" && terminal.PostStateSHA256 != "" && terminal.TerminalEvidenceSHA256 != "" && terminal.ReceiptReleasesFence != nil && !*terminal.ReceiptReleasesFence && terminal.ProtectedDestroyPerformed != nil && !*terminal.ProtectedDestroyPerformed
+	default:
+		return false
+	}
+}
+
+func lifecycleReviewScalar(raw string) bool {
+	if len(raw) == 0 || len(raw) > 512 {
+		return false
+	}
+	var value any
+	if json.Unmarshal([]byte(raw), &value) != nil {
+		return false
+	}
+	switch value.(type) {
+	case nil, bool, float64, string:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) WithdrawExternalRemovalExecution(operation FleetLifecycleOperation) (*FleetExternalRemovalExecutionWithdrawal, error) {
+	if operation.ID == "" || operation.Action != "reconcile_external_removal" || operation.ExternalRemovalExecutionRequest == nil || operation.ExternalRemovalExecutionDispatch != nil || operation.EffectStart != nil || !validLifecycleEvidence(operation) {
+		return nil, fmt.Errorf("%w: an undispatched reconciliation request is required; reopen the operation", ErrLifecycleRequestNotSent)
+	}
+	var result FleetExternalRemovalExecutionWithdrawal
+	if err := c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(operation.ID)+"/external-removal-execution-request/withdraw", "", &result); err != nil {
+		return nil, err
+	}
+	operation.ExternalRemovalExecutionWithdrawal = &result
+	if !validLifecycleEvidence(operation) {
+		return nil, fmt.Errorf("withdrawal unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+func (c *Client) SelectLifecycleApprovalReview(id, challenge string, run, replaces uint64) (*FleetLifecycleApprovalReviewSelection, error) {
+	if id == "" || challenge == "" || run < 1 || run > 1<<53-1 || replaces > 1<<53-1 || run == replaces {
+		return nil, fmt.Errorf("exact review run and previous selection required")
+	}
+	raw, err := json.Marshal(map[string]uint64{"reviewRunId": run, "replacesReviewRunId": replaces})
+	if err != nil {
+		return nil, err
+	}
+	var result FleetLifecycleApprovalReviewSelection
+	if err = c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(id)+"/approval-review-selection", string(raw), &result); err != nil {
+		return nil, err
+	}
+	if !validLifecycleApprovalReviewSelection(&result, id, challenge) || result.ReviewRunID != run || result.ReplacesReviewRunID != replaces {
+		return nil, fmt.Errorf("review selection unconfirmed; reopen operation")
+	}
+	return &result, nil
+}
+
+func (c *Client) RequestLifecycleApprovalChallenge(id string) (*FleetLifecycleApprovalChallenge, error) {
+	if id == "" {
+		return nil, fmt.Errorf("exact operation required")
+	}
+	var result FleetLifecycleApprovalChallenge
+	if err := c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(id)+"/approval-challenge", "", &result); err != nil {
+		return nil, err
+	}
+	if !validLifecycleApprovalChallenge(&result, id) {
+		return nil, fmt.Errorf("approval challenge unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+func (c *Client) RequestExternalRemovalInspection(id, attempt, replaces string) (*FleetExternalRemovalInspection, error) {
+	if id == "" || !validLifecycleAttemptID(attempt) || (replaces != "" && !validLifecycleAttemptID(replaces)) || attempt == replaces {
+		return nil, fmt.Errorf("exact operation, new attempt UUID and prior attempt are required")
+	}
+	raw, err := json.Marshal(map[string]string{"replacesAttemptId": replaces})
+	if err != nil {
+		return nil, err
+	}
+	var result FleetExternalRemovalInspection
+	if err = c.postJSONWithIdempotency("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(id)+"/external-removal-inspection", string(raw), attempt, &result); err != nil {
+		return nil, err
+	}
+	if !validExternalRemovalInspection(&result, id, "") || result.Request.AttemptID != attempt || result.Request.ReplacesAttemptID != replaces {
+		return nil, fmt.Errorf("inspection request unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+func (c *Client) RequestExternalRemovalInterruptionInspection(id, attempt, replaces string) (*FleetExternalRemovalInterruptionInspection, error) {
+	if id == "" || !validLifecycleAttemptID(attempt) || (replaces != "" && !validLifecycleAttemptID(replaces)) || attempt == replaces {
+		return nil, fmt.Errorf("exact operation, new attempt UUID and prior attempt are required")
+	}
+	raw, err := json.Marshal(map[string]string{"replacesAttemptId": replaces})
+	if err != nil {
+		return nil, err
+	}
+	var result FleetExternalRemovalInterruptionInspection
+	if err = c.postJSONWithIdempotency("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(id)+"/external-removal-interruption-inspection", string(raw), attempt, &result); err != nil {
+		return nil, err
+	}
+	if !validExternalRemovalInterruptionInspection(&result, id, "") || result.Request.AttemptID != attempt || result.Request.ReplacesAttemptID != replaces {
+		return nil, fmt.Errorf("inspection request unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+func (c *Client) RequestLifecycleInterruptionInspection(id, attempt, replaces string) (*FleetExternalRemovalInterruptionInspection, error) {
+	if id == "" || !validLifecycleAttemptID(attempt) || (replaces != "" && !validLifecycleAttemptID(replaces)) || attempt == replaces {
+		return nil, fmt.Errorf("exact operation, new attempt UUID and prior attempt are required")
+	}
+	raw, err := json.Marshal(map[string]string{"replacesAttemptId": replaces})
+	if err != nil {
+		return nil, err
+	}
+	var result FleetExternalRemovalInterruptionInspection
+	if err = c.postJSONWithIdempotency("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(id)+"/interruption-inspection", string(raw), attempt, &result); err != nil {
+		return nil, err
+	}
+	if !validInterruptionInspection(&result, id, "", "norn.reviewed-lifecycle-interruption-inspection-") || result.Request.AttemptID != attempt || result.Request.ReplacesAttemptID != replaces {
+		return nil, fmt.Errorf("inspection request unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+func (c *Client) RequestExternalRemovalStage(id, stage string) (*FleetLifecycleStage, error) {
+	if id == "" || !map[string]bool{"refresh-inputs": true, "plan": true, "reserve": true, "approval-request": true, "admit": true}[stage] {
+		return nil, fmt.Errorf("exact operation and stage are required")
+	}
+	var result FleetLifecycleStage
+	if err := c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(id)+"/external-removal-stages/"+url.PathEscape(stage), "", &result); err != nil {
+		return nil, err
+	}
+	if !validLifecycleStage(result, id, "") || result.Request.Stage != stage {
+		return nil, fmt.Errorf("stage request is unconfirmed; inspect the operation")
+	}
+	return &result, nil
+}
+
+func (c *Client) SelectLifecyclePlanRun(id string, runID uint64) (*FleetLifecyclePlanSelection, error) {
+	if id == "" || runID == 0 || runID > 1<<53-1 {
+		return nil, fmt.Errorf("exact operation and plan run are required")
+	}
+	body, err := json.Marshal(map[string]uint64{"planRunId": runID})
+	if err != nil {
+		return nil, err
+	}
+	var result FleetLifecyclePlanSelection
+	if err = c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(id)+"/plan-selection", string(body), &result); err != nil {
+		return nil, err
+	}
+	if result.SchemaVersion != "norn.fleet-lifecycle-plan-selection/v1" || result.OperationID != id || result.PlanRunID != runID || result.TargetID == "" || result.Action == "" || result.SourceCommit == "" || result.RequestedBy == "" || result.RequestedAt == "" || result.AuthorizesApply == nil || *result.AuthorizesApply {
+		return nil, fmt.Errorf("selection is unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+func (c *Client) RequestLifecyclePlanLaunch(operation FleetLifecycleOperation) (*FleetLifecyclePlanLaunch, error) {
+	if operation.ID == "" || operation.TargetID == "" || operation.SourceCommit == "" || operation.Phase != "requested" || operation.Plan != nil || operation.PlanSelection != nil || operation.PlanLaunch != nil || operation.EffectStart != nil || !map[string]bool{"install": true, "change": true, "refresh": true, "teardown": true}[operation.Action] {
+		return nil, fmt.Errorf("%w: an unstarted requested operation without a selected or launched plan is required", ErrLifecycleRequestNotSent)
+	}
+	var result FleetLifecyclePlanLaunch
+	if err := c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(operation.ID)+"/plan-launch", "", &result); err != nil {
+		return nil, err
+	}
+	operation.PlanLaunch = &result
+	if !validLifecycleEvidence(operation) {
+		return nil, fmt.Errorf("launch request unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+// RequestLifecycleExecution queues only the reviewed operation; it grants no effect.
+func (c *Client) RequestLifecycleExecution(operation FleetLifecycleOperation) (*FleetLifecycleExecutionRequest, error) {
+	if operation.Plan != nil && operation.Plan.TeardownOverlaySHA256 != "" {
+		return nil, fmt.Errorf("%w: teardown source overlay execution is not yet qualified", ErrLifecycleRequestNotSent)
+	}
+	if operation.Plan == nil || !lifecycleDispatchSHA.MatchString(operation.Plan.SourceManifestSHA256) {
+		return nil, fmt.Errorf("%w: review lacks an initialized source manifest; inspect any held fences before creating a new operation and approval", ErrLifecycleRequestNotSent)
+	}
+	if operation.ID == "" || operation.TargetID == "" || operation.Phase != "planned" || operation.Plan == nil || operation.ApprovalChallenge == nil || operation.ApprovalReviewSelection == nil || operation.ApprovalReview == nil || operation.EffectStart != nil || operation.ExecutionRequest != nil || operation.ApprovalReview.ReviewRunID != operation.ApprovalReviewSelection.ReviewRunID || operation.ApprovalReview.ChallengeSHA256 != operation.ApprovalChallenge.BindingSHA256 {
+		return nil, fmt.Errorf("%w: a planned operation with a current independently observed review and no existing execution request is required", ErrLifecycleRequestNotSent)
+	}
+	var result FleetLifecycleExecutionRequest
+	if err := c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(operation.ID)+"/execution-request", "", &result); err != nil {
+		return nil, err
+	}
+	operation.ExecutionRequest = &result
+	if !validLifecycleExecutionRequest(operation) || result.Request.ReviewRunID != operation.ApprovalReview.ReviewRunID {
+		return nil, fmt.Errorf("execution request unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+// RequestExternalRemovalExecution records intent only; it grants no effect.
+func (c *Client) RequestExternalRemovalExecution(operation FleetLifecycleOperation) (*FleetExternalRemovalExecutionRequest, error) {
+	a := operation.AdmissionObservation
+	if operation.ApprovalRequest == nil || !lifecycleDispatchSHA.MatchString(operation.ApprovalRequest.Binding.SourceManifestSHA256) {
+		return nil, fmt.Errorf("%w: review lacks an initialized source manifest; inspect any held fences before creating a new operation and approval", ErrLifecycleRequestNotSent)
+	}
+	if operation.ID == "" || operation.TargetID == "" || operation.Action != "reconcile_external_removal" || operation.Phase != "planned" || operation.Plan == nil || a == nil || a.Expired == nil || *a.Expired || a.BackendFenceHeldAtObservation == nil || !*a.BackendFenceHeldAtObservation || operation.ReservationObservation == nil || operation.ReservationObservation.Status != "held" || operation.EffectStart != nil || operation.ExternalRemovalExecutionRequest != nil || !validLifecycleEvidence(operation) {
+		return nil, fmt.Errorf("%w: a planned, unstarted operation with unexpired admission and a held reservation is required", ErrLifecycleRequestNotSent)
+	}
+	var result FleetExternalRemovalExecutionRequest
+	if err := c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(operation.ID)+"/external-removal-execution-request", "", &result); err != nil {
+		return nil, err
+	}
+	operation.ExternalRemovalExecutionRequest = &result
+	if !validLifecycleEvidence(operation) {
+		return nil, fmt.Errorf("execution request unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+func (c *Client) RequestLifecyclePlanVerification(id string, runID uint64) (*FleetLifecyclePlanVerification, error) {
+	if id == "" || runID == 0 || runID > 1<<53-1 {
+		return nil, fmt.Errorf("exact operation and selected run required")
+	}
+	var result FleetLifecyclePlanVerification
+	if err := c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(id)+"/plan-verification", "", &result); err != nil {
+		return nil, err
+	}
+	if !validPlanVerification(&result, id, "", runID) {
+		return nil, fmt.Errorf("verification request unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+func (c *Client) RetryLifecyclePlanVerification(id string, runID uint64, attemptID string) (*FleetLifecyclePlanVerification, error) {
+	if id == "" || runID == 0 || runID > 1<<53-1 || attemptID == "" {
+		return nil, fmt.Errorf("exact operation, plan run and attempt required")
+	}
+	body, err := json.Marshal(map[string]string{"attemptId": attemptID})
+	if err != nil {
+		return nil, err
+	}
+	var result FleetLifecyclePlanVerification
+	if err = c.postJSON("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(id)+"/plan-verification/retry", string(body), &result); err != nil {
+		return nil, err
+	}
+	if !validPlanVerification(&result, id, "", runID) || result.Status != "retry_queued" || result.Retry == nil || result.Retry.PreviousAttemptID != attemptID {
+		return nil, fmt.Errorf("verification retry unconfirmed; reopen the operation")
+	}
+	return &result, nil
+}
+
+type FleetLifecycleDirectoryEntry struct {
+	ID        string `json:"id"`
+	TargetID  string `json:"targetId"`
+	Action    string `json:"action"`
+	CreatedAt string `json:"createdAt"`
+}
+type FleetLifecycleDirectory struct {
+	SchemaVersion string                         `json:"schemaVersion"`
+	Items         []FleetLifecycleDirectoryEntry `json:"items"`
+	NextCursor    string                         `json:"nextCursor"`
+}
+
+type FleetLifecycleControllerPoll struct {
+	Report *struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		Status          string `json:"status"`
+		ReportedBy      string `json:"reportedBy"`
+		RecordedAt      string `json:"recordedAt"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	} `json:"report"`
+	Recency         string `json:"recency"`
+	Readiness       string `json:"readiness"`
+	AuthorizesApply *bool  `json:"authorizesApply"`
+	reportPresent   bool
+}
+
+func (p *FleetLifecycleControllerPoll) UnmarshalJSON(raw []byte) error {
+	type plain FleetLifecycleControllerPoll
+	var decoded plain
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	*p = FleetLifecycleControllerPoll(decoded)
+	_, p.reportPresent = fields["report"]
+	return nil
+}
+
+func (c *Client) FleetLifecycleControllerPoll() (*FleetLifecycleControllerPoll, error) {
+	var value FleetLifecycleControllerPoll
+	if err := c.get("/api/v1/fleet/lifecycle/execution-controller/poll", &value); err != nil {
+		return nil, err
+	}
+	if !value.reportPresent || value.AuthorizesApply == nil || *value.AuthorizesApply || value.Readiness != "not_checked" {
+		return nil, fmt.Errorf("invalid controller polling evidence")
+	}
+	if value.Report == nil {
+		if value.Recency != "never_recorded" {
+			return nil, fmt.Errorf("invalid controller polling evidence")
+		}
+		return &value, nil
+	}
+	r := value.Report
+	_, timeErr := time.Parse(time.RFC3339Nano, r.RecordedAt)
+	if r.SchemaVersion != "norn.fleet-lifecycle-controller-poll/v1" || (r.Status != "poll_completed" && r.Status != "poll_failed") || r.ReportedBy == "" || timeErr != nil || r.AuthorizesApply == nil || *r.AuthorizesApply || (value.Recency != "recent" && value.Recency != "stale" && value.Recency != "clock_unconfirmed") {
+		return nil, fmt.Errorf("invalid controller polling evidence")
+	}
+	return &value, nil
+}
+
+func (c *Client) FleetLifecycleDirectory(cursor string) (*FleetLifecycleDirectory, error) {
+	if cursor != "" && !validLifecycleAttemptID(cursor) {
+		return nil, fmt.Errorf("invalid lifecycle cursor")
+	}
+	path := "/api/v1/fleet/lifecycle/operations"
+	if cursor != "" {
+		path += "?cursor=" + url.QueryEscape(cursor)
+	}
+	var result FleetLifecycleDirectory
+	if err := c.get(path, &result); err != nil {
+		return nil, err
+	}
+	if result.SchemaVersion != "norn.fleet-lifecycle-directory/v1" || result.Items == nil || len(result.Items) > 50 || (result.NextCursor != "" && (len(result.Items) != 50 || result.NextCursor != result.Items[len(result.Items)-1].ID)) {
+		return nil, fmt.Errorf("invalid lifecycle directory response")
+	}
+	seen := map[string]bool{}
+	for _, item := range result.Items {
+		if !validLifecycleAttemptID(item.ID) || seen[item.ID] || len(item.TargetID) != 68 || !strings.HasPrefix(item.TargetID, "tgt_") || strings.Trim(item.TargetID[4:], "0123456789abcdef") != "" || item.CreatedAt == "" {
+			return nil, fmt.Errorf("invalid lifecycle directory entry")
+		}
+		switch item.Action {
+		case "install", "change", "refresh", "teardown", "reconcile_external_removal":
+		default:
+			return nil, fmt.Errorf("invalid lifecycle directory action")
+		}
+		seen[item.ID] = true
+	}
+	return &result, nil
+}
+
+func (c *Client) FleetLifecycleOperation(id string) (*FleetLifecycleOperation, error) {
+	var result FleetLifecycleOperation
+	if err := c.get("/api/v1/fleet/lifecycle/operations/"+url.PathEscape(id), &result); err != nil {
+		return nil, err
+	}
+	if result.SchemaVersion != "norn.fleet-lifecycle-operation/v1" || result.ID != id || result.Phase == "" || result.Revision == 0 {
+		return nil, fmt.Errorf("invalid lifecycle operation response")
+	}
+	if !validLifecycleEvidence(result) {
+		return nil, fmt.Errorf("invalid lifecycle start evidence response")
+	}
+	return &result, nil
+}
+
+func (c *Client) RequestFleetLifecycle(targetID, action, sourceCommit, idempotencyKey string) (*FleetLifecycleOperation, error) {
+	return c.RequestFleetLifecycleWithActor(targetID, action, sourceCommit, idempotencyKey, "")
+}
+
+func (c *Client) FleetLifecycleRequestActor() (string, error) {
+	var result struct {
+		SchemaVersion   string `json:"schemaVersion"`
+		ActorSHA256     string `json:"actorSha256"`
+		AuthorizesApply *bool  `json:"authorizesApply"`
+	}
+	if err := c.get("/api/v1/fleet/lifecycle/request-actor", &result); err != nil {
+		return "", err
+	}
+	if result.SchemaVersion != "norn.fleet-lifecycle-request-actor/v1" || len(result.ActorSHA256) != 64 || strings.Trim(result.ActorSHA256, "0123456789abcdef") != "" || result.AuthorizesApply == nil || *result.AuthorizesApply {
+		return "", fmt.Errorf("invalid lifecycle request actor response")
+	}
+	return result.ActorSHA256, nil
+}
+
+func (c *Client) RequestFleetLifecycleWithActor(targetID, action, sourceCommit, idempotencyKey, actorBinding string) (*FleetLifecycleOperation, error) {
+	if strings.TrimSpace(idempotencyKey) != idempotencyKey || idempotencyKey == "" || len(idempotencyKey) > 200 || (actorBinding != "" && (len(actorBinding) != 64 || strings.Trim(actorBinding, "0123456789abcdef") != "")) {
+		return nil, fmt.Errorf("%w: invalid request key or actor binding", ErrLifecycleRequestNotSent)
+	}
+	body, err := json.Marshal(map[string]string{"targetId": targetID, "action": action, "sourceCommit": sourceCommit})
+	if err != nil {
+		return nil, err
+	}
+	var result FleetLifecycleOperation
+	if err := c.postJSONRequestWithActor("/api/v1/fleet/lifecycle/requests", string(body), idempotencyKey, actorBinding, &result); err != nil {
+		return nil, err
+	}
+	if result.SchemaVersion != "norn.fleet-lifecycle-operation/v1" || result.ID == "" || result.TargetID != targetID || result.Action != action || result.SourceCommit != sourceCommit || result.Phase == "" || result.Revision == 0 || (actorBinding != "" && result.RequestActorSHA256 != actorBinding) {
+		return nil, fmt.Errorf("invalid lifecycle request response; retry with the same idempotency key")
+	}
+	if !validLifecycleEvidence(result) {
+		return nil, fmt.Errorf("invalid lifecycle start evidence; retain the idempotency key and inspect the authority")
+	}
+	return &result, nil
 }

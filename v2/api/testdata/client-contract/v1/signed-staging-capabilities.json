@@ -35,6 +35,17 @@
       "fleet:saved-plan-effect-verify",
       "fleet:protected-terminal-verify",
       "fleet:create-verify",
+      "fleet:external-removal-verify",
+      "fleet:external-removal-terminal-verify",
+      "fleet:external-removal-inspect",
+      "fleet:lifecycle-plan-verify",
+    "fleet:lifecycle-topology-draft-verify",
+      "fleet:lifecycle-draft-revision-verify",
+      "fleet:lifecycle-plan-launch",
+      "fleet:lifecycle-approval-review-verify",
+      "fleet:lifecycle-execution-verify",
+      "fleet:lifecycle-terminal-verify",
+      "fleet:lifecycle-interruption-inspect",
       "admin"
     ],
     "stepUp": {

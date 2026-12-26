@@ -242,7 +242,7 @@ export function FleetBuilderPage() {
             <Button variant="ghost" icon="fa-file-import" onClick={() => fileRef.current?.click()}>Import fleet JSON</Button>
             <input ref={fileRef} type="file" accept="application/json,.json" style={{ display: 'none' }} onChange={onImportFile} />
           </div>
-          <p className="fleet-builder-foot">{totalApps(draft)} app nodes · design-time preview · applying is done through the GitOps path</p>
+          <p className="fleet-builder-foot">{totalApps(draft)} app nodes · design-time preview. This draft does not load an existing environment or update the Fleet repository. Adapt and review exports against the target configuration before committing them through the protected GitOps path.</p>
         </aside>
       </div>
     </div>

@@ -11,21 +11,97 @@ import type { Deployment, DeploymentListResponse, FleetGitHubStatus, FleetInvent
 import { FleetPlanTopology } from '../components/FleetPlanTopology.tsx'
 import { EmptyState, StatusChip, useToast, type StatusTone } from '../components/ui/index.ts'
 import { AuthorityEnrollment } from '../components/AuthorityEnrollment.tsx'
+import { FleetLifecycleLookup } from '../components/FleetLifecycleLookup.tsx'
+import { FleetControllerPollStatus } from '../components/FleetControllerPollStatus.tsx'
+import { FleetTopologyDraftPollStatus } from '../components/FleetTopologyDraftPollStatus.tsx'
+import { FleetDraftRevisionPollStatus } from '../components/FleetDraftRevisionPollStatus.tsx'
+import { FleetMarkerCandidate } from '../components/FleetMarkerCandidate.tsx'
 
 export function FleetPage() {
   const runtime = useRuntimeContext()
+  const controllerPollAvailable = runtime.capabilities?.features.includes('fleet-lifecycle-controller-poll-v1') === true && runtime.capabilities?.endpoints?.fleetLifecycleControllerPoll === '/api/v1/fleet/lifecycle/execution-controller/poll'
+  const markerCandidateAvailable = runtime.capabilities?.features.includes('fleet-external-removal-marker-request-v1') === true && runtime.capabilities?.features.includes('fleet-external-removal-marker-review-v1') === true && runtime.capabilities?.endpoints?.fleetExternalRemovalMarkerRequests === '/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests' && runtime.capabilities?.endpoints?.fleetExternalRemovalMarkerReview === '/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review'
+  const markerChallengeAvailable = markerCandidateAvailable && runtime.capabilities?.features.includes('fleet-external-removal-marker-challenge-v1') === true && runtime.capabilities?.endpoints?.fleetExternalRemovalMarkerChallenge === '/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/approval-challenge'
+  const markerReviewSelectionAvailable = markerChallengeAvailable && runtime.capabilities?.features.includes('fleet-external-removal-marker-approval-observation-v1') === true && runtime.capabilities?.endpoints?.fleetExternalRemovalMarkerReviewSelection === '/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-selection' && runtime.capabilities?.endpoints?.fleetExternalRemovalMarkerApprovalObservation === '/api/v1/fleet/lifecycle/operations/{operationID}/external-removal-marker-requests/{candidateID}/review-observation'
+  const markerCanRequest = (runtime.capabilities?.auth?.principal?.scopes ?? []).some(scope => scope === 'platform:operate' || scope === 'admin')
   const requiresAuthorityPairing = runtime.authority === 'fleet-only' && !runtime.authenticated
   const inventory = useQuery({ queryKey: ['fleet', 'inventory'], queryFn: () => apiFetch<FleetInventory>('/api/v1/fleet/node-pools'), staleTime: 15_000, refetchInterval: 30_000, enabled: !requiresAuthorityPairing })
   const plans = useQuery({ queryKey: ['fleet', 'plans'], queryFn: () => apiFetch<FleetPlansResponse>('/api/v1/fleet/plans'), staleTime: 15_000, refetchInterval: 15_000, enabled: inventory.data?.configured === true })
   const github = useQuery({ queryKey: ['fleet', 'github'], queryFn: () => apiFetch<FleetGitHubStatus>('/api/v1/fleet/github'), staleTime: 15_000, refetchInterval: 30_000, enabled: inventory.data?.configured === true })
   const activeOperations = useQuery({ queryKey: ['operations', 'active'], queryFn: () => apiFetch<OperationsResponse>('/api/v1/operations/active'), staleTime: 8_000, refetchInterval: 10_000, enabled: runtime.operationsAvailable && !requiresAuthorityPairing })
   const deployments = useQuery({ queryKey: ['deployments-v1', { limit: 20 }], queryFn: () => apiFetch<DeploymentListResponse>('/api/v1/deployments?limit=20'), staleTime: 8_000, refetchInterval: 10_000, enabled: runtime.runtimeAvailable })
+  const supports = (feature: string, endpoint: string, path: string) => runtime.capabilities?.features.includes(feature) === true && runtime.capabilities?.endpoints?.[endpoint] === path
+  const operationPath = '/api/v1/fleet/lifecycle/operations/{operationID}'
+  const lifecycleRead = supports('fleet-lifecycle-read-v1', 'fleetLifecycleOperation', operationPath)
+  const topologyDraftRead = lifecycleRead && supports('fleet-lifecycle-topology-draft-v1', 'fleetLifecycleTopologyDraft', `${operationPath}/topology-drafts/{draftID}`) && (runtime.capabilities?.auth?.principal?.scopes ?? []).some(scope=>scope==='api:read' || scope==='admin')
+  const topologyDraftRevision = topologyDraftRead && supports('fleet-lifecycle-draft-revision-v1', 'fleetLifecycleDraftRevision', `${operationPath}/topology-drafts/{draftID}/successors/{successorID}/revision-report`)
+  const lifecycleRequest = supports('fleet-lifecycle-request-v1', 'fleetLifecycleRequest', '/api/v1/fleet/lifecycle/requests') && (runtime.capabilities?.auth?.principal?.scopes ?? []).some(scope => scope === 'platform:operate' || scope === 'admin')
+  const lifecycleStages = lifecycleRequest && supports('fleet-external-removal-stage-requests-v1', 'fleetExternalRemovalStageRequests', `${operationPath}/external-removal-stages/{stage}`)
+  const refreshInputs = lifecycleStages && runtime.capabilities?.features.includes('fleet-external-removal-refresh-input-stage-v1') === true
+  const lifecycleInspect = lifecycleRequest && supports('fleet-external-removal-inspection-v1', 'fleetExternalRemovalInspection', `${operationPath}/external-removal-inspection`)
+  const lifecycleInspectInterruption = lifecycleRequest && supports('fleet-external-removal-interruption-inspection-v1', 'fleetExternalRemovalInterruptionInspection', `${operationPath}/external-removal-interruption-inspection`)
+  const lifecycleInspectLifecycleInterruption = lifecycleRequest && supports('fleet-lifecycle-interruption-inspection-v1', 'fleetLifecycleInterruptionInspection', `${operationPath}/interruption-inspection`)
+  const lifecycleExecutionRequest = lifecycleRequest && supports('fleet-lifecycle-execution-request-v1', 'fleetLifecycleExecutionRequest', `${operationPath}/execution-request`)
+  const lifecycleExecutionWithdrawal = lifecycleRequest && supports('fleet-lifecycle-execution-withdrawal-v1', 'fleetLifecycleExecutionWithdrawal', `${operationPath}/execution-request/withdraw`)
+  const lifecycleClaimRetirement = lifecycleRequest && runtime.capabilities?.features.includes('fleet-lifecycle-execution-claim-retirement-v1') === true && runtime.capabilities?.endpoints?.fleetLifecycleExecutionClaimRetirement === '/api/v1/fleet/lifecycle/operations/{operationID}/execution-request/retire-claim'
+  const externalRemovalExecutionRequest = lifecycleRequest && supports('fleet-external-removal-execution-requests-v1', 'fleetExternalRemovalExecutionRequest', `${operationPath}/external-removal-execution-request`)
+  const externalRemovalExecutionWithdrawal = lifecycleRequest && supports('fleet-external-removal-execution-withdrawal-v1', 'fleetExternalRemovalExecutionWithdrawal', `${operationPath}/external-removal-execution-request/withdraw`)
+  const lifecycleChallenge = lifecycleRequest && supports('fleet-lifecycle-approval-challenge-v1', 'fleetLifecycleApprovalChallenge', `${operationPath}/approval-challenge`)
+  const lifecycleReview = lifecycleRequest && supports('fleet-lifecycle-approval-review-v1', 'fleetLifecycleApprovalReviewSelection', `${operationPath}/approval-review-selection`)
+  const lifecyclePlanSelection = lifecycleRequest && supports('fleet-lifecycle-plan-selection-v1', 'fleetLifecyclePlanSelection', `${operationPath}/plan-selection`)
+  const lifecyclePlanLaunch = lifecycleRequest && supports('fleet-lifecycle-plan-launch-v1', 'fleetLifecyclePlanLaunch', `${operationPath}/plan-launch`)
+  const lifecyclePlanVerification = lifecycleRequest && supports('fleet-lifecycle-plan-verification-v1', 'fleetLifecyclePlanVerification', `${operationPath}/plan-verification`)
+  const lifecyclePlanRetry = lifecyclePlanVerification && supports('fleet-lifecycle-plan-verification-retry-v1', 'fleetLifecyclePlanVerificationRetry', `${operationPath}/plan-verification/retry`)
+  const lifecycleTargetRegistration = lifecycleRequest && supports('fleet-target-fence-v1', 'fleetTargets', '/api/v1/fleet/targets')
+  const lifecycleRequestActor = lifecycleRequest && runtime.capabilities?.features.includes('fleet-lifecycle-request-actor-v1') === true && runtime.capabilities?.endpoints?.fleetLifecycleRequestActor === '/api/v1/fleet/lifecycle/request-actor'
+  const topologyRevisionRequestRead = topologyDraftRead && supports('fleet-lifecycle-draft-revision-request-v1', 'fleetLifecycleDraftRevisionRequest', `${operationPath}/topology-drafts/{draftID}/successors/{successorID}/revision-request`)
+  const topologyRevisionRequest = topologyRevisionRequestRead && lifecycleRequestActor
+  const topologyDraftRequestRead = topologyDraftRead && supports('fleet-lifecycle-topology-draft-request-v1', 'fleetLifecycleTopologyDraftRequest', `${operationPath}/topology-draft-requests/{draftID}`)
+  const topologyDraftDirectory = topologyDraftRequestRead && supports('fleet-lifecycle-topology-draft-directory-v1', 'fleetLifecycleTopologyDraftDirectory', `${operationPath}/topology-draft-requests`)
+  const topologyDraftRequest = topologyDraftRequestRead && lifecycleRequestActor
+  const topologyDraftDiagnostic = topologyDraftRequestRead && supports('fleet-lifecycle-topology-draft-diagnostic-v1', 'fleetLifecycleTopologyDraftDiagnostic', `${operationPath}/topology-draft-requests/{draftID}/diagnostic`)
+  const topologyDraftPoll = topologyDraftRead && supports('fleet-lifecycle-topology-draft-poll-v1', 'fleetLifecycleTopologyDraftPoll', '/api/v1/fleet/lifecycle/topology-draft-controller/poll')
+  const draftRevisionPoll = topologyDraftRead && supports('fleet-lifecycle-draft-revision-poll-v1', 'fleetLifecycleDraftRevisionPoll', '/api/v1/fleet/lifecycle/draft-revision-controller/poll')
+  const targetRegistrationActor = lifecycleTargetRegistration && runtime.capabilities?.features.includes('fleet-target-registration-actor-v1') === true && runtime.capabilities?.endpoints?.fleetTargetRegistrationActor === '/api/v1/fleet/target-registration-actor'
+  const incompatibleLifecycleRoutes = [
+    ['fleet-lifecycle-read-v1','fleetLifecycleOperation',operationPath],
+    ['fleet-lifecycle-topology-draft-v1','fleetLifecycleTopologyDraft',`${operationPath}/topology-drafts/{draftID}`],
+    ['fleet-lifecycle-draft-revision-v1','fleetLifecycleDraftRevision',`${operationPath}/topology-drafts/{draftID}/successors/{successorID}/revision-report`],
+    ['fleet-lifecycle-draft-revision-request-v1','fleetLifecycleDraftRevisionRequest',`${operationPath}/topology-drafts/{draftID}/successors/{successorID}/revision-request`],
+    ['fleet-lifecycle-draft-revision-poll-v1','fleetLifecycleDraftRevisionPoll','/api/v1/fleet/lifecycle/draft-revision-controller/poll'],
+    ['fleet-lifecycle-topology-draft-request-v1','fleetLifecycleTopologyDraftRequest',`${operationPath}/topology-draft-requests/{draftID}`],
+    ['fleet-lifecycle-topology-draft-directory-v1','fleetLifecycleTopologyDraftDirectory',`${operationPath}/topology-draft-requests`],
+    ['fleet-lifecycle-topology-draft-diagnostic-v1','fleetLifecycleTopologyDraftDiagnostic',`${operationPath}/topology-draft-requests/{draftID}/diagnostic`],
+    ['fleet-lifecycle-topology-draft-poll-v1','fleetLifecycleTopologyDraftPoll','/api/v1/fleet/lifecycle/topology-draft-controller/poll'],
+    ['fleet-lifecycle-request-v1','fleetLifecycleRequest','/api/v1/fleet/lifecycle/requests'],
+    ['fleet-lifecycle-directory-v1','fleetLifecycleDirectory','/api/v1/fleet/lifecycle/operations'],
+    ['fleet-target-directory-v1','fleetTargetDirectory','/api/v1/fleet/targets'],
+    ['fleet-target-fence-v1','fleetTargets','/api/v1/fleet/targets'],
+    ['fleet-lifecycle-request-actor-v1','fleetLifecycleRequestActor','/api/v1/fleet/lifecycle/request-actor'],
+    ['fleet-target-registration-actor-v1','fleetTargetRegistrationActor','/api/v1/fleet/target-registration-actor'],
+    ['fleet-external-removal-stage-requests-v1','fleetExternalRemovalStageRequests',`${operationPath}/external-removal-stages/{stage}`],
+    ['fleet-external-removal-inspection-v1','fleetExternalRemovalInspection',`${operationPath}/external-removal-inspection`],
+    ['fleet-external-removal-interruption-inspection-v1','fleetExternalRemovalInterruptionInspection',`${operationPath}/external-removal-interruption-inspection`],
+    ['fleet-lifecycle-interruption-inspection-v1','fleetLifecycleInterruptionInspection',`${operationPath}/interruption-inspection`],
+    ['fleet-lifecycle-execution-request-v1','fleetLifecycleExecutionRequest',`${operationPath}/execution-request`],
+    ['fleet-lifecycle-execution-withdrawal-v1','fleetLifecycleExecutionWithdrawal',`${operationPath}/execution-request/withdraw`],
+    ['fleet-lifecycle-execution-claim-retirement-v1','fleetLifecycleExecutionClaimRetirement',`${operationPath}/execution-request/retire-claim`],
+    ['fleet-external-removal-execution-requests-v1','fleetExternalRemovalExecutionRequest',`${operationPath}/external-removal-execution-request`],
+    ['fleet-external-removal-execution-withdrawal-v1','fleetExternalRemovalExecutionWithdrawal',`${operationPath}/external-removal-execution-request/withdraw`],
+    ['fleet-lifecycle-approval-challenge-v1','fleetLifecycleApprovalChallenge',`${operationPath}/approval-challenge`],
+    ['fleet-lifecycle-approval-review-v1','fleetLifecycleApprovalReviewSelection',`${operationPath}/approval-review-selection`],
+    ['fleet-lifecycle-plan-selection-v1','fleetLifecyclePlanSelection',`${operationPath}/plan-selection`],
+    ['fleet-lifecycle-plan-launch-v1','fleetLifecyclePlanLaunch',`${operationPath}/plan-launch`],
+    ['fleet-lifecycle-plan-verification-v1','fleetLifecyclePlanVerification',`${operationPath}/plan-verification`],
+    ['fleet-lifecycle-plan-verification-retry-v1','fleetLifecyclePlanVerificationRetry',`${operationPath}/plan-verification/retry`],
+  ].some(([feature,endpoint,path]) => runtime.capabilities?.features.includes(feature) && runtime.capabilities?.endpoints?.[endpoint] !== path)
   const pools = useMemo(() => Object.entries(inventory.data?.nodePools ?? {}).sort(([a], [b]) => a.localeCompare(b)), [inventory.data?.nodePools])
+  const lifecyclePanels = <>{incompatibleLifecycleRoutes && <p className="panel fleet-change-warning" role="status">Some lifecycle controls are unavailable because the authority advertised an incompatible route. Check the authority and client versions.</p>}{controllerPollAvailable && <FleetControllerPollStatus />}{topologyDraftPoll && <FleetTopologyDraftPollStatus />}{draftRevisionPoll && <FleetDraftRevisionPollStatus />}{markerCandidateAvailable && <FleetMarkerCandidate canRequest={markerCanRequest} challengeAvailable={markerChallengeAvailable} reviewSelectionAvailable={markerReviewSelectionAvailable} />}{lifecycleRead && <FleetLifecycleLookup topologyRevisionRequestAvailable={topologyRevisionRequestRead} canRequestTopologyRevision={topologyRevisionRequest} topologyRevisionAvailable={topologyDraftRevision} topologyDirectoryAvailable={topologyDraftDirectory} topologyDiagnosticAvailable={topologyDraftDiagnostic} canReadTopologyRequests={topologyDraftRequestRead} canRequestTopologyDraft={topologyDraftRequest} canReadTopologyDraft={topologyDraftRead} canBrowse={supports('fleet-lifecycle-directory-v1', 'fleetLifecycleDirectory', '/api/v1/fleet/lifecycle/operations')} canBrowseTargets={supports('fleet-target-directory-v1', 'fleetTargetDirectory', '/api/v1/fleet/targets')} canRequest={lifecycleRequest} canBindRequestActor={lifecycleRequestActor} canRegisterTarget={lifecycleTargetRegistration} canBindTargetActor={targetRegistrationActor} canRequestStages={lifecycleStages} canRequestRefreshInputs={refreshInputs} canRequestExecution={lifecycleExecutionRequest} canWithdrawExecution={lifecycleExecutionWithdrawal} canRetireClaim={lifecycleClaimRetirement} canRequestExternalExecution={externalRemovalExecutionRequest} canWithdrawExternalExecution={externalRemovalExecutionWithdrawal} canInspect={lifecycleInspect} canInspectInterruption={lifecycleInspectInterruption} canInspectLifecycleInterruption={lifecycleInspectLifecycleInterruption} canChallenge={lifecycleChallenge} canSelectReview={lifecycleReview} canLaunchPlan={lifecyclePlanLaunch} canSelectPlan={lifecyclePlanSelection} canVerifyPlan={lifecyclePlanVerification} canRetryPlan={lifecyclePlanRetry} />}</>
 
   if (requiresAuthorityPairing) return <div className="fleet-page"><AuthorityEnrollment onAuthenticated={runtime.refreshAuthoritySession} onSignedOut={runtime.clearAuthoritySession} /></div>
-  if (inventory.isLoading) return <div className="panel panel-skeleton" aria-label="Loading fleet"><span /><span /><span /></div>
-  if (inventory.error) return <EmptyState icon="!" title="Fleet unavailable" hint={inventory.error instanceof Error ? inventory.error.message : 'Could not load fleet inventory.'} />
-  if (!inventory.data?.configured) return <EmptyState icon="◇" title="Connect norn-fleet" hint="Set NORN_FLEET_CONFIG to a read-only checkout of a norn.dev/fleet/v1 Cluster document. Provider credentials remain in the protected Terraform runner." />
+  if (inventory.isLoading) return <div className="fleet-page"><div className="panel panel-skeleton" aria-label="Loading fleet"><span /><span /><span /></div>{lifecyclePanels}</div>
+  if (inventory.error) return <div className="fleet-page"><EmptyState icon="!" title="Fleet inventory unavailable" hint="The node-pool inventory could not be read. Its current state is unknown." />{lifecyclePanels}</div>
+  if (!inventory.data?.configured) return <div className="fleet-page"><EmptyState icon="◇" title="Connect norn-fleet" hint="Set NORN_FLEET_CONFIG to a read-only checkout of a norn.dev/fleet/v1 Cluster document. Provider credentials remain in the protected Terraform runner." />{lifecyclePanels}</div>
 
   const report = inventory.data.validation
   return (
@@ -59,7 +135,7 @@ export function FleetPage() {
 
       {runtime.authority === 'fleet-only' && <FleetAuthorityChecklist inventory={inventory.data} github={github.data} canWrite={runtime.canFleetWrite} />}
 
-      {runtime.runtimeAvailable ? <PlatformNow apps={runtime.apps} activeOperations={activeOperations.data?.operations ?? []} deployments={deployments.data?.deployments ?? []} observedAt={Math.max(activeOperations.dataUpdatedAt, deployments.dataUpdatedAt)} loading={activeOperations.isLoading || deployments.isLoading || runtime.loading} stale={activeOperations.isError || deployments.isError || runtime.error !== null} /> : <AuthorityOperations operations={activeOperations.data?.operations ?? []} loading={activeOperations.isLoading} />}
+      {runtime.runtimeAvailable ? <PlatformNow apps={runtime.apps} activeOperations={activeOperations.data?.operations ?? []} deployments={deployments.data?.deployments ?? []} observedAt={Math.max(activeOperations.dataUpdatedAt, deployments.dataUpdatedAt)} loading={activeOperations.isLoading || deployments.isLoading || runtime.loading} stale={activeOperations.isError || deployments.isError || runtime.error !== null} /> : <AuthorityOperations operations={activeOperations.data?.operations ?? []} loading={activeOperations.isLoading} error={activeOperations.isError || !runtime.operationsAvailable} />}
 
       <section aria-labelledby="node-pools-title">
         <div className="section-heading"><div><span className="eyebrow">Capacity</span><h2 id="node-pools-title">Node pools</h2></div><span>{pools.length} desired pools</span></div>
@@ -68,10 +144,13 @@ export function FleetPage() {
         </div>
       </section>
 
+      {lifecyclePanels}
+
       <section className="panel" aria-labelledby="fleet-plans-title">
         <h2 id="fleet-plans-title">Durable changes</h2>
         <p className="panel-intro">Every view is reconstructed from Norn. Closing this page does not lose a plan or its last proven recovery checkpoint.</p>
-        <PlanRows
+        {plans.isError && <p className="fleet-change-warning" role="alert">Fleet plans could not be {plans.data ? 'refreshed. Displayed plans may be out of date.' : 'loaded. Their current state is unknown.'}</p>}
+        {(!plans.isError || plans.data) && <PlanRows
           plans={plans.data?.plans ?? []}
           loading={plans.isLoading}
           fallbackWorkflowURL={inventory.data.document?.metadata?.workflowUrl}
@@ -80,7 +159,7 @@ export function FleetPage() {
           inventory={inventory.data}
           apps={runtime.apps}
           manifest={runtime.serviceManifest}
-        />
+        />}
       </section>
     </div>
   )
@@ -220,7 +299,8 @@ function PlanJourney({ plan, fallbackWorkflowURL, githubConnected, capabilities,
   const runnerAttempt = attempts.data?.attempts?.[0]
   const executionSteps = buildFleetExecutionSteps({ plan, reconciliations: checkpoints.data?.reconciliations ?? [], pullRequest: pullReceipt, dispatch: dispatchReceipt, runnerAttempt })
   const visibleSteps = reconciliationAvailable ? executionSteps : executionSteps.slice(0, 3)
-  const complete = planIsComplete(executionSteps)
+  const evidenceError = checkpoints.isError || attempts.isError || pullReceipts.isError || dispatchReceipts.isError
+  const complete = !evidenceError && planIsComplete(executionSteps)
   const currentStep = complete ? undefined : currentFleetStep(visibleSteps)
   const failed = executionSteps.some((step) => step.state === 'failed')
   const started = Boolean(pullReceipt || dispatchReceipt || runnerAttempt || (checkpoints.data?.reconciliations?.length ?? 0) > 0)
@@ -229,7 +309,7 @@ function PlanJourney({ plan, fallbackWorkflowURL, githubConnected, capabilities,
       <button type="button" className="fleet-journey-summary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
         <span aria-hidden="true">{complete ? '✓' : expanded ? '−' : '+'}</span>
         <span><strong>{String(plan.payload?.pool ?? 'pool')}</strong><small>{numberValue(current.desired)} → {numberValue(proposed.desired)} nodes · {action}</small></span>
-        <StatusChip tone={complete ? 'success' : failed ? 'danger' : started ? 'info' : 'neutral'} label={complete ? 'complete' : failed ? 'attention' : started ? 'handoff started' : 'planned'} />
+        <StatusChip tone={evidenceError ? 'warning' : complete ? 'success' : failed ? 'danger' : started ? 'info' : 'neutral'} label={evidenceError ? 'evidence unavailable' : complete ? 'complete' : failed ? 'attention' : started ? 'handoff started' : 'planned'} />
       </button>
       {expanded && (
         <div className="fleet-journey-detail">
@@ -237,8 +317,8 @@ function PlanJourney({ plan, fallbackWorkflowURL, githubConnected, capabilities,
           {checkpoints.isLoading || attempts.isLoading || pullReceipts.isLoading || dispatchReceipts.isLoading ? <div className="panel-skeleton" aria-label="Loading execution evidence"><span /><span /></div> : <FleetStepList steps={visibleSteps} />}
           {!reconciliationAvailable && <p className="fleet-change-warning" role="status">This server does not advertise fleet-reconciliation-v1, so infrastructure checkpoint progress is hidden.</p>}
           {reconciliationAvailable && !attemptsAvailable && <p className="fleet-change-warning" role="status">This server has checkpoint evidence but no durable runner heartbeat contract; live phase state cannot be proven.</p>}
-          {(checkpoints.isRefetchError || attempts.isRefetchError || pullReceipts.isRefetchError || dispatchReceipts.isRefetchError) && <p className="fleet-change-warning" role="alert">Execution evidence could not be refreshed. The list is last-known state; the durable plan remains safe in Norn.</p>}
-          {currentStep && <div className={`fleet-current-step state-${currentStep.state}`}>
+          {evidenceError && <p className="fleet-change-warning" role="alert">Execution evidence could not be loaded or refreshed. Any displayed progress may be incomplete or out of date. Reopen the plan or check the authority connection before continuing.</p>}
+          {currentStep && !evidenceError && <div className={`fleet-current-step state-${currentStep.state}`}>
             <div><span className="eyebrow">{currentStep.state === 'failed' ? 'Needs attention' : currentStep.state === 'active' ? 'Current step' : 'Next expected step'}</span><strong>{currentStep.label}</strong><p>{currentStep.message}</p></div>
             <CurrentStepActions
               complete={complete}
@@ -338,8 +418,8 @@ function FleetAuthorityChecklist({ inventory, github, canWrite }: { inventory: F
   return <section className="panel" aria-labelledby="fleet-authority-checklist"><div className="section-heading"><div><span className="eyebrow">Evidence checklist</span><h2 id="fleet-authority-checklist">Fleet management scope</h2></div><StatusChip tone="neutral" label="not a readiness verdict" /></div><p className="panel-intro">These are reported control-plane facts. They do not prove provider capacity, workload health, or rollout readiness.</p><div className="compact-list">{checks.map((check) => <div className="compact-row" key={check.label}><StatusChip tone={check.tone} label={check.label} /><span>{check.detail}</span></div>)}</div></section>
 }
 
-function AuthorityOperations({ operations, loading }: { operations: Operation[]; loading: boolean }) {
-  return <section className="panel" aria-labelledby="authority-operations-title"><div className="section-heading"><div><span className="eyebrow">Durable management records</span><h2 id="authority-operations-title">Fleet operations</h2></div></div>{loading ? <div className="panel-skeleton"><span /><span /></div> : operations.length === 0 ? <EmptyState icon="·" title="No active Fleet operations" hint="No runtime or deployment status was requested from this authority." /> : <div className="compact-list">{operations.map((operation) => <div className="compact-row" key={operation.id}><StatusChip tone={statusTone(operation.status)} label={operation.status ?? 'unknown'} /><span>{operation.kind ?? 'operation'}</span><code>{operation.id}</code></div>)}</div>}</section>
+function AuthorityOperations({ operations, loading, error }: { operations: Operation[]; loading: boolean; error: boolean }) {
+  return <section className="panel" aria-labelledby="authority-operations-title"><div className="section-heading"><div><span className="eyebrow">Durable management records</span><h2 id="authority-operations-title">Fleet operations</h2></div></div>{error && <p className="fleet-change-warning" role="alert">Active operations are unavailable. Any displayed records may be out of date.</p>}{loading ? <div className="panel-skeleton"><span /><span /></div> : operations.length === 0 ? !error && <EmptyState icon="·" title="No active Fleet operations" hint="No runtime or deployment status was requested from this authority." /> : <div className="compact-list">{operations.map((operation) => <div className="compact-row" key={operation.id}><StatusChip tone={statusTone(operation.status)} label={operation.status ?? 'unknown'} /><span>{operation.kind ?? 'operation'}</span><code>{operation.id}</code></div>)}</div>}</section>
 }
 
 function objectValue(value: unknown): Record<string, unknown> { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {} }
