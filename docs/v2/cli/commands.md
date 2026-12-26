@@ -1297,8 +1297,7 @@ workflow and verifier apply only to the bound work-staging account and state
 object. Once published and configured, dispatch it only when protected `main`
 currently points to the reviewed source revision; the CLI does not verify that
 tip. Use the displayed digest and reviewer comment
-`lifecycle:<digest>`. Select the resulting run with `norn fleet select-approval-review <operation-id>
-<review-run-id> [replaced-run-id]`; the default-off verifier independently
+`lifecycle:<digest>`. Select the resulting run with `norn fleet select-approval-review <operation-id> <review-run-id> [replaced-run-id]`; the default-off verifier independently
 checks it after independently reopening the registered target. The CLI does
 not submit a work-staging review selection for a different bound scope. Reopen
 the operation for its historical review status. The workflow
