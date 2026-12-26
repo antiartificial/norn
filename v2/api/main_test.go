@@ -1440,3 +1440,21 @@ func TestQualificationKeysStaySeparateFromRetainedAuditKeys(t *testing.T) {
 		t.Fatal("purpose-separated qualification key was rejected")
 	}
 }
+
+func TestWorkPilotAuthorityBinding(t *testing.T) {
+	c := fleetAuthorityOnlyTestConfig(t)
+	c.GitHubActionsFleetAllowedEnvironments = []string{"work-pilot"}
+	c.GitHubActionsAllowedEvents = []string{"push", "workflow_dispatch", "workflow_run"}
+	c.FleetGitHubPilotRunID = "pilot123456"
+	if validateControlSecurity(c) == nil {
+		t.Fatal("accepted staging config")
+	}
+	c.FleetGitHubConfigPath = "environments/disposable/fleet/nyc3/cluster.yaml"
+	if err := validateControlSecurity(c); err != nil {
+		t.Fatal(err)
+	}
+	c.FleetGitHubPilotRunID = ""
+	if validateControlSecurity(c) == nil {
+		t.Fatal("accepted missing run")
+	}
+}
