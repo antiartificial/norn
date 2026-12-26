@@ -225,3 +225,19 @@ const syscallLockExclusive = 2
 func validTarget() Target {
 	return Target{OperationID: "operation-1", Revision: testRevision, Digest: testDigest, Endpoint: "orders-api", Worker: "orders-worker", Port: 23456}
 }
+
+func TestReadPriorCheckpointPreservesActiveTarget(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{"active":{"operationId":"original","revision":"` + testRevision + `","digest":"` + testDigest + `","endpoint":"orders-api","worker":"orders-worker","port":23456},"pending":{},"stage":"verified","updatedAt":"2026-12-24T12:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(dir, "orders.json"), []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := Read(dir, "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Target{OperationID: "original", Revision: testRevision, Digest: testDigest, Endpoint: "orders-api", Worker: "orders-worker", Port: 23456}
+	if state.Active != want || state.Stage != "verified" || state.Pending != (Target{}) || state.Retiring != (Target{}) || state.AttemptID != "" || state.AttemptRevision != "" {
+		t.Fatalf("unexpected migrated state: %+v", state)
+	}
+}

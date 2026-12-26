@@ -46,11 +46,15 @@ type Target struct {
 // State is the durable execution checkpoint for one app. Transition policy is
 // deliberately owned by the caller.
 type State struct {
-	Active    Target    `json:"active"`
-	Pending   Target    `json:"pending"`
-	Stage     string    `json:"stage,omitempty"`
-	UpdatedAt time.Time `json:"updatedAt"`
-	Reason    string    `json:"reason,omitempty"`
+	// Retain the attempted operation even after rollback clears Pending.
+	AttemptID       string    `json:"attemptId,omitempty"`
+	AttemptRevision string    `json:"attemptRevision,omitempty"`
+	Retiring        Target    `json:"retiring,omitempty"`
+	Active          Target    `json:"active"`
+	Pending         Target    `json:"pending"`
+	Stage           string    `json:"stage,omitempty"`
+	UpdatedAt       time.Time `json:"updatedAt"`
+	Reason          string    `json:"reason,omitempty"`
 }
 
 // Update serializes a short read-modify-publish operation for app. Callback,
@@ -295,6 +299,9 @@ func validateState(state State, requireTimestamp bool) error {
 	}
 	if requireTimestamp && state.UpdatedAt.IsZero() {
 		return fmt.Errorf("%w: missing update time", ErrInvalid)
+	}
+	if err := validateTarget(state.Retiring); err != nil {
+		return ErrInvalid
 	}
 	if err := validateTarget(state.Active); err != nil {
 		return fmt.Errorf("%w: invalid active target: %v", ErrInvalid, err)

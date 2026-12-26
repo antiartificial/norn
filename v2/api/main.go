@@ -834,8 +834,10 @@ func main() {
 		r.Post("/v1/auth/step-up/challenges/{id}/verify", h.VerifyStepUpChallenge)
 		r.Get("/v1/apps", h.ListApps)
 		r.Post("/v1/apps", h.CreateApp)
-		if err := registerLaunch(r, os.Getenv("NORN_LAUNCH_CONFIG")); err != nil {
-			log.Fatal(err)
+		if !cfg.IsAppCatalogReadOnly() && !cfg.IsFleetAuthorityOnly() {
+			if err := registerLaunchLocal(r, os.Getenv("NORN_LAUNCH_CONFIG"), localExecutorRoot(cfg)); err != nil {
+				log.Fatal(err)
+			}
 		}
 		r.With(handler.ValidateAppID).Get("/v1/apps/{id}", h.GetApp)
 		r.With(handler.ValidateAppID).Get("/v1/apps/{id}/scale-status", h.GetAppScaleStatus)
@@ -2863,11 +2865,6 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 			"operations": "/api/v1/operations/{id}", "mutationAudit": "/api/v1/audit/mutations", "fleetValidation": "/api/v1/fleet/validate", "fleetNodePools": "/api/v1/fleet/node-pools", "fleetPlans": "/api/v1/fleet/plans", "fleetReconciliations": "/api/v1/fleet/plans/{planID}/reconciliations", "fleetRunnerAttempts": "/api/v1/fleet/plans/{planID}/attempts", "fleetGitHub": "/api/v1/fleet/github", "fleetGitHubPullRequest": "/api/v1/fleet/plans/{planID}/github/pull-request", "fleetGitHubDispatch": "/api/v1/fleet/plans/{planID}/github/dispatch", "fleetGitHubReconcile": "/api/v1/fleet/plans/{planID}/github/reconcile", "fleetTargets": "/api/v1/fleet/targets", "fleetResources": "/api/v1/fleet/resources",
 		}
 		features, endpoints = withExternalFleetAdmissionCapabilities(cfg, features, endpoints)
-		if os.Getenv("NORN_LAUNCH_CONFIG") != "" && !cfg.IsAppCatalogReadOnly() {
-			features = append(features, "guided-launch-v1")
-			endpoints["launchReviews"] = "/api/v1/launch/reviews"
-			endpoints["launchInbox"] = "/api/v1/launch/inbox"
-		}
 		features, endpoints = withFleetExecutorCapabilities(features, endpoints)
 		if cfg.FleetProtectedTerminalVerifierReadEnabled && cfg.FleetGitHubRepository == protectedTerminalVerifierRepository {
 			features = append(features, "fleet-protected-terminal-verifier-read-v1")
@@ -2930,6 +2927,18 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 		endpoints["releaseRollbacks"] = "/api/v1/apps/{id}/releases/rollbacks"
 	}
 	features, endpoints = withExternalFleetAdmissionCapabilities(cfg, features, endpoints)
+	if os.Getenv("NORN_LAUNCH_CONFIG") != "" && !cfg.IsAppCatalogReadOnly() {
+		features = append(features, "guided-launch-v1")
+		endpoints["launchReviews"] = "/api/v1/launch/reviews"
+		endpoints["launchInbox"] = "/api/v1/launch/inbox"
+		if localExecutorRoot(cfg) != "" {
+			if alias := localLaunchOperator(r); alias != "" {
+				principalInfo["launchOperator"] = alias
+			}
+			features = append(features, "launch-executor-local-v1")
+			endpoints["launchDeployment"] = "/api/v1/launch/reviews/{id}/deployment"
+		}
+	}
 	if cfg.IsAppCatalogReadOnly() {
 		features = withoutCapability(features, "app-creation")
 		features = append(features, "app-catalog-read-only-v1")

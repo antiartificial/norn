@@ -393,6 +393,40 @@ describe('GuidedLaunch', () => {
     expect(apiCalls(fetch)[2][1]?.method).toBeUndefined()
   })
 
+  it('mounts local execution only for an enabled matching rehearsed requester receipt', async () => {
+    const exactReview = reviewResponse(discovered)
+    exactReview.id = '1'.repeat(32)
+    exactReview.digest = `sha256:${'2'.repeat(64)}`
+    const exactReceipt = {
+      ...receipt('rehearsed', { decider: 'admin-2', operationId: 'dry-run-7' }),
+      reviewId: exactReview.id,
+      digest: exactReview.digest,
+    }
+    const grant = {
+      reviewId: exactReview.id,
+      digest: exactReview.digest,
+      revision,
+      artifact: `sha256:${'4'.repeat(64)}`,
+      target: 'local-guest',
+      status: 'ready',
+      operationId: 'local-operation-1',
+      activeRevision: '',
+      observedAt: '',
+      reason: '',
+      canDeploy: true,
+      canRecover: false,
+    }
+    const fetch = mockFetch(json(exactReview), json(exactReceipt), json({ error: 'not found' }, 404), json(grant))
+    render(<GuidedLaunch executorEnabled />)
+
+    fireEvent.change(screen.getByLabelText('Review ID'), { target: { value: exactReview.id } })
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }))
+
+    expect(await screen.findByText('Shared local executor')).toBeInTheDocument()
+    expect(apiCalls(fetch)[3][0]).toBe(`/api/v1/launch/reviews/${exactReview.id}/deployment`)
+    expect(screen.getByText(/This step runs on the local guest. It requires a grant for this review/i)).toBeInTheDocument()
+  })
+
   it('keeps a recovered review usable when status recovery fails', async () => {
     mockFetch(json(reviewResponse(discovered)), json({ error: 'status temporarily unavailable' }, 503))
     render(<GuidedLaunch />)

@@ -34,6 +34,7 @@ var (
 // Runtime addresses one isolated nerdctl namespace in the disposable lab.
 type Runtime struct {
 	Namespace string
+	FenceDir  string
 }
 
 type commandRunner interface {
@@ -135,6 +136,10 @@ func (runtime Runtime) Start(ctx context.Context, name, revision, role, fault st
 		}
 	} else if port != 0 {
 		return errors.New("worker port must be zero")
+	} else if runtime.FenceDir != "" {
+		if err := validateFenceDir(runtime.FenceDir); err != nil {
+			return err
+		}
 	}
 
 	args := []string{
@@ -146,6 +151,12 @@ func (runtime Runtime) Start(ctx context.Context, name, revision, role, fault st
 	if role == "endpoint" {
 		args = append(args, "--publish", fmt.Sprintf("127.0.0.1:%d:8080", port))
 	} else {
+		if runtime.FenceDir != "" {
+			args = append(args,
+				"--mount", "type=bind,src="+runtime.FenceDir+",dst=/fence,ro",
+				"--env", "NORN_WORKER_ID="+name,
+			)
+		}
 		args = append(args, "--net", "none")
 	}
 	args = append(args, imageReference(revision), role)
@@ -153,6 +164,28 @@ func (runtime Runtime) Start(ctx context.Context, name, revision, role, fault st
 		return fmt.Errorf("start launch container: %w", err)
 	}
 	return nil
+}
+
+// ProbeWork invokes the fixed work command in an owned, fenced worker
+// container. An unconfigured runtime cannot run work.
+func (runtime Runtime) ProbeWork(ctx context.Context, name string) (string, error) {
+	if err := runtime.validate(); err != nil {
+		return "", err
+	}
+	if err := runtime.validateOwnedName(name); err != nil {
+		return "", err
+	}
+	if runtime.FenceDir == "" {
+		return "", errors.New("launch worker fence is not configured")
+	}
+	if err := validateFenceDir(runtime.FenceDir); err != nil {
+		return "", err
+	}
+	output, err := runtime.nerdctl(ctx, "exec", name, "/workload", "work")
+	if err != nil {
+		return "", fmt.Errorf("probe launch work: %w", err)
+	}
+	return strings.TrimSpace(string(output)), nil
 }
 
 // ProbeWorker invokes the fixed probe command in an owned worker container.
@@ -223,6 +256,26 @@ func validateArchive(archive string) error {
 	info, err := os.Stat(archive)
 	if err != nil || !info.Mode().IsRegular() {
 		return errors.New("launch image archive must be a regular file")
+	}
+	return nil
+}
+
+func validateFenceDir(path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.Contains(path, ",") {
+		return errors.New("launch worker fence must be a safe clean absolute path")
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("launch worker fence must be a directory")
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		// The rootless worker traverses the mounted subdirectory only. The
+		// parent remains private and is never exposed inside the container.
+		parent, err := os.Lstat(filepath.Dir(path))
+		if filepath.Base(path) == "fence" && info.Mode().Perm() == 0755 && err == nil && parent.IsDir() && parent.Mode().Perm() == 0700 {
+			return nil
+		}
+		return errors.New("launch worker fence must be private")
 	}
 	return nil
 }

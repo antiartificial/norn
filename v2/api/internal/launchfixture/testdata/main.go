@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"syscall"
 	"time"
 )
 
@@ -16,15 +18,20 @@ var revision = "unversioned"
 
 const (
 	// Fixed test controls are optional and never require operator secrets.
-	faultControl  = "NORN_TEST_FAULT"
-	testDirectory = "NORN_TEST_TMPDIR"
-	pollInterval  = 10 * time.Millisecond
-	probeTimeout  = 2 * time.Second
+	faultControl   = "NORN_TEST_FAULT"
+	testDirectory  = "NORN_TEST_TMPDIR"
+	workerIDEnv    = "NORN_WORKER_ID"
+	fenceLockPath  = "/fence/lock"
+	fenceOwnerPath = "/fence/owner"
+	pollInterval   = 10 * time.Millisecond
+	probeTimeout   = 2 * time.Second
 )
+
+var workerIDPattern = regexp.MustCompile(`^norn-lab-shared-[0-9a-f]{16}-w$`)
 
 func main() {
 	if len(os.Args) != 2 {
-		fail(errors.New("expected exactly one of: endpoint, worker, probe"))
+		fail(errors.New("expected exactly one of: endpoint, worker, probe, work"))
 	}
 
 	var err error
@@ -35,12 +42,42 @@ func main() {
 		err = runWorker()
 	case "probe":
 		err = runProbe()
+	case "work":
+		err = runWork()
 	default:
 		err = fmt.Errorf("unknown mode %q", os.Args[1])
 	}
 	if err != nil {
 		fail(err)
 	}
+}
+
+func runWork() error {
+	return runWorkAt(fenceLockPath, fenceOwnerPath, os.Getenv(workerIDEnv), os.Stdout)
+}
+
+func runWorkAt(lockPath, ownerPath, workerID string, output interface{ Write([]byte) (int, error) }) error {
+	lock, err := os.Open(lockPath)
+	if err != nil {
+		return fmt.Errorf("open fence lock: %w", err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH); err != nil {
+		return fmt.Errorf("lock fence: %w", err)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	owner, err := os.ReadFile(ownerPath)
+	if err != nil {
+		return fmt.Errorf("read fence owner: %w", err)
+	}
+	if !workerIDPattern.Match(owner) || workerID != string(owner) {
+		return errors.New("work entitlement denied")
+	}
+	if _, err := fmt.Fprintln(output, revision); err != nil {
+		return fmt.Errorf("print revision: %w", err)
+	}
+	return nil
 }
 
 func fail(err error) {
