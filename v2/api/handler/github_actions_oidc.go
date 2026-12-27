@@ -410,12 +410,19 @@ func githubJWKPublicKey(item githubJWK) (interface{}, error) {
 }
 
 func (h *Handler) authorizeGitHubActionsClaims(c *githubActionsClaims, request githubActionsExchangeRequest) (CIIdentity, error) {
-	if c.Environment == "work-pilot" && (!h.cfg.IsWorkPilotAuthority() || request.Scope != ScopeFleetOperate || request.Environment != "staging" ||
+	pilotAdmission := c.Environment == "work-pilot" && h.cfg.IsWorkPilotAuthority() &&
+		h.cfg.FleetGitHubPilotRunID == "pilot2612261645" && h.cfg.FleetGitHubEnvironment == "staging" && h.cfg.FleetGitHubRepository == "antiartificial/norn-fleet" &&
+		request.Scope == ScopeFleetExternalAdmission && request.App == "hello-norn-mysql" &&
+		h.cfg.ExternalFleetAdmissionApp == request.App && h.cfg.ExternalFleetAdmissionNamespace == "norn-pilot-pilot2612261645" &&
+		request.Intent == "apply" && c.EventName == "workflow_dispatch" && c.RunAttempt == "1" &&
+		c.Repository == "antiartificial/norn-fleet" && c.RepositoryID == "1344250967" && c.RepositoryOwnerID == "3674118" &&
+		c.SHA == c.WorkflowSHA
+	if c.Environment == "work-pilot" && (!h.cfg.IsWorkPilotAuthority() || (request.Scope != ScopeFleetOperate && !pilotAdmission) || request.Environment != "staging" ||
 		(request.Intent != "apply" && request.Intent != "recover") || c.WorkflowRef != c.Repository+"/.github/workflows/"+request.Intent+".yml@refs/heads/main") {
 		return CIIdentity{}, fmt.Errorf("pilot claims require the matching disposable authority and workflow")
 	}
 	workEnvironment := c.Environment == "work-staging" || (c.Environment == "work-pilot" && h.cfg.IsWorkPilotAuthority())
-	fleetAuthorityEnvironmentAlias := h.cfg.IsFleetAuthorityOnly() && request.Scope == ScopeFleetOperate && request.Environment == "staging" && workEnvironment
+	fleetAuthorityEnvironmentAlias := h.cfg.IsFleetAuthorityOnly() && (request.Scope == ScopeFleetOperate || pilotAdmission) && request.Environment == "staging" && workEnvironment
 	if (c.Environment != request.Environment && !fleetAuthorityEnvironmentAlias) || !matchesAny(c.Ref, h.cfg.GitHubActionsAllowedRefs) || !matchesAny(c.EventName, h.cfg.GitHubActionsAllowedEvents) {
 		return CIIdentity{}, fmt.Errorf("GitHub Actions ref, event, or environment is not allowlisted")
 	}
