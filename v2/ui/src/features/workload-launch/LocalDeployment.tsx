@@ -4,7 +4,10 @@ import { ApiError } from '../../lib/api.ts'
 import { clearDurableIntent, durableIntent, type DurableIntent } from '../../lib/durableIntent.ts'
 import { actOnLocalDeployment, getLocalDeployment, type LocalDeploymentAction, type LocalDeploymentReceipt } from './LocalDeployment.ts'
 
+import './guided-launch.css'
+
 interface LocalDeploymentProps {
+  recheckEvidence?: (id: string) => Promise<boolean>
   reviewId: string
   digest: string
   revision: string
@@ -14,7 +17,7 @@ type FailedAttempt =
   | { kind: 'retryable'; action: LocalDeploymentAction; intent: DurableIntent; message: string }
   | { kind: 'terminal'; message: string }
 
-export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentProps) {
+export function LocalDeployment({ reviewId, digest, revision, recheckEvidence }: LocalDeploymentProps) {
   const [receipt, setReceipt] = useState<LocalDeploymentReceipt | null>(null)
   const [loading, setLoading] = useState(true)
   const [missing, setMissing] = useState(false)
@@ -72,7 +75,12 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
     setNotice(null)
     setError(null)
     try {
-      const next = await getLocalDeployment({ reviewId, digest, revision })
+      let next = await getLocalDeployment({ reviewId, digest, revision })
+      if (token === requestSequence.current && next.reason === 'review_recheck_required' && recheckEvidence) {
+        if (await recheckEvidence(reviewId) && token === requestSequence.current) {
+          next = await getLocalDeployment({ reviewId, digest, revision })
+        }
+      }
       if (token === requestSequence.current) {
         setReceipt(next)
         setMissing(false)
@@ -169,7 +177,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
     {receipt && <article className="guided-launch-approval-card guided-local-deployment">
       <header>
         <div><strong>Shared local executor</strong><small>Local guest only</small></div>
-        <span className={`guided-local-status is-${receipt.status}`}>{receipt.status}</span>
+        <span className={`guided-local-status is-${receipt.status}`}>{receipt.status === 'rolled-back' ? 'Rolled back' : receipt.status}</span>
       </header>
       <div className="guided-local-revisions">
         <section aria-label="Active revision">
@@ -181,7 +189,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
         <section aria-label="Candidate revision">
           <span>Candidate</span>
           <strong>{shortRevision(receipt.revision)}</strong>
-          <small>{receipt.activeRevision === receipt.revision ? 'Matches active revision' : 'Awaiting local execution'}</small>
+          <small>{receipt.activeRevision === receipt.revision ? 'Matches active revision' : receipt.status === 'rolled-back' ? 'Not promoted' : 'Awaiting local execution'}</small>
         </section>
       </div>
       <div className={`guided-local-guidance${isDeployBlocked(receipt) ? ' is-blocked' : ''}`} role="note">
@@ -193,11 +201,13 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
           <span>These are the last known details. Check execution status before starting another operation.</span>
         </> : <>
           <strong>{guidanceTitle(receipt)}</strong>
-          <span>{nextRecoveryAction(receipt)}</span>
+          <span>{recheckEvidence && receipt.reason === 'review_recheck_required'
+            ? 'Guest checks are incomplete. Refresh execution status to check again without deploying. If still blocked, check inventory and review evidence.'
+            : nextRecoveryAction(receipt)}</span>
         </>}
       </div>
       <div className="guided-launch-actions guided-local-actions">
-        {primaryAction === 'deploy' && <Button type="button" size="sm" variant="primary" disabled={pending !== null} onClick={() => setConfirming('deploy')}>Deploy to local guest</Button>}
+        {primaryAction === 'deploy' && <Button type="button" size="sm" variant="primary" disabled={pending !== null} onClick={() => setConfirming('deploy')}>{receipt.status === 'rolled-back' ? 'Review and retry' : 'Deploy to local guest'}</Button>}
         {primaryAction === 'recover' && <Button type="button" size="sm" variant="danger" disabled={pending !== null} onClick={() => setConfirming('recover')}>Recover local guest</Button>}
         {failure?.kind === 'retryable' && <Button type="button" size="sm" variant="primary" disabled={pending !== null} onClick={() => void execute(failure.action, failure.intent)}>Retry same attempt</Button>}
         {refreshButton}
@@ -270,7 +280,7 @@ function nextRecoveryAction(receipt: LocalDeploymentReceipt): string {
     : 'Confirm repair is enabled or manual, then refresh execution status.'
   if (receipt.status === 'verified') return 'Deployment verified. No further action is needed.'
   if (receipt.canDeploy) return receipt.status === 'rolled-back'
-    ? 'Review the failed attempt in execution history. Confirming deployment starts a new attempt.'
+    ? 'Review the candidate before retrying. Confirming starts a new attempt.'
     : 'Review the revision and artifact before confirming deployment.'
   return 'Refresh status after the operator resolves the hold.'
 }
@@ -344,6 +354,7 @@ function humanReason(reason: string): string {
     inventory_unavailable: 'Guest inventory is unavailable',
     admission_hold: 'Admission hold',
     review_recheck_required: 'Review required',
+    worker_canary_failed: 'Worker canary failed',
     transport_lost: 'Connection was interrupted',
   }
   return labels[reason] ?? statusLabel(reason.replaceAll('_', ' '))
