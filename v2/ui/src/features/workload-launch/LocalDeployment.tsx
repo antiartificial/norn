@@ -67,6 +67,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
     setConfirming(null)
     setPending('refresh')
     setLoading(true)
+    setMissing(false)
     setFailure(null)
     setNotice(null)
     setError(null)
@@ -96,7 +97,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
 
   async function execute(action: LocalDeploymentAction, retryIntent?: DurableIntent) {
     if (!receipt || pendingRef.current || error || (failure && !retryIntent)) return
-    if (((action === 'deploy' && (!receipt.canDeploy || isDeployBlocked(receipt))) || (action === 'recover' && !receipt.canRecover))) return
+    if (availableAction(receipt) !== action) return
     const before = receipt
     const intent = retryIntent ?? durableIntent(`launch-review:${reviewId}:local-execution:${action}`, {
       reviewId,
@@ -141,7 +142,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
           setNotice('The reply was lost, but the execution state was recovered safely without another submission.')
           return
         }
-        if (action === 'deploy' ? !reconciled.canDeploy || isDeployBlocked(reconciled) : !reconciled.canRecover) {
+        if (availableAction(reconciled) !== action) {
           setFailure({ kind: 'terminal', message: 'The attempt is on hold. Refresh status before continuing.' })
           return
         }
@@ -154,14 +155,17 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
     }
   }
 
-  const canDeploy = Boolean(receipt?.canDeploy && !isDeployBlocked(receipt) && !error && !failure)
-  const canRecover = Boolean(receipt?.canRecover && !error && !failure)
-  const primaryAction = canRecover ? 'recover' : canDeploy ? 'deploy' : null
+  const primaryAction = receipt && !error && !failure ? availableAction(receipt) : null
+  const refreshButton = <Button type="button" size="sm"
+    variant={!primaryAction && failure?.kind !== 'retryable' ? 'primary' : 'secondary'}
+    loading={pending === 'refresh'} disabled={pending !== null}
+    onClick={() => void refresh()}>Refresh execution status</Button>
 
   return <section className="guided-launch-section" aria-labelledby="guided-local-execution-title">
     <div className="guided-launch-step"><span>5</span><div><strong id="guided-local-execution-title">Local execution</strong><p>This step runs on the local guest. It requires a grant for this review.</p></div></div>
     {loading && !receipt && <p className="guided-launch-empty" role="status">Checking the local execution grant…</p>}
     {missing && <div className="guided-launch-notice" role="status">No local execution grant exists for this rehearsed review.</div>}
+    {!receipt && (missing || error) && refreshButton}
     {receipt && <article className="guided-launch-approval-card guided-local-deployment">
       <header>
         <div><strong>Shared local executor</strong><small>Local guest only</small></div>
@@ -181,13 +185,22 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
         </section>
       </div>
       <div className={`guided-local-guidance${isDeployBlocked(receipt) ? ' is-blocked' : ''}`} role="note">
-        <strong>{guidanceTitle(receipt)}</strong>
-        <span>{nextRecoveryAction(receipt)}</span>
+        {failure?.kind === 'retryable' ? <>
+          <strong>Outcome unknown</strong>
+          <span>Refresh to check the last attempt. Retrying sends the same request with its original key.</span>
+        </> : error || failure ? <>
+          <strong>Refresh before continuing</strong>
+          <span>These are the last known details. Check execution status before starting another operation.</span>
+        </> : <>
+          <strong>{guidanceTitle(receipt)}</strong>
+          <span>{nextRecoveryAction(receipt)}</span>
+        </>}
       </div>
       <div className="guided-launch-actions guided-local-actions">
         {primaryAction === 'deploy' && <Button type="button" size="sm" variant="primary" disabled={pending !== null} onClick={() => setConfirming('deploy')}>Deploy to local guest</Button>}
         {primaryAction === 'recover' && <Button type="button" size="sm" variant="danger" disabled={pending !== null} onClick={() => setConfirming('recover')}>Recover local guest</Button>}
-        <Button type="button" size="sm" loading={pending === 'refresh'} disabled={pending !== null} onClick={() => void refresh()}>Refresh execution status</Button>
+        {failure?.kind === 'retryable' && <Button type="button" size="sm" variant="primary" disabled={pending !== null} onClick={() => void execute(failure.action, failure.intent)}>Retry same attempt</Button>}
+        {refreshButton}
       </div>
       <details className="guided-local-details">
         <summary>Technical details</summary>
@@ -221,7 +234,7 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
     </article>}
     {announcement && <div className="guided-local-announcement" role="status">{announcement}</div>}
     {notice && <div className="guided-launch-notice" role="status">{notice}</div>}
-    {failure && <div className="guided-launch-error" role="alert"><span>{failure.message}</span>{failure.kind === 'retryable' && <Button type="button" size="sm" disabled={pending !== null} onClick={() => void execute(failure.action, failure.intent)}>Retry same attempt</Button>}</div>}
+    {failure && <div className="guided-launch-error" role="alert">{failure.message}</div>}
     {error && <div className="guided-launch-error" role="alert">{error}</div>}
     <ConfirmDialog
       open={confirming !== null}
@@ -236,20 +249,28 @@ export function LocalDeployment({ reviewId, digest, revision }: LocalDeploymentP
   </section>
 }
 
+function availableAction(receipt: LocalDeploymentReceipt): LocalDeploymentAction | null {
+  if (receipt.status === 'running') return null
+  if (receipt.canRecover) return 'recover'
+  if (receipt.status === 'attention' || receipt.status === 'interrupted' || receipt.status === 'verified') return null
+  return receipt.canDeploy && !isDeployBlocked(receipt) ? 'deploy' : null
+}
+
 function nextRecoveryAction(receipt: LocalDeploymentReceipt): string {
   if (receipt.reason === 'inventory_clock_skew') return 'The guest clock is ahead. Sync the guest clock, then refresh execution status.'
   if (receipt.reason === 'inventory_unavailable') return 'Guest inventory is unavailable. Restore inventory reporting, then refresh execution status.'
   if (receipt.reason === 'review_recheck_required') return 'The review no longer passes preflight. Refresh the evidence and review the deployment again.'
   if (receipt.reason === 'admission_hold') return 'An admission hold blocks deployment. Resolve the hold, then refresh execution status.'
   if (receipt.status === 'running') return 'Verification is in progress. This view refreshes automatically.'
+  if (receipt.canRecover) return 'Review the last attempt, then confirm recovery to reconcile the guest with its saved state.'
+  if (receipt.status === 'interrupted' || receipt.status === 'attention') return 'Refresh execution status to check whether recovery is available. Leave the current revision in place.'
   if (healthHold(receipt)) return 'Check the active worker, then refresh status before continuing.'
   if (repairHold(receipt)) return receipt.diagnostics?.repair === 'paused'
     ? 'Repair is paused. Review the last attempt and resolve the repair failure before deploying.'
     : 'Confirm repair is enabled or manual, then refresh execution status.'
-  if (receipt.canRecover) return 'Review the last attempt, then confirm recovery to reconcile the guest with its saved state.'
   if (receipt.status === 'verified') return 'Deployment verified. No further action is needed.'
   if (receipt.canDeploy) return receipt.status === 'rolled-back'
-    ? 'The previous revision is active. Review the failure before trying again.'
+    ? 'Review the failed attempt in execution history. Confirming deployment starts a new attempt.'
     : 'Review the revision and artifact before confirming deployment.'
   return 'Refresh status after the operator resolves the hold.'
 }
@@ -276,7 +297,9 @@ function guidanceTitle(receipt: LocalDeploymentReceipt): string {
   if (receipt.status === 'running') return 'Deployment is running'
   if (healthHold(receipt)) return 'Check active revision health'
   if (repairHold(receipt)) return receipt.diagnostics?.repair === 'paused' ? 'Repair is paused' : 'Check repair mode'
-  if (receipt.canRecover) return 'Recovery is available'
+  if (receipt.canRecover) return receipt.reason ? `${humanReason(receipt.reason)}. Recovery is available` : 'Recovery is available'
+  if (receipt.status === 'interrupted' || receipt.status === 'attention') return receipt.reason ? humanReason(receipt.reason) : 'Execution needs attention'
+  if (receipt.status === 'rolled-back') return receipt.reason ? `Rolled back · ${humanReason(receipt.reason)}` : 'Deployment rolled back'
   if (receipt.status === 'verified') return 'Active revision verified'
   if (receipt.canDeploy) return 'Ready for confirmation'
   return 'Operator action required'
@@ -349,7 +372,6 @@ function changedAfterAttempt(before: LocalDeploymentReceipt, after: LocalDeploym
   return before.status !== after.status
     || before.operationId !== after.operationId
     || before.activeRevision !== after.activeRevision
-    || before.observedAt !== after.observedAt
 }
 
 function deploymentError(caught: unknown): string {
