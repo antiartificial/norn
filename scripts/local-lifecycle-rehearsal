@@ -1,0 +1,6 @@
+#!/bin/sh
+# Runs without cloud credentials or guest access. Requires a warm Go module cache.
+set -eu
+cd "$(dirname "$0")/../v2/api"
+export GOWORK=off GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOENV=off
+go test -mod=readonly -race -count=1 -v ./internal/labprovider ./internal/labtopology ./internal/labretire ./internal/launchexec

@@ -66,9 +66,9 @@ it.runIf(file)('deploys the baseline or retries the rolled-back local candidate'
       expect(saved.diagnostics.health).toBe('healthy')
       return
     }
-    const button = await screen.findByRole('button', { name: recovery ? 'Recover local guest' : 'Deploy to local guest' }, { timeout: 10000 })
+    const button = await screen.findByRole('button', { name: recovery ? 'Recover local guest' : candidate ? 'Review and retry' : 'Deploy to local guest' }, { timeout: 10000 })
     const panel = within(button.closest('article'))
-    expect(panel.getByText(recovery ? 'attention' : candidate ? 'rolled-back' : 'ready', { selector: 'header span' })).toBeTruthy()
+    expect(panel.getByText(recovery ? 'attention' : candidate ? 'Rolled back' : 'ready', { selector: 'header span' })).toBeTruthy()
     if (candidate) {
       expect(panel.getByText('Execution history')).toBeTruthy()
       expect(panel.getByText(info.combinedRevision)).toBeTruthy()
@@ -80,7 +80,7 @@ it.runIf(file)('deploys the baseline or retries the rolled-back local candidate'
       await screen.findByRole('button', { name: 'Retry same attempt' }, { timeout: 45000 })
       return
     }
-    await panel.findByText(recovery ? 'rolled-back' : 'verified', { selector: 'header span' }, { timeout: 45000 })
+    await panel.findByText(recovery ? 'Rolled back' : 'verified', { selector: 'header span' }, { timeout: 45000 })
     if (mode === 'lost') await screen.findByText(/reply was lost/i)
     const saved = await apiFetch('/api/v1/launch/reviews/' + review + '/deployment')
     expect(saved.timeline[0].stage).toBe(saved.status)

@@ -15,6 +15,68 @@ afterEach(() => {
 })
 
 describe('LocalDeployment', () => {
+  it('requires an independent ready read after a guest recheck', async () => {
+    mockFetch(json(deploymentReceipt({ reason: 'review_recheck_required' })),
+      json(deploymentReceipt({ reason: 'admission_hold' })))
+    const probe = vi.fn().mockResolvedValue(true)
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} recheckEvidence={probe} />)
+    expect(await screen.findByText(/resolve the hold/i)).toBeInTheDocument()
+    expect(probe).toHaveBeenCalledWith(reviewId)
+    expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).toBeNull()
+  })
+
+  it.each([404, 503])('can refresh after the initial grant read returns %i without submitting', async status => {
+    const fetch = mockFetch(json({ error: 'unavailable' }, status), json(deploymentReceipt()))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Refresh execution status' }))
+
+    expect(await screen.findByRole('button', { name: 'Deploy to local guest' })).toBeEnabled()
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
+  })
+
+  it('requires fresh recovery eligibility after interruption and never auto-posts on refresh', async () => {
+    const interrupted = deploymentReceipt({ status: 'interrupted', reason: 'transport_lost', canDeploy: true })
+    const fetch = mockFetch(json(interrupted), json({ ...interrupted, canRecover: true }))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+
+    expect(await screen.findByRole('note')).toHaveTextContent(/Connection was interrupted.*Refresh execution status/)
+    expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh execution status' }))
+    expect(await screen.findByRole('button', { name: 'Recover local guest' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).not.toBeInTheDocument()
+    expect(fetch.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
+  })
+
+  it('keeps the original request when reconciliation only advances the observation time', async () => {
+    const fetch = mockFetch(json(deploymentReceipt()), new TypeError('offline'),
+      json(deploymentReceipt({ observedAt: '2026-12-25T12:30:00Z' })),
+      json(deploymentReceipt({ status: 'running', canDeploy: true, canRecover: true })))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Deploy to local guest' }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm local deployment' }))
+    const retry = await screen.findByRole('button', { name: 'Retry same attempt' })
+    expect(screen.getByRole('note')).toHaveTextContent(/original key/)
+    fireEvent.click(retry)
+    fireEvent.click(retry)
+    await screen.findByText('running')
+    expect(screen.queryByRole('button', { name: /deploy to local|recover local|retry same/i })).not.toBeInTheDocument()
+    const posts = fetch.mock.calls.filter(([, init]) => init?.method === 'POST')
+    expect(posts).toHaveLength(2)
+    expect(new Headers(posts[1][1]?.headers).get('Idempotency-Key')).toBe(new Headers(posts[0][1]?.headers).get('Idempotency-Key'))
+  })
+
+  it('distinguishes a new attempt after a rollback from replaying an unknown outcome', async () => {
+    mockFetch(json(deploymentReceipt({ status: 'rolled-back', reason: 'worker_canary_failed' })))
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
+    expect(await screen.findByText('Rolled back', { selector: 'header span' })).toBeVisible()
+    expect(screen.getByText('Not promoted')).toBeVisible()
+    expect(await screen.findByRole('note')).toHaveTextContent(/Rolled back.*Worker canary failed.*new attempt/)
+    expect(screen.getByRole('button', { name: 'Review and retry' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Retry same attempt' })).not.toBeInTheDocument()
+  })
+
   it('reads the separate exact grant and posts only after explicit confirmation', async () => {
     const fetch = mockFetch(json(deploymentReceipt()), json(deploymentReceipt({ status: 'running', canDeploy: false })))
     render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)

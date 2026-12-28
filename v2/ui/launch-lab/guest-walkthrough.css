@@ -1,0 +1,10 @@
+.guest-walkthrough { height: 100dvh; overflow: auto; padding: clamp(12px, 4vw, 36px); }
+.guest-walkthrough > * { max-width: 760px; margin-inline: auto; }
+.guest-walkthrough > header { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+.guest-walkthrough h1 { font-size: 22px; letter-spacing: -.025em; margin: 0; }
+.guest-walkthrough [role="group"] { display: flex; gap: 4px; background: var(--surface-2); padding: 3px; border-radius: var(--radius); }
+.guest-walkthrough button[aria-pressed] { background: transparent; color: var(--text-2); font: inherit; font-size: 13px; font-weight: 550; border: 0; border-radius: var(--radius-sm); padding: 8px 12px; cursor: pointer; }
+.guest-walkthrough button[aria-pressed]:hover { color: var(--text-1); }
+.guest-walkthrough button[aria-pressed="true"] { background: var(--surface-3); color: var(--text-1); box-shadow: 0 1px 3px #0002; }
+.guest-walkthrough > .guided-launch-section { margin-inline: auto; border: 0; padding: 0; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.guest-walkthrough .guided-launch-step { display: none; }
