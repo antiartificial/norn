@@ -15,6 +15,16 @@ afterEach(() => {
 })
 
 describe('LocalDeployment', () => {
+  it('requires an independent ready read after a guest recheck', async () => {
+    mockFetch(json(deploymentReceipt({ reason: 'review_recheck_required' })),
+      json(deploymentReceipt({ reason: 'admission_hold' })))
+    const probe = vi.fn().mockResolvedValue(true)
+    render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} recheckEvidence={probe} />)
+    expect(await screen.findByText(/resolve the hold/i)).toBeInTheDocument()
+    expect(probe).toHaveBeenCalledWith(reviewId)
+    expect(screen.queryByRole('button', { name: 'Deploy to local guest' })).toBeNull()
+  })
+
   it.each([404, 503])('can refresh after the initial grant read returns %i without submitting', async status => {
     const fetch = mockFetch(json({ error: 'unavailable' }, status), json(deploymentReceipt()))
     render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
@@ -60,8 +70,10 @@ describe('LocalDeployment', () => {
   it('distinguishes a new attempt after a rollback from replaying an unknown outcome', async () => {
     mockFetch(json(deploymentReceipt({ status: 'rolled-back', reason: 'worker_canary_failed' })))
     render(<LocalDeployment reviewId={reviewId} digest={digest} revision={revision} />)
-    expect(await screen.findByRole('note')).toHaveTextContent(/Rolled back.*Worker Canary Failed.*new attempt/)
-    expect(screen.getByRole('button', { name: 'Deploy to local guest' })).toBeEnabled()
+    expect(await screen.findByText('Rolled back', { selector: 'header span' })).toBeVisible()
+    expect(screen.getByText('Not promoted')).toBeVisible()
+    expect(await screen.findByRole('note')).toHaveTextContent(/Rolled back.*Worker canary failed.*new attempt/)
+    expect(screen.getByRole('button', { name: 'Review and retry' })).toBeEnabled()
     expect(screen.queryByRole('button', { name: 'Retry same attempt' })).not.toBeInTheDocument()
   })
 
