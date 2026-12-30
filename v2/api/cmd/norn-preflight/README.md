@@ -27,3 +27,32 @@ The coordinator runs the repository offline rehearsal before and after this chan
 No fixture result permits enrollment, publishing routes, callbacks, recovery,
 retirement, spending, or any other live action. Domain-specific real-world checks
 and hosted validation are outside this command's scope.
+
+## Run the local lifecycle
+
+From the repository root, run `./scripts/local-lifecycle-rehearsal`. To run
+just the local preflight example from `v2/api`, use
+
+```sh
+go run ./cmd/norn-preflight -rehearse \
+  -evidence cmd/norn-preflight/testdata/complete.json -at 2026-12-30T12:00:00Z
+```
+
+After fixture validation, `-rehearse` exercises synthetic enrollment and an
+authenticated loopback callback, then retirement against temporary files.
+Each check has a 30-second timeout. Inspect `local_checks` and the exit code.
+`fixture_consistent` covers only the input. A failed check exits 1, and a
+successful rehearsal still grants no live authorization.
+
+To also verify an immutable local package, pair `-bundle /absolute/path` with
+a top-level `runner_sha256` object in the fixture. Supply independently trusted
+hex SHA-256 digests keyed by these relative paths. Both directories must have
+mode 0700. Use synthetic materials only.
+
+- 0700 files include `validator` and `db-companion`.
+- 0600 files include `requirements.lock`, `private/database-ca.pem`,
+  `private/runner-route`, `private/ssh-closure` and `private/callback`.
+
+Missing files, invalid pins or supplying just one of the two inputs blocks
+rehearsal. The package is checked without running it. The loopback exercise
+always uses its own synthetic bundle.

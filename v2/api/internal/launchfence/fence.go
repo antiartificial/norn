@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -239,7 +240,48 @@ func inspectRegular(path string, mode fs.FileMode) (fs.FileInfo, error) {
 	return info, nil
 }
 
-func acquire(ctx context.Context, path string, mode int) (*os.File, error) {
+// A writer publishing successive updates can reacquire flock between every
+// polling attempt by an already waiting reader. Queue local callers by fence
+// so a release hands off directly to a waiter. Flock remains authoritative
+// across processes; a failed nonblocking attempt gives up its turn so a
+// writer waiting on an external shared lock cannot block compatible readers.
+type localQueue struct {
+	turn  chan struct{}
+	users int
+}
+
+var queues = struct {
+	sync.Mutex
+	byPath map[string]*localQueue
+}{byPath: make(map[string]*localQueue)}
+
+func joinQueue(path string) *localQueue {
+	queues.Lock()
+	defer queues.Unlock()
+	q := queues.byPath[path]
+	if q == nil {
+		q = &localQueue{turn: make(chan struct{}, 1)}
+		queues.byPath[path] = q
+	}
+	q.users++
+	return q
+}
+
+func (q *localQueue) leave(path string) {
+	queues.Lock()
+	defer queues.Unlock()
+	q.users--
+	if q.users == 0 {
+		delete(queues.byPath, path)
+	}
+}
+
+type heldLock struct {
+	file  *os.File
+	queue *localQueue
+}
+
+func acquire(ctx context.Context, path string, mode int) (*heldLock, error) {
 	lock, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open lock: %w", err)
@@ -249,39 +291,45 @@ func acquire(ctx context.Context, path string, mode int) (*os.File, error) {
 		_ = lock.Close()
 		return nil, errors.New("lock is unsafe")
 	}
+	q := joinQueue(path)
 	for {
-		if err := ctx.Err(); err != nil {
+		select {
+		case <-ctx.Done():
+			q.leave(path)
 			_ = lock.Close()
-			return nil, err
+			return nil, ctx.Err()
+		case q.turn <- struct{}{}:
 		}
 		err = syscall.Flock(int(lock.Fd()), mode|syscall.LOCK_NB)
 		if err == nil {
+			held := &heldLock{file: lock, queue: q}
 			if err := ctx.Err(); err != nil {
-				release(lock)
+				release(held)
 				return nil, err
 			}
-			return lock, nil
+			return held, nil
 		}
+		<-q.turn
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+			q.leave(path)
 			_ = lock.Close()
 			return nil, fmt.Errorf("lock fence: %w", err)
 		}
-		timer := time.NewTimer(lockRetry)
 		select {
 		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
+			q.leave(path)
 			_ = lock.Close()
 			return nil, ctx.Err()
-		case <-timer.C:
+		case <-time.After(lockRetry):
 		}
 	}
 }
 
-func release(lock *os.File) {
-	_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	_ = lock.Close()
+func release(lock *heldLock) {
+	_ = syscall.Flock(int(lock.file.Fd()), syscall.LOCK_UN)
+	_ = lock.file.Close()
+	<-lock.queue.turn
+	lock.queue.leave(lock.file.Name())
 }
 
 func readOwner(path string) (string, error) {

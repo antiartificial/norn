@@ -3,4 +3,6 @@
 set -eu
 cd "$(dirname "$0")/../v2/api"
 export GOWORK=off GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOENV=off
-go test -mod=readonly -race -count=1 -v ./internal/labbootstrap ./internal/labidentity ./cmd/norn-preflight ./internal/labprovider ./internal/labtopology ./internal/labretire ./internal/launchexec
+go test -mod=readonly -race -count=1 -v ./internal/launchfence ./internal/labbootstrap ./internal/labidentity ./cmd/norn-preflight ./internal/labprovider ./internal/labtopology ./internal/labretire ./internal/launchexec
+go run -mod=readonly ./cmd/norn-preflight -rehearse \
+  -evidence cmd/norn-preflight/testdata/complete.json -at 2026-12-30T12:00:00Z
