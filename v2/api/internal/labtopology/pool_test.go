@@ -106,3 +106,27 @@ func TestInvalidInventoryAndDemand(t *testing.T) {
 		}
 	}
 }
+
+func TestContinuityDuringScaleFailureAndRecovery(t *testing.T) {
+	p := pool(t)
+	check(t, p.CheckContinuity())
+	check(t, p.Add(Node{ID: "c", Domain: "east", Capacity: 4}))
+	check(t, p.CheckContinuity()) // an unready addition cannot consume baseline capacity
+	check(t, p.SetReady("c", true))
+	check(t, p.SetReady("a", false))
+	check(t, p.CheckContinuity()) // the ready replacement covers the failed worker
+	refuse(t, p, func() error { return p.Drain("a") })
+	check(t, p.SetReady("b", false))
+	if p.CheckContinuity() == nil {
+		t.Fatal("capacity/domain outage reported continuity")
+	}
+	check(t, p.SetReady("b", true))
+	check(t, p.SetReady("a", true))
+	check(t, p.Drain("a"))
+	check(t, p.CheckContinuity())
+	check(t, p.Remove("a"))
+	check(t, p.CheckContinuity())
+	if len(p.Nodes()) != 2 {
+		t.Fatal("scale did not return to two workers")
+	}
+}

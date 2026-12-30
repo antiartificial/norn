@@ -155,3 +155,9 @@ func (p *Pool) CheckDrift(observed []Node) error {
 	}
 	return nil
 }
+
+// CheckContinuity checks modeled capacity and failure-domain coverage for all
+// work and reservations. It does not establish real scheduler or workload health.
+func (p *Pool) CheckContinuity() error {
+	return p.checkSurvivors("")
+}
