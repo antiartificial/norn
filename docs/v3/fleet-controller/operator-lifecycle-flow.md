@@ -1,5 +1,8 @@
 # Fleet lifecycle operator flow
 
+See the [delivery plan](operator-lifecycle-delivery-plan.md) for the staged
+implementation, local qualification, and external-removal recovery work.
+
 This is a target contract, not a statement that Fleet install, refresh, or
 retirement can already be completed from Norn's clients. As of the December
 2026 staging rehearsal, the public Fleet surfaces expose capacity planning,
