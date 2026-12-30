@@ -188,3 +188,22 @@ confirm retry. In a separate fresh run, kill the executor just after the
 candidate verified event. On restart, check that the committed candidate
 retains the route, owns work, and the old pair is retired. In both cases
 compare container inventory and /healthz with the reported revision.
+
+## Offline lifecycle scenarios
+
+Run `./scripts/offline-rehearsal` and `./scripts/local-lifecycle-rehearsal`
+from the repository root with a warm Go cache and race detector support.
+The second command starts disposable child processes on random IPv4 loopback
+ports. No guest credentials or container daemon are needed.
+
+* Normal checks TLS readiness, checkpointed canary rollback and retry, simulated
+  topology change and ordered process cleanup.
+* Interrupted kills and restarts the runner, toggles simulated database
+  readiness, exercises scale recovery and resumes a cleanup checkpoint.
+* Unattended advances a synthetic owner-absence clock and checks that cleanup
+  rejects live management and duplicate backend observations.
+
+The processes represent roles, not VMs. Database readiness, backend inventories,
+routes and the clock are fixtures. These tests do not arm a retirement service,
+grant access, or qualify a live deployment. The separate guest test above
+requires its own disposable environment.
