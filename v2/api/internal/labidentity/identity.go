@@ -38,6 +38,7 @@ type Session struct {
 	mu        sync.Mutex
 	closed    bool
 	endpoint  string
+	callback  Route
 	expires   time.Time
 	now       func() time.Time
 	routes    map[Route]bool
@@ -55,7 +56,7 @@ func Enroll(ctx context.Context, c Config, token string) (*Session, error) {
 		return nil, errors.New("invalid enrollment configuration")
 	}
 	cb, err := url.Parse(c.Callback)
-	if err != nil || cb.Scheme != u.Scheme || cb.Host != u.Host || cb.User != nil || cb.Path == "" || cb.RawQuery != "" || cb.Fragment != "" {
+	if err != nil || cb.Scheme != u.Scheme || cb.Host != u.Host || cb.User != nil || cb.Path == "" || c.Callback != c.Endpoint+cb.Path || cb.RawQuery != "" || cb.Fragment != "" {
 		return nil, errors.New("invalid callback")
 	}
 	routes := make(map[Route]bool)
@@ -137,12 +138,28 @@ func Enroll(ctx context.Context, c Config, token string) (*Session, error) {
 		return dialTLS(ctx)
 	}}
 	lifetime, cancel := context.WithCancel(context.Background())
-	return &Session{endpoint: c.Endpoint, expires: claims.ExpiresAt, now: now, routes: routes, transport: transport, lifetime: lifetime, cancel: cancel,
+	return &Session{endpoint: c.Endpoint, callback: Route{http.MethodPost, cb.Path}, expires: claims.ExpiresAt, now: now, routes: routes, transport: transport, lifetime: lifetime, cancel: cancel,
 		client: &http.Client{Transport: transport, Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect denied") }}}, nil
 }
 
 // Probe permits only the exact enrolled method/path. Bodies are closed here.
 func (s *Session) Probe(ctx context.Context, route Route) error {
+	return s.probe(ctx, route, "")
+}
+
+// Callback sends a synthetic bearer only to the enrolled callback POST.
+// Never surface a reflected credential in a redirect, URL or transport error.
+func (s *Session) Callback(ctx context.Context, bearer string) error {
+	if bearer == "" || s.probe(ctx, s.callback, bearer) != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errors.New("synthetic callback failed")
+	}
+	return nil
+}
+
+func (s *Session) probe(ctx context.Context, route Route, bearer string) error {
 	s.mu.Lock()
 	if s.closed || !s.now().Before(s.expires) || !s.routes[route] {
 		s.mu.Unlock()
@@ -156,6 +173,9 @@ func (s *Session) Probe(ctx context.Context, route Route) error {
 	req, err := http.NewRequestWithContext(requestCtx, route.Method, s.endpoint+route.Path, nil)
 	if err != nil {
 		return err
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	response, err := s.client.Do(req)
 	if err != nil {

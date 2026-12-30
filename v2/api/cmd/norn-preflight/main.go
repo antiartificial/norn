@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,6 +11,9 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"norn/v2/api/internal/labbootstrap"
+	"norn/v2/api/internal/labretire"
 )
 
 var areas = []string{"identity", "budget", "runtime", "dns_oidc", "db", "enrollment", "routes", "callback", "recovery", "retirement"}
@@ -30,17 +34,25 @@ type proof struct {
 	Evidence   string    `json:"evidence"`
 }
 type fixture struct {
-	Version int     `json:"version"`
-	Mode    string  `json:"mode"`
-	Binding binding `json:"binding"`
-	Proofs  []proof `json:"proofs"`
+	RunnerSHA256 map[string]string `json:"runner_sha256,omitempty"`
+	Version      int               `json:"version"`
+	Mode         string            `json:"mode"`
+	Binding      binding           `json:"binding"`
+	Proofs       []proof           `json:"proofs"`
 }
+type localResults struct {
+	Bootstrap  string `json:"bootstrap"`
+	Retirement string `json:"retirement"`
+}
+
 type report struct {
-	Mode                  string    `json:"mode"`
-	EvaluatedAt           time.Time `json:"evaluated_at"`
-	LiveActionsAuthorized bool      `json:"live_actions_authorized"`
-	FixtureConsistent     bool      `json:"fixture_consistent"`
-	Blockers              []string  `json:"blockers"`
+	RunnerBundle          string        `json:"runner_bundle,omitempty"`
+	Local                 *localResults `json:"local_checks,omitempty"`
+	Mode                  string        `json:"mode"`
+	EvaluatedAt           time.Time     `json:"evaluated_at"`
+	LiveActionsAuthorized bool          `json:"live_actions_authorized"`
+	FixtureConsistent     bool          `json:"fixture_consistent"`
+	Blockers              []string      `json:"blockers"`
 }
 
 func evaluate(f fixture, now time.Time) report {
@@ -152,16 +164,38 @@ func decode(data []byte) (fixture, error) {
 	return f, nil
 }
 
+type localCheck func(context.Context, string) error
+
+// Keep cleanup independent even if enrollment times out. Neither check is
+// allowed to turn synthetic evidence into permission for a live action.
+func (r *report) rehearse(id string, bootstrap, retirement localCheck) {
+	if !r.FixtureConsistent {
+		return
+	}
+	check := func(area string, fn localCheck) string {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := fn(ctx, id); err != nil || ctx.Err() != nil {
+			r.Blockers = append(r.Blockers, area+": local rehearsal failed")
+			return "failed"
+		}
+		return "passed"
+	}
+	r.Local = &localResults{Bootstrap: check("bootstrap", bootstrap), Retirement: check("retirement", retirement)}
+}
+
 func run(args []string, out, errOut io.Writer, now time.Time) int {
 	fs := flag.NewFlagSet("norn-preflight", flag.ContinueOnError)
 	fs.SetOutput(errOut)
+	bundle := fs.String("bundle", "", "absolute path to an immutable offline runner bundle")
+	exercise := fs.Bool("rehearse", false, "exercise disposable local bootstrap and retirement after fixture checks")
 	path := fs.String("evidence", "", "explicit synthetic fixture JSON path (required)")
 	at := fs.String("at", "", "offline evaluation time in RFC3339 (default: current UTC time)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *path == "" || fs.NArg() != 0 {
-		fmt.Fprintln(errOut, "usage: norn-preflight -evidence fixture.json [-at RFC3339]; offline only, never authorizes live actions")
+		fmt.Fprintln(errOut, "usage: norn-preflight -evidence fixture.json [-at RFC3339] [-rehearse] [-bundle /absolute/path]; offline only, never authorizes live actions")
 		return 2
 	}
 	if *at != "" {
@@ -189,12 +223,23 @@ func run(args []string, out, errOut io.Writer, now time.Time) int {
 		return 2
 	}
 	r := evaluate(f, now.UTC())
+	if r.FixtureConsistent && (*bundle != "" || f.RunnerSHA256 != nil) {
+		if checkBundle(*bundle, f) != nil {
+			r.RunnerBundle = "failed"
+			r.Blockers = append(r.Blockers, "runner bundle: check staging path, private materials, permissions and pinned digests")
+		} else {
+			r.RunnerBundle = "passed"
+		}
+	}
+	if *exercise && len(r.Blockers) == 0 {
+		r.rehearse(f.Binding.Run, labbootstrap.RunLocal, labretire.RunLocal)
+	}
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(r); err != nil {
 		return 2
 	}
-	if !r.FixtureConsistent {
+	if len(r.Blockers) > 0 {
 		return 1
 	}
 	return 0
