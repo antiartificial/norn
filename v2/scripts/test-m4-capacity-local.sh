@@ -102,6 +102,8 @@ server { enabled = false }
 client {
   enabled = true
   node_pool = "app"
+  # ARM virtual machines can report zero MHz. Give each test client a fixed scheduling budget.
+  cpu_total_compute = 2000
   servers = ["127.0.0.1:$server_rpc"]
   options = { "driver.raw_exec.enable" = "1" }
 }
