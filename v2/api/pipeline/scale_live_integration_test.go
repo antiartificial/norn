@@ -161,8 +161,11 @@ func TestM4ReplicaIntentAcrossThreeDisposableNomadClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// BusyBox sleep as PID 1 can ignore termination until Nomad force-kills
+	// the allocation. Let the disposable service handle both stop signals.
+	const service = `trap 'kill "$child"; wait "$child"; exit 0' INT TERM; sleep 600 & child=$!; wait "$child"`
 	spec := &model.InfraSpec{App: jobID, Deploy: true, Placement: &model.PlacementSpec{NodePool: "app", DistinctHosts: true},
-		Processes: map[string]model.Process{"web": {Command: "sleep 600", Scaling: &model.Scaling{Min: 2}}}}
+		Processes: map[string]model.Process{"web": {Command: service, Scaling: &model.Scaling{Min: 2}}}}
 	initial := submitM4Deployment(t, p, client, spec, image)
 
 	waitM4Placement(t, client.API(), jobID, 2)

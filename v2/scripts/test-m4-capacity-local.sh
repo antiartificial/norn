@@ -119,6 +119,12 @@ EOF
   nomad agent -config="$scratch/client-$index.hcl" >"$scratch/client-$index.log" 2>&1 & nomad_pids+=("$!")
 done
 
+# Let the three clients register while the private database starts.
+initdb -D "$scratch/postgres" --username=norn_m4 --auth=trust --no-sync >/dev/null
+pg_ctl -D "$scratch/postgres" -o "-k '$scratch/pg-socket' -h '' -p $pg_port" -l "$scratch/postgres.log" -w start >/dev/null
+pg_started=true
+createdb -h "$scratch/pg-socket" -p "$pg_port" -U norn_m4 norn_m4
+
 nomad_addr="http://127.0.0.1:$server_http"
 for _ in {1..60}; do
   if NOMAD_ADDR="$nomad_addr" nomad node status -json 2>/dev/null | python3 -c 'import json,sys; n=json.load(sys.stdin); raise SystemExit(0 if len([x for x in n if x.get("Status")=="ready" and x.get("SchedulingEligibility")=="eligible" and x.get("NodePool")=="app"])==3 else 1)' 2>/dev/null; then
@@ -128,10 +134,6 @@ for _ in {1..60}; do
 done
 NOMAD_ADDR="$nomad_addr" nomad node status -json | python3 -c 'import json,sys; n=json.load(sys.stdin); assert len([x for x in n if x.get("Status")=="ready" and x.get("SchedulingEligibility")=="eligible" and x.get("NodePool")=="app"])==3, n'
 
-initdb -D "$scratch/postgres" --username=norn_m4 --auth=trust --no-sync >/dev/null
-pg_ctl -D "$scratch/postgres" -o "-k '$scratch/pg-socket' -h '' -p $pg_port" -l "$scratch/postgres.log" -w start >/dev/null
-pg_started=true
-createdb -h "$scratch/pg-socket" -p "$pg_port" -U norn_m4 norn_m4
 socket_query=$(SOCKET_DIR="$scratch/pg-socket" python3 - <<'PY'
 import os, urllib.parse
 print(urllib.parse.quote(os.environ['SOCKET_DIR'], safe=''))
@@ -142,4 +144,4 @@ cd "$repo_root/v2/api"
 NORN_TEST_M4_NOMAD_ADDR="$nomad_addr" \
 NORN_TEST_M4_IMAGE="$m4_image" \
 NORN_TEST_DATABASE_URL="postgresql://norn_m4@/norn_m4?host=$socket_query&port=$pg_port&sslmode=disable" \
-go test ./pipeline -run '^TestM4ReplicaIntentAcrossThreeDisposableNomadClients$' -count=1 -v
+"$repo_root/v2/scripts/go-test-strict" ./pipeline '^TestM4ReplicaIntentAcrossThreeDisposableNomadClients$'

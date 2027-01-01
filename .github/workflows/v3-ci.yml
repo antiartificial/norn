@@ -108,6 +108,11 @@ jobs:
           NOMAD_SHA256: e9c7337893eceb549557ef9ad341b3ae64f5f43e29ff1fb167b70cfd16748d2d
         run: |
           set -euo pipefail
+          # Warm the pipeline build cache while installing the pinned tools.
+          # The actual test still runs uncached against all three clients.
+          go build -C v2/api ./pipeline &
+          build_pid=$!
+          trap 'wait "$build_pid" || true' EXIT
           archive="nomad_${NOMAD_VERSION}_linux_amd64.zip"
           curl --fail --location --retry 3 --output "$RUNNER_TEMP/$archive" \
             "https://releases.hashicorp.com/nomad/${NOMAD_VERSION}/$archive"
@@ -119,6 +124,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-16
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          wait "$build_pid"
+          trap - EXIT
       - name: Qualify durable replicas and placement
         run: bash v2/scripts/test-m4-capacity-local.sh
 
