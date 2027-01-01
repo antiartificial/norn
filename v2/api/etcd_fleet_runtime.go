@@ -239,6 +239,13 @@ func runEtcdFleetMode(cfg *config.Config, backend startup.ControlBackendConfig, 
 			return fmt.Errorf("configure workload release qualification trust: %w", err)
 		}
 	}
+	var operatorWorkloads *etcdOperatorWorkloadRuntime
+	if strings.TrimSpace(cfg.NomadAddr) != "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("NORN_ETCD_OPERATOR_WORKLOADS")), "false") {
+		operatorWorkloads, err = newEtcdOperatorWorkloadRuntime(cfg, operations, identities)
+		if err != nil {
+			return fmt.Errorf("configure etcd operator workload runtime: %w", err)
+		}
+	}
 	router := chi.NewRouter()
 	router.Use(middleware.RequestID, middleware.Recoverer)
 	var reconciler *controller.Reconciler
@@ -274,7 +281,7 @@ func runEtcdFleetMode(cfg *config.Config, backend startup.ControlBackendConfig, 
 		writeEtcdSourceJSON(w, http.StatusOK, map[string]string{"version": Version})
 	})
 	router.Get("/api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
-		writeEtcdSourceJSON(w, http.StatusOK, etcdFleetCapabilities(cfg, canaryHTTPEnabled, fleetGitHub != nil, releaseHTTPEnabled, scaleHTTPEnabled, workloadReleaseHTTPEnabled))
+		writeEtcdSourceJSON(w, http.StatusOK, etcdFleetCapabilities(cfg, canaryHTTPEnabled, fleetGitHub != nil, releaseHTTPEnabled, scaleHTTPEnabled, workloadReleaseHTTPEnabled, operatorWorkloads != nil))
 	})
 	// Fleet runners carry fleet:operate only for their own attempts and
 	// reconciliation checkpoints. Inventory and general operation reads still
@@ -333,6 +340,9 @@ func runEtcdFleetMode(cfg *config.Config, backend startup.ControlBackendConfig, 
 	if scaleHTTPEnabled {
 		router.With(plan).Post("/api/v1/apps/{id}/scale", etcdScaleApp(cfg, operations, identities, scale))
 		router.With(read).Get("/api/v1/apps/{id}/scale-status", etcdScaleStatus(cfg, operations, scale))
+	}
+	if operatorWorkloads != nil {
+		registerEtcdOperatorWorkloadRoutes(router, operatorWorkloads, read, plan)
 	}
 	operationRead := read
 	if releaseHTTPEnabled {
@@ -426,6 +436,10 @@ func runEtcdFleetMode(cfg *config.Config, backend startup.ControlBackendConfig, 
 	if deploy != nil {
 		runWorker(deploy.worker)
 		log.Print("etcd Fleet app.deploy worker enabled for signed claimed operations")
+	}
+	if operatorWorkloads != nil && operatorWorkloads.worker != nil {
+		runWorker(operatorWorkloads.worker)
+		log.Print("etcd operator workload worker enabled (deploy, rollback, restart, migrate)")
 	}
 	if reconciler != nil {
 		workerWG.Add(1)
@@ -699,6 +713,24 @@ func etcdFleetCapabilities(cfg *config.Config, canaryHTTPEnabled bool, githubEna
 		features = append(features, "staging-workload-release-admission-v1")
 		endpoints["appWorkloadRelease"] = "/api/v1/apps/{id}/workload-releases"
 		unsupported[0] = "other-app-mutations"
+	}
+	if len(githubEnabled) > 4 && githubEnabled[4] {
+		features = append(features, "operator-workloads-etcd-v1")
+		endpoints["apps"] = "/api/v1/apps"
+		endpoints["app"] = "/api/v1/apps/{id}"
+		endpoints["appOperations"] = "/api/v1/apps/{id}/operations"
+		endpoints["appLogs"] = "/api/v1/apps/{id}/logs"
+		endpoints["appDeploy"] = "/api/v1/apps/{id}/deploy"
+		endpoints["appRollback"] = "/api/v1/apps/{id}/rollback"
+		endpoints["appRestart"] = "/api/v1/apps/{id}/restart"
+		endpoints["appMigrations"] = "/api/v1/apps/{id}/migrations"
+		filtered := make([]string, 0, len(unsupported))
+		for _, item := range unsupported {
+			if item != "app-mutations" && item != "other-app-mutations" {
+				filtered = append(filtered, item)
+			}
+		}
+		unsupported = filtered
 	}
 	auth := map[string]interface{}{
 		"scopes":                handler.AccessTokenScopeNames(),
@@ -1148,9 +1180,7 @@ func registerEtcdFleetCredentialRoutes(router chi.Router, cfg *config.Config, id
 	managed := etcdFleetLaneAuthGated(cfg, identities, executorLane)
 	// GitHub's short-lived assertion is the credential for this route; a Norn
 	// bearer token does not exist until the durable exchange succeeds.
-	router.Post("/api/v1/auth/github-actions/exchange", func(w http.ResponseWriter, r *http.Request) {
-		handler.ExchangeFleetGitHubActionsOIDC(cfg, identities, w, r)
-	})
+	router.Post("/api/v1/auth/github-actions/exchange", handler.NewFleetGitHubActionsOIDCExchanger(cfg, identities))
 	router.With(managed).Post("/api/v1/auth/rotate", func(w http.ResponseWriter, r *http.Request) {
 		handler.RotateManagedToken(cfg, identities, nil, w, r)
 	})
