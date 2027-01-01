@@ -17,6 +17,10 @@ import (
 )
 
 func TestPlatformUpgradeFenceRecognitionDoesNotExecuteManagedBinary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	script, err := os.ReadFile(platformUpgradePath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -61,6 +65,10 @@ func TestPlatformUpgradeFenceRecognitionDoesNotExecuteManagedBinary(t *testing.T
 }
 
 func TestPlatformUpgradeQuiescenceRejectsAlreadyOrphanedManagedAgent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	script, err := os.ReadFile(platformUpgradePath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +144,10 @@ func TestPlatformUpgradeQuiescenceRejectsAlreadyOrphanedManagedAgent(t *testing.
 }
 
 func TestPlatformUpgradeRecoveredForwardAcceptsBoundGenerationEvidencePath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	script, err := os.ReadFile(platformUpgradePath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -192,6 +204,10 @@ func TestPlatformUpgradeRecoveredForwardAcceptsBoundGenerationEvidencePath(t *te
 }
 
 func TestPlatformUpgradeRecoveredForwardPreservesFleetReceiptsWhileLegacyBaselineRejectsThem(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	script, err := os.ReadFile(platformUpgradePath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -230,6 +246,10 @@ FAKE_OPERATION_COUNTS='0 7'
 }
 
 func TestPlatformUpgradeRecoveredForwardResumeQuiescesLaunchdBeforeContinuing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	script, err := os.ReadFile(platformUpgradePath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -256,6 +276,10 @@ func TestPlatformUpgradeRecoveredForwardResumeQuiescesLaunchdBeforeContinuing(t 
 }
 
 func TestPlatformUpgradeValidatesLaunchdPlistBeforeBootstrap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	script, err := os.ReadFile(platformUpgradePath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -287,6 +311,10 @@ func platformUpgradePath(t *testing.T) string {
 }
 
 func TestPlatformReleaseLaneIncludesSignedV3Bundle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	root := filepath.Join("..", "..", "..")
 	workflow, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "platform-release.yml"))
 	if err != nil {
@@ -331,6 +359,10 @@ func writeExecutable(t *testing.T, body string) string {
 }
 
 func TestPlatformUpgradeStartupContractProbeUsesSanitizedEnvironment(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	binary := writeExecutable(t, `#!/usr/bin/env bash
 set -euo pipefail
 [[ "${1:-}" == "--norn-startup-contract" ]]
@@ -354,6 +386,10 @@ printf '%s\n' '{"name":"norn.startup/v2","schemaModes":["auto","check","migrate-
 }
 
 func TestPlatformUpgradeRejectsUnverifiedStartupContract(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	binary := writeExecutable(t, `#!/usr/bin/env bash
 # norn.startup/v2 marker is present, but the response is not a valid contract.
 printf '%s\n' '{"name":"legacy"}'
@@ -369,6 +405,10 @@ printf '%s\n' '{"name":"legacy"}'
 }
 
 func TestPlatformUpgradeLegacyBaselineRequiresBackupProofBeforeBuild(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	cmd := exec.Command(platformUpgradePath(t), "legacy-baseline", "--legacy-release", strings.Repeat("a", 40))
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "requires --backup-proof") {
@@ -377,6 +417,10 @@ func TestPlatformUpgradeLegacyBaselineRequiresBackupProofBeforeBuild(t *testing.
 }
 
 func TestPlatformUpgradePendingLegacyTransitionRejectsOtherMutationsEarly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "legacy-fence.json")
 	state := map[string]any{
 		"schema": "norn.legacy-baseline-fence/v1", "state": "candidate-preservation-pending",
@@ -403,6 +447,10 @@ func TestPlatformUpgradePendingLegacyTransitionRejectsOtherMutationsEarly(t *tes
 }
 
 func TestPlatformUpgradeRecoveredBaselineAdoptionIsNarrowAndEarlyGated(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	script, err := os.ReadFile(platformUpgradePath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -441,6 +489,10 @@ func TestPlatformUpgradeRecoveredBaselineAdoptionIsNarrowAndEarlyGated(t *testin
 }
 
 func TestPlatformUpgradeRecoveredBaselineReceiptGatesBeforeReleasePreparation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	gitShimDir := filepath.Join(root, "shims")
@@ -497,6 +549,10 @@ exec %q "$@"
 }
 
 func TestPlatformUpgradeLegacyBaselineRequiresBackupArtifactBeforeBuild(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	cmd := exec.Command(platformUpgradePath(t), "legacy-baseline", "--legacy-release", strings.Repeat("a", 40), "--backup-proof", "/private/proof.json")
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "requires --backup-artifact") {
@@ -505,6 +561,10 @@ func TestPlatformUpgradeLegacyBaselineRequiresBackupArtifactBeforeBuild(t *testi
 }
 
 func TestPlatformUpgradeLegacyBaselineRejectsArtifactDigestBeforeBuild(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, "v2"), 0o755); err != nil {
 		t.Fatal(err)
@@ -562,6 +622,10 @@ func TestPlatformUpgradeLegacyBaselineRejectsArtifactDigestBeforeBuild(t *testin
 }
 
 func TestPlatformUpgradeLegacyBaselineFencesBeforeMigrationAndNeverRestoresLegacy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	script, err := os.ReadFile(platformUpgradePath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -608,6 +672,10 @@ func TestPlatformUpgradeLegacyBaselineFencesBeforeMigrationAndNeverRestoresLegac
 }
 
 func TestPlatformUpgradeLegacyBaselinePreservesFenceUntilExactFinalize(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	script, err := os.ReadFile(platformUpgradePath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -648,6 +716,10 @@ func TestPlatformUpgradeLegacyBaselinePreservesFenceUntilExactFinalize(t *testin
 }
 
 func TestPlatformUpgradeLegacyBaselineFencesExactLegacyBeforeMigrationAndPromotesCandidate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	fixture := newSchemaTransitionFixture(t, 2)
 	legacySHA := strings.Repeat("a", 40)
 	if err := os.WriteFile(filepath.Join(fixture.previousRelease, "release.env"), []byte("NORN_RELEASE_SHA="+legacySHA+"\nNORN_RELEASE_VERSION=v2.20.0-platform\n"), 0o644); err != nil {
@@ -862,6 +934,10 @@ func queuedFleetDispatchReceiptsJSON(t *testing.T, count int) string {
 }
 
 func TestPlatformUpgradeLegacyBaselineRejectsSessionOnlyStartupModeBeforeAnyFence(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	fixture := newSchemaTransitionFixture(t, 2)
 	legacySHA := strings.Repeat("a", 40)
 	if err := os.WriteFile(filepath.Join(fixture.previousRelease, "release.env"), []byte("NORN_RELEASE_SHA="+legacySHA+"\nNORN_RELEASE_VERSION=v2.20.0-platform\n"), 0o644); err != nil {
@@ -914,6 +990,10 @@ exit 2
 }
 
 func TestPlatformUpgradeLegacyBaselineFinalizeResumesAfterNormalCandidateBeforeHostAgent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	fixture := newSchemaTransitionFixture(t, 2)
 	legacySHA := strings.Repeat("a", 40)
 	candidateSHA := strings.Repeat("b", 40)
@@ -1061,6 +1141,10 @@ exit 2
 }
 
 func TestPlatformUpgradeLegacyBaselinePostflightFailureKeepsLegacyFenced(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	fixture := newSchemaTransitionFixture(t, 2)
 	legacySHA := strings.Repeat("a", 40)
 	if err := os.WriteFile(filepath.Join(fixture.previousRelease, "release.env"), []byte("NORN_RELEASE_SHA="+legacySHA+"\nNORN_RELEASE_VERSION=v2.20.0-platform\n"), 0o644); err != nil {
@@ -1178,6 +1262,10 @@ if kill -0 "$FAKE_LEGACY_PID" >/dev/null 2>&1; then printf '%s\n' "$FAKE_LEGACY_
 // A nonzero drain is the last reversible refusal: it must leave both the
 // launchd binary and the schema untouched.
 func TestPlatformUpgradeLegacyBaselineRejectsActiveOperationsBeforeFence(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	fixture := newSchemaTransitionFixture(t, 2)
 	legacySHA := strings.Repeat("a", 40)
 	if err := os.WriteFile(filepath.Join(fixture.previousRelease, "release.env"), []byte("NORN_RELEASE_SHA="+legacySHA+"\nNORN_RELEASE_VERSION=v2.20.0-platform\n"), 0o644); err != nil {
@@ -1238,6 +1326,10 @@ func TestPlatformUpgradeLegacyBaselineRejectsActiveOperationsBeforeFence(t *test
 }
 
 func TestPlatformUpgradeRejectsExactContractWithNonzeroExit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	binary := writeExecutable(t, `#!/usr/bin/env bash
 printf '%s\n' '{"name":"norn.startup/v2","schemaModes":["auto","check","migrate-only"],"startupModes":["active","passive"],"passiveRoutes":["/api/health","/api/version","/api/schema"],"schemaContract":{"readerVersion":1,"writerVersion":3,"catalogMigrationVersion":3,"catalogMinimumReaderVersion":1,"catalogMinimumWriterVersion":3}}'
 exit 7
@@ -1250,6 +1342,10 @@ exit 7
 }
 
 func TestPlatformUpgradeBoundsContractProbeThatIgnoresTerm(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	binary := writeExecutable(t, `#!/usr/bin/env bash
 # norn.startup/v2 marker is present, but this process never responds.
 trap '' TERM
@@ -1266,6 +1362,10 @@ while :; do sleep 1; done
 }
 
 func TestPlatformUpgradeProxyUpgradeFailsClosed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	cmd := exec.Command(platformUpgradePath(t), "upgrade", "HEAD")
 	cmd.Env = append(os.Environ(), "NORN_PLATFORM_UPGRADE_MODE=proxy")
 	out, err := cmd.CombinedOutput()
@@ -1278,6 +1378,10 @@ func TestPlatformUpgradeProxyUpgradeFailsClosed(t *testing.T) {
 }
 
 func TestPlatformUpgradeRollbackExecutesPassiveCheckThenFreshActiveRestart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	root := t.TempDir()
 	shimDir := filepath.Join(root, "shims")
 	releasesDir := filepath.Join(root, "releases")
@@ -1434,6 +1538,10 @@ func writeHostAgentPlist(t *testing.T, root, platformScript, hostAgent string) s
 }
 
 func TestPlatformUpgradeOrdersMigrationBeforePassiveCheckAndRestart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	script, err := os.ReadFile(platformUpgradePath(t))
 	if err != nil {
 		t.Fatal(err)
@@ -1462,6 +1570,10 @@ func schemaProbeContract(reader, writer, catalog, minimumReader, minimumWriter i
 }
 
 func TestPlatformUpgradeRejectsServingWriterIncompatibilityBeforeMigration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	fixture := newSchemaTransitionFixture(t, 1)
 	out, err := fixture.command(t).CombinedOutput()
 	if err == nil {
@@ -1482,6 +1594,10 @@ func TestPlatformUpgradeRejectsServingWriterIncompatibilityBeforeMigration(t *te
 }
 
 func TestPlatformUpgradeCompatibleServingWriterExecutesMigrationAndPromotion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	fixture := newSchemaTransitionFixture(t, 2)
 	out, err := fixture.command(t).CombinedOutput()
 	if err != nil {
@@ -1508,6 +1624,10 @@ func TestPlatformUpgradeCompatibleServingWriterExecutesMigrationAndPromotion(t *
 }
 
 func TestPlatformUpgradeDrainPreservesQueuedFleetDispatchAndBlocksOtherWork(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	tests := []struct {
 		name       string
 		response   string
@@ -1568,6 +1688,10 @@ func TestPlatformUpgradeDrainPreservesQueuedFleetDispatchAndBlocksOtherWork(t *t
 }
 
 func TestPlatformUpgradeDrainRejectsUnauthenticatedBeforeMutation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	fixture := newSchemaTransitionFixture(t, 2)
 	cmd := fixture.command(t)
 	cmd.Env = append(cmd.Env, "FAKE_ACTIVE_OPERATIONS_JSON=not-requested", "NORN_TOKEN=")
@@ -1592,6 +1716,10 @@ func TestPlatformUpgradeDrainRejectsUnauthenticatedBeforeMutation(t *testing.T) 
 }
 
 func TestPlatformUpgradeRejectsUnboundServingIdentityBeforeMigration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping host shell platform-upgrade tests in -short mode")
+	}
+	t.Parallel()
 	t.Run("launchd pid mismatch", func(t *testing.T) {
 		fixture := newSchemaTransitionFixture(t, 2)
 		writeTestScript(t, filepath.Join(fixture.shimDir, "launchctl"), "#!/usr/bin/env bash\n[[ \"${1:-}\" == print ]] && printf 'pid = 9999\\n'\n")
