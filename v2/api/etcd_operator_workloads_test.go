@@ -65,7 +65,9 @@ func newFakeOpWorkloadStore() *fakeOpWorkloadStore {
 	}
 }
 
-func (f *fakeOpWorkloadStore) Authority(context.Context) (string, error) { return "norn://staging", nil }
+func (f *fakeOpWorkloadStore) Authority(context.Context) (string, error) {
+	return "norn://staging", nil
+}
 func (f *fakeOpWorkloadStore) ActiveDatabaseCatalog(context.Context) (store.DatabaseCatalogRevision, error) {
 	return f.catalog, nil
 }
@@ -142,8 +144,10 @@ type fakeOpConnector struct {
 	events       []string
 }
 
-func (c *fakeOpConnector) Name() string                      { return connector.NomadConsul }
-func (c *fakeOpConnector) Info(context.Context) connector.Info { return connector.Info{Name: connector.NomadConsul, Available: true} }
+func (c *fakeOpConnector) Name() string { return connector.NomadConsul }
+func (c *fakeOpConnector) Info(context.Context) connector.Info {
+	return connector.Info{Name: connector.NomadConsul, Available: true}
+}
 func (c *fakeOpConnector) Validate(*model.InfraSpec, bool) error { return nil }
 func (c *fakeOpConnector) Healthy(context.Context) error         { return nil }
 func (c *fakeOpConnector) Submit(_ context.Context, req connector.SubmitRequest) (string, error) {
@@ -173,16 +177,28 @@ func (c *fakeOpConnector) Restart(_ context.Context, app string) error {
 	c.restarted = append(c.restarted, app)
 	return nil
 }
-func (c *fakeOpConnector) Scale(context.Context, string, string, int) error                         { return nil }
-func (c *fakeOpConnector) ServiceHealth(context.Context, string) ([]connector.ServiceHealth, error) { return nil, nil }
-func (c *fakeOpConnector) EndpointOrigin(context.Context, *model.InfraSpec) (string, error)         { return "", nil }
-func (c *fakeOpConnector) JobResourceUsage(context.Context, string) ([]connector.ResourceUsage, error) { return nil, nil }
-func (c *fakeOpConnector) ClusterStats(context.Context) (int, int, []connector.UptimeEntry, error) { return 0, 0, nil, nil }
+func (c *fakeOpConnector) Scale(context.Context, string, string, int) error { return nil }
+func (c *fakeOpConnector) ServiceHealth(context.Context, string) ([]connector.ServiceHealth, error) {
+	return nil, nil
+}
+func (c *fakeOpConnector) EndpointOrigin(context.Context, *model.InfraSpec) (string, error) {
+	return "", nil
+}
+func (c *fakeOpConnector) JobResourceUsage(context.Context, string) ([]connector.ResourceUsage, error) {
+	return nil, nil
+}
+func (c *fakeOpConnector) ClusterStats(context.Context) (int, int, []connector.UptimeEntry, error) {
+	return 0, 0, nil, nil
+}
 func (c *fakeOpConnector) StreamLogs(context.Context, string, bool) (io.ReadCloser, error) {
 	return io.NopCloser(strings.NewReader(c.logText)), nil
 }
-func (c *fakeOpConnector) ResolveExecTarget(context.Context, string, string, string) (string, string, error) { return "", "", nil }
-func (c *fakeOpConnector) ExecWebSocket(context.Context, string, string, []string, *websocket.Conn) error    { return nil }
+func (c *fakeOpConnector) ResolveExecTarget(context.Context, string, string, string) (string, string, error) {
+	return "", "", nil
+}
+func (c *fakeOpConnector) ExecWebSocket(context.Context, string, string, []string, *websocket.Conn) error {
+	return nil
+}
 
 type fakeMigrationRunner struct {
 	mu     sync.Mutex

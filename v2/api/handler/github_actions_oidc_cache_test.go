@@ -58,11 +58,11 @@ func TestNewFleetGitHubActionsOIDCExchangerReusesJWKCache(t *testing.T) {
 	defer func() { http.DefaultTransport = prevTransport }()
 
 	cfg := &config.Config{
-		APIToken:                 "0123456789abcdef0123456789abcdef",
-		Environment:              "staging",
-		GitHubActionsOIDCJWKSURL: "https://token.actions.githubusercontent.com/.well-known/jwks",
+		APIToken:                  "0123456789abcdef0123456789abcdef",
+		Environment:               "staging",
+		GitHubActionsOIDCJWKSURL:  "https://token.actions.githubusercontent.com/.well-known/jwks",
 		GitHubActionsOIDCAudience: "norn-staging",
-		GitHubActionsAllowedRefs: []string{"refs/heads/main"},
+		GitHubActionsAllowedRefs:  []string{"refs/heads/main"},
 	}
 	exchanger := NewFleetGitHubActionsOIDCExchanger(cfg, fakeAuthStoreForOIDCCacheTest{})
 
