@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,14 +31,23 @@ import (
 	"norn/v2/api/fleet"
 )
 
+// Share only the encoded test fixture. Each client still reads and parses its
+// own private file and signs requests against its own test server.
+var testAppPEM = sync.OnceValues(func() ([]byte, error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), nil
+})
+
 func testClient(t *testing.T, handler http.Handler) *Client {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	encoded, err := testAppPEM()
 	if err != nil {
 		t.Fatal(err)
 	}
 	keyPath := filepath.Join(t.TempDir(), "github-app.pem")
-	encoded := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 	if err := os.WriteFile(keyPath, encoded, 0o600); err != nil {
 		t.Fatal(err)
 	}
