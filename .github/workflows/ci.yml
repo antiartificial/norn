@@ -48,7 +48,9 @@ jobs:
           cache-dependency-path: v2/api/go.sum
       - name: Run API tests
         working-directory: v2/api
-        run: go test ./...
+        # Schedule the slow host upgrade tests first. Go deduplicates package
+        # arguments, so ./... still covers every package exactly once.
+        run: go test ./startup ./...
 
   cli:
     name: CLI Go tests
