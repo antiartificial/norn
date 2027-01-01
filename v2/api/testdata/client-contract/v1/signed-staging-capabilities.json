@@ -96,7 +96,6 @@
     "hostStatus": "/api/v1/host/status",
     "infraSpecValidation": "/api/v1/validate/infraspec",
     "mutationAudit": "/api/v1/audit/mutations",
-    "mysqlRestoreInspection": "/api/v1/operations/{id}/mysql-restore-inspection",
     "openapi": "/api/v1/openapi.yaml",
     "operationList": "/api/v1/operations",
     "operations": "/api/v1/operations/{id}",
