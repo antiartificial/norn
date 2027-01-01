@@ -124,17 +124,27 @@ export NORN_TEST_ETCD_TLS_KEY_FILE="$work_dir/client.key"
 export NORN_TEST_ETCD_TLS_USERNAME=norn-qual
 export NORN_TEST_ETCD_TLS_PASSWORD="$runtime_password"
 export NORN_TEST_ETCD_TLS_PREFIX='/norn-test/tls-fleet-runtime/'
-run_process_test() {
-  time (cd "$repo_dir/api" && go test . -run '^TestEtcdFleetRuntimeProductionTLSRBACProcess$' -count=1 -v)
-}
 strict="$repo_dir/scripts/go-test-strict"
-echo 'Three-member TLS/RBAC normal runtime'
-run_process_test
+run_process_test() {
+  time "$strict" . '^TestEtcdFleetRuntimeProductionTLSRBACProcess$'
+}
 
-echo 'Healthy three-member Fleet suites (skips are fatal), then seed authority-restore data'
+# Runtime and handler fixtures each allocate fresh UUID prefixes. Join both
+# before seeding restore state or changing membership, even on failure.
+echo 'Three-member TLS/RBAC normal runtime and isolated handler suites'
+"$strict" ./handler '^TestFleetLifecycleConformanceEtcd$|^TestFleetFenceConformanceEtcd$' -parallel=3 >"$work_dir/handler.log" 2>&1 &
+handler_pid=$!
+healthy_status=0
+run_process_test || healthy_status=1
+wait "$handler_pid" || healthy_status=1
+cat "$work_dir/handler.log"
+if (( healthy_status != 0 )); then
+  echo 'Healthy three-member qualification failed' >&2
+  exit 1
+fi
+
+echo 'Healthy three-member store suites, then seed authority-restore data'
 "$strict" ./etcdstore '^TestFleet(Target|Resource|Reconciler)ConformanceEtcd$'
-# Two lifecycle leases and one fence lease use independent etcd prefixes.
-time "$strict" ./handler '^TestFleetLifecycleConformanceEtcd$|^TestFleetFenceConformanceEtcd$' -parallel=3
 "$strict" ./etcdstore '^TestFleetAuthorityRestoreEtcd/seed$'
 "$strict" ./etcdstore '^TestFleetOfflineRestoreEtcd/seed$'
 
