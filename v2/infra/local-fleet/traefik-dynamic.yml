@@ -1,0 +1,7 @@
+http:
+  routers:
+    norn-ingress-ready:
+      rule: "Path(`/__norn_fleet/ingress-ready`)"
+      entryPoints:
+        - web
+      service: ping@internal

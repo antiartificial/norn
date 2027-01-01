@@ -1,0 +1,24 @@
+schemaVersion: norn.app/v2
+name: demo-web
+deploy: true
+migrations: "./bin/migrate up"
+regions:
+  nyc3:
+    nomadRegion: global
+databases:
+  - name: primary
+    purpose: application
+    capabilities: [runtime, migration]
+    runtime:
+      env: DATABASE_URL
+endpoints:
+  - process: web
+    host: demo.local-fleet.test
+processes:
+  web:
+    port: 8080
+    scaling:
+      min: 2
+      max: 3
+    health:
+      path: /health
