@@ -8,6 +8,9 @@ type AppStatus struct {
 	Healthy           bool              `json:"healthy"`
 	Allocations       []Allocation      `json:"allocations"`
 	AllocationSummary AllocationSummary `json:"allocationSummary"`
+	SpecReplicas      int               `json:"specReplicas,omitempty"`
+	LiveReplicas      int               `json:"liveReplicas,omitempty"`
+	ScaleDrift        bool              `json:"scaleDrift,omitempty"`
 }
 
 // Allocation represents a Nomad task allocation.

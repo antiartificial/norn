@@ -478,6 +478,7 @@ func (c *Client) dispatchBoundPlan(ctx context.Context, planID, fleetEnvironment
 		HTMLURL       string `json:"html_url"`
 	}
 	inputs := map[string]string{
+		"environment":       c.cfg.Environment,
 		"fleet_environment": fleetEnvironment,
 		"plan_run_id":       fmt.Sprintf("%d", approved.PlanRunID),
 		"plan_sha256":       approved.PlanSHA,

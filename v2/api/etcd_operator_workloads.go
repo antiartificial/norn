@@ -220,23 +220,45 @@ func registerEtcdOperatorWorkloadRoutesWithScale(router chi.Router, rt *etcdOper
 
 func (rt *etcdOperatorWorkloadRuntime) appStatus(ctx context.Context, spec *model.InfraSpec) model.AppStatus {
 	status := model.AppStatus{Spec: spec}
-	if rt.workloads == nil {
+	if spec == nil {
 		return status
 	}
-	status.WorkloadConnector = rt.workloads.Name()
-	if value, err := rt.workloads.Status(ctx, spec.App); err == nil {
-		status.NomadStatus = value
+	if rt.workloads != nil {
+		status.WorkloadConnector = rt.workloads.Name()
+		if value, err := rt.workloads.Status(ctx, spec.App); err == nil {
+			status.NomadStatus = value
+		}
 	}
 	for _, region := range spec.ResolvedRegions() {
-		allocs, err := rt.workloads.Poll(ctx, spec.App, region)
-		if err != nil {
-			continue
+		runningByProcess := make(map[string]int)
+		if rt.workloads != nil {
+			if allocs, err := rt.workloads.Poll(ctx, spec.App, region); err == nil {
+				for _, alloc := range allocs {
+					m := connector.ToModelAllocation(alloc)
+					status.Allocations = append(status.Allocations, m)
+					if m.Status == "running" {
+						runningByProcess[m.TaskGroup]++
+						if m.Healthy != nil && *m.Healthy {
+							status.Healthy = true
+						}
+					}
+				}
+			}
 		}
-		for _, alloc := range allocs {
-			m := connector.ToModelAllocation(alloc)
-			status.Allocations = append(status.Allocations, m)
-			if m.Status == "running" && m.Healthy != nil && *m.Healthy {
-				status.Healthy = true
+		desired := rt.effectiveDesiredReplicas(ctx, spec.App, region.Name)
+		for name, proc := range spec.Processes {
+			if proc.Schedule != "" || proc.Function != nil {
+				continue
+			}
+			declared := proc.DeclaredReplicaCount()
+			status.SpecReplicas += declared
+			if override, ok := desired[name]; ok {
+				status.LiveReplicas += override
+				if override != declared {
+					status.ScaleDrift = true
+				}
+			} else {
+				status.LiveReplicas += runningByProcess[name]
 			}
 		}
 	}
@@ -1054,14 +1076,17 @@ func (e *etcdOperatorWorkloadExecutor) ExecuteOperation(ctx context.Context, op 
 	}
 }
 
-func (e *etcdOperatorWorkloadExecutor) effectiveDesiredReplicas(ctx context.Context, app, region string) map[string]int {
+func (rt *etcdOperatorWorkloadRuntime) effectiveDesiredReplicas(ctx context.Context, app, region string) map[string]int {
+	if rt == nil || rt.store == nil {
+		return nil
+	}
 	counts := make(map[string]int)
-	if stored, err := e.rt.store.DesiredReplicaCounts(ctx, app, region); err == nil {
+	if stored, err := rt.store.DesiredReplicaCounts(ctx, app, region); err == nil {
 		for k, v := range stored {
 			counts[k] = v
 		}
 	}
-	if scales, err := e.rt.store.ListOperationsByKind(ctx, etcdOperatorScaleKind, 100); err == nil {
+	if scales, err := rt.store.ListOperationsByKind(ctx, etcdOperatorScaleKind, 100); err == nil {
 		seen := make(map[string]bool)
 		for _, op := range scales {
 			if op.App != app || op.Status != model.OperationSucceeded {
@@ -1085,6 +1110,13 @@ func (e *etcdOperatorWorkloadExecutor) effectiveDesiredReplicas(ctx context.Cont
 		return nil
 	}
 	return counts
+}
+
+func (e *etcdOperatorWorkloadExecutor) effectiveDesiredReplicas(ctx context.Context, app, region string) map[string]int {
+	if e == nil || e.rt == nil {
+		return nil
+	}
+	return e.rt.effectiveDesiredReplicas(ctx, app, region)
 }
 
 func intFromAny(raw interface{}) (int, bool) {

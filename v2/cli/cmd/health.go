@@ -13,9 +13,8 @@ func init() {
 }
 
 var healthCmd = &cobra.Command{
-	Use:     "health",
-	Aliases: []string{"doctor"},
-	Short:   "Check health of all services",
+	Use:   "health",
+	Short: "Check health of all services",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		h, err := client.Health()
 		if err != nil {

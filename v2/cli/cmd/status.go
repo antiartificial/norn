@@ -69,6 +69,9 @@ var statusCmd = &cobra.Command{
 					allocStr += fmt.Sprintf(" (%d retained)", allocationSummary.Retained)
 				}
 			}
+			if app.ScaleDrift {
+				allocStr += fmt.Sprintf(" [drift: %d/%d]", app.LiveReplicas, app.SpecReplicas)
+			}
 
 			var procs []string
 			for pName := range app.Spec.Processes {
