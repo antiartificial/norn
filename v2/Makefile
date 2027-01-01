@@ -1,8 +1,8 @@
 SHELL := /bin/bash
 
-.PHONY: dev api cli host-agent ingress-observer build doctor clean ui \
+.PHONY: dev api cli qualify host-agent ingress-observer build doctor clean ui \
 	consul-dev nomad-dev consul-server nomad-server \
-	up up-fed down logs
+	up up-fed down logs local-fleet
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 
@@ -14,6 +14,9 @@ api:
 
 cli:
 	cd cli && go build -ldflags "-X norn/v2/cli/cmd.Version=$(VERSION)" -o ../bin/norn .
+
+qualify:
+	cd api && go build -o ../bin/norn-qualify ./cmd/norn-qualify
 
 host-agent:
 	cd api && go build -o ../bin/norn-host-agent ./cmd/norn-host-agent
@@ -96,3 +99,26 @@ consul-server:
 
 nomad-server:
 	sudo nomad agent -config dev/nomad-server.hcl
+
+# --- Disposable Local Fleet-in-a-Box (3 etcd + Nomad + Consul + Traefik + PG + 3 norn-api) ---
+
+local-fleet: qualify
+	@set -euo pipefail; \
+	START_TS=$$(date +%s); \
+	COMPOSE_FILE="infra/local-fleet/docker-compose.yml"; \
+	cleanup() { \
+		docker compose -f "$$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true; \
+	}; \
+	trap cleanup EXIT; \
+	docker compose -f "$$COMPOSE_FILE" up -d --build; \
+	./bin/norn-qualify \
+		-apis "http://127.0.0.1:18801,http://127.0.0.1:18802,http://127.0.0.1:18803" \
+		-ingress "http://127.0.0.1:18080" \
+		-infraspec "infra/local-fleet/infraspec.yaml" \
+		-compose-file "$$COMPOSE_FILE"; \
+	ELAPSED=$$(( $$(date +%s) - START_TS )); \
+	if [[ "$$ELAPSED" -gt 180 ]]; then \
+		echo "local-fleet exceeded 180s budget ($${ELAPSED}s)" >&2; \
+		exit 1; \
+	fi; \
+	echo "local-fleet qualified cleanly in $${ELAPSED}s"

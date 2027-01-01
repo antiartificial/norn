@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Deterministic offline rehearsal for Norn V3:
+#   1. Fast pure unit + 500-iteration randomized workload state-machine property tests (make test).
+#   2. norn-qualify fail-closed continuity prober unit tests.
+#   3. Full 3-etcd + Nomad + Consul + Traefik + PostgreSQL + 3-API Compose cluster (when --with-docker is passed).
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+echo "[offline-rehearsal] 1/2 running fast unit + 500-iteration workload state-machine property tests..."
+make test
+
+echo "[offline-rehearsal] 2/2 running norn-qualify probe-drop detection unit tests..."
+go -C v2/api test -count=1 -v ./cmd/norn-qualify
+
+if [[ "${1:-}" == "--with-docker" ]]; then
+  echo "[offline-rehearsal] running make local-fleet end-to-end Docker Compose qualification..."
+  make local-fleet
+fi
+
+echo "[offline-rehearsal] PASS"
