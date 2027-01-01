@@ -36,6 +36,7 @@ const (
 	etcdOperatorRollbackKind = "app.rollback"
 	etcdOperatorRestartKind  = "app.restart"
 	etcdOperatorMigrateKind  = "app.migrate"
+	etcdOperatorScaleKind    = "app.scale"
 
 	etcdOperatorBodyLimit      = 256 << 10
 	etcdOperatorHealthTimeout  = 5 * time.Minute
@@ -183,12 +184,16 @@ func newEtcdOperatorWorkloadRuntime(cfg *config.Config, operations *etcdstore.V3
 	rt.worker = worker.NewOperationWorkerForKinds(
 		operations,
 		&etcdOperatorWorkloadExecutor{rt: rt},
-		[]string{etcdOperatorDeployKind, etcdOperatorRollbackKind, etcdOperatorRestartKind, etcdOperatorMigrateKind},
+		[]string{etcdOperatorDeployKind, etcdOperatorRollbackKind, etcdOperatorRestartKind, etcdOperatorMigrateKind, etcdOperatorScaleKind},
 	)
 	return rt, nil
 }
 
 func registerEtcdOperatorWorkloadRoutes(router chi.Router, rt *etcdOperatorWorkloadRuntime, read, write func(http.Handler) http.Handler) {
+	registerEtcdOperatorWorkloadRoutesWithScale(router, rt, read, write, true)
+}
+
+func registerEtcdOperatorWorkloadRoutesWithScale(router chi.Router, rt *etcdOperatorWorkloadRuntime, read, write func(http.Handler) http.Handler, mountV1Scale bool) {
 	if router == nil || rt == nil {
 		return
 	}
@@ -200,6 +205,9 @@ func registerEtcdOperatorWorkloadRoutes(router chi.Router, rt *etcdOperatorWorkl
 	router.With(write).Post("/api/v1/apps/{id}/rollback", rt.RollbackApp)
 	router.With(write).Post("/api/v1/apps/{id}/restart", rt.RestartApp)
 	router.With(write).Post("/api/v1/apps/{id}/migrations", rt.MigrateApp)
+	if mountV1Scale {
+		router.With(write).Post("/api/v1/apps/{id}/scale", rt.ScaleApp)
+	}
 
 	// Compatibility routes used by existing v2 CLI and UI callers.
 	router.With(read).Get("/api/apps", rt.ListApps)
@@ -207,6 +215,7 @@ func registerEtcdOperatorWorkloadRoutes(router chi.Router, rt *etcdOperatorWorkl
 	router.With(read).Get("/api/apps/{id}/logs", rt.StreamAppLogs)
 	router.With(write).Post("/api/apps/{id}/deploy", rt.DeployApp)
 	router.With(write).Post("/api/apps/{id}/rollback", rt.RollbackApp)
+	router.With(write).Post("/api/apps/{id}/scale", rt.ScaleApp)
 }
 
 func (rt *etcdOperatorWorkloadRuntime) appStatus(ctx context.Context, spec *model.InfraSpec) model.AppStatus {
@@ -431,6 +440,12 @@ type etcdOperatorMigrateRequest struct {
 	Image         string `json:"image"`
 	Region        string `json:"region,omitempty"`
 	InfraSpecYAML string `json:"infraspecYaml,omitempty"`
+}
+
+type etcdOperatorScaleRequest struct {
+	Group  string `json:"group"`
+	Count  int    `json:"count"`
+	Region string `json:"region,omitempty"`
 }
 
 func (rt *etcdOperatorWorkloadRuntime) requireOperatorMutation(w http.ResponseWriter, r *http.Request) (string, string, handler.AccessPrincipal, store.OperationActor, string, bool) {
@@ -845,6 +860,77 @@ func (rt *etcdOperatorWorkloadRuntime) RestartApp(w http.ResponseWriter, r *http
 	rt.acceptOperatorOperation(w, r, identity, principal, op, map[string]interface{}{"app": app})
 }
 
+func (rt *etcdOperatorWorkloadRuntime) ScaleApp(w http.ResponseWriter, r *http.Request) {
+	app, key, principal, actor, authority, ok := rt.requireOperatorMutation(w, r)
+	if !ok {
+		return
+	}
+	var req etcdOperatorScaleRequest
+	if err := decodeStrictOperatorJSON(w, r, &req, false); err != nil {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scale_request", err.Error())
+		return
+	}
+	req.Group = strings.TrimSpace(req.Group)
+	if !etcdFleetName(req.Group) || req.Count < 0 {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_scale_request", "valid group and non-negative count are required")
+		return
+	}
+	spec, err := rt.discoverApp(r.Context(), app)
+	if err != nil {
+		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "app_discovery_failed", err.Error())
+		return
+	}
+	if spec == nil || !spec.Deploy {
+		handler.WriteControlProblem(w, r, http.StatusNotFound, "app_not_found", "deployable app was not found")
+		return
+	}
+	process, found := spec.Processes[req.Group]
+	if !found || process.Schedule != "" || process.Function != nil {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "process_not_scalable", "group must be a declared service process")
+		return
+	}
+	if err := validateEtcdScaleCount(rt.cfg, process, req.Count); err != nil {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "scale_outside_declared_bounds", err.Error())
+		return
+	}
+	region, err := resolveOperatorRegion(spec, strings.TrimSpace(req.Region))
+	if err != nil {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_region", err.Error())
+		return
+	}
+	identity := store.OperationRequestIdentity{Authority: authority, Actor: actor, Kind: etcdOperatorScaleKind, Resource: "app/" + app, Key: key}
+	now := time.Now().UTC()
+	payload := map[string]interface{}{
+		"app":         app,
+		"group":       req.Group,
+		"count":       req.Count,
+		"region":      region.Name,
+		"nomadRegion": region.NomadRegion,
+	}
+	op := model.Operation{
+		ID:          uuid.NewSHA1(uuid.NameSpaceURL, []byte(authority+"\x00"+actor.Subject+"\x00"+etcdOperatorScaleKind+"\x00"+app+"\x00"+key)).String(),
+		Kind:        etcdOperatorScaleKind,
+		App:         app,
+		SagaID:      uuid.NewSHA1(uuid.NameSpaceURL, []byte("saga\x00"+authority+"\x00"+actor.Subject+"\x00"+etcdOperatorScaleKind+"\x00"+app+"\x00"+key)).String(),
+		Ref:         region.Name + "/" + req.Group,
+		Status:      model.OperationQueued,
+		Risk:        "operator workload scale",
+		Source:      "etcd-operator-workloads",
+		Message:     fmt.Sprintf("queued scale for %s/%s process %q to %d", app, region.Name, req.Group, req.Count),
+		StartedAt:   now,
+		UpdatedAt:   now,
+		MaxAttempts: 1,
+		Payload:     payload,
+	}
+	semantics := map[string]interface{}{
+		"app":    app,
+		"group":  req.Group,
+		"count":  req.Count,
+		"region": region.Name,
+	}
+	rt.acceptOperatorOperation(w, r, identity, principal, op, semantics)
+}
+
 func (rt *etcdOperatorWorkloadRuntime) MigrateApp(w http.ResponseWriter, r *http.Request) {
 	app, key, principal, actor, authority, ok := rt.requireOperatorMutation(w, r)
 	if !ok {
@@ -961,9 +1047,89 @@ func (e *etcdOperatorWorkloadExecutor) ExecuteOperation(ctx context.Context, op 
 		return pipeline.FencedCompletedOperationResult(claim, "restarted "+op.App, map[string]interface{}{"app": op.App}), nil
 	case etcdOperatorMigrateKind:
 		return e.executeMigrate(ctx, op, claim)
+	case etcdOperatorScaleKind:
+		return e.executeScale(ctx, op, claim)
 	default:
 		return nil, fmt.Errorf("unsupported operator workload kind %q", op.Kind)
 	}
+}
+
+func (e *etcdOperatorWorkloadExecutor) effectiveDesiredReplicas(ctx context.Context, app, region string) map[string]int {
+	counts := make(map[string]int)
+	if stored, err := e.rt.store.DesiredReplicaCounts(ctx, app, region); err == nil {
+		for k, v := range stored {
+			counts[k] = v
+		}
+	}
+	if scales, err := e.rt.store.ListOperationsByKind(ctx, etcdOperatorScaleKind, 100); err == nil {
+		seen := make(map[string]bool)
+		for _, op := range scales {
+			if op.App != app || op.Status != model.OperationSucceeded {
+				continue
+			}
+			opRegion, _ := op.Payload["region"].(string)
+			if opRegion != "" && opRegion != region {
+				continue
+			}
+			group, _ := op.Payload["group"].(string)
+			if group == "" || seen[group] {
+				continue
+			}
+			if count, ok := intFromAny(op.Payload["count"]); ok && count >= 0 {
+				counts[group] = count
+				seen[group] = true
+			}
+		}
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	return counts
+}
+
+func intFromAny(raw interface{}) (int, bool) {
+	switch v := raw.(type) {
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case float64:
+		return int(v), true
+	default:
+		return 0, false
+	}
+}
+
+func (e *etcdOperatorWorkloadExecutor) executeScale(ctx context.Context, op *model.Operation, claim store.OperationClaim) (*pipeline.OperationResult, error) {
+	if e.rt.workloads == nil {
+		return nil, fmt.Errorf("workload connector is unavailable")
+	}
+	spec, err := e.specForExecution(ctx, op)
+	if err != nil || spec == nil {
+		return pipeline.FencedFailedOperationResult(claim, "app spec unavailable"), nil
+	}
+	group, _ := op.Payload["group"].(string)
+	count, ok := intFromAny(op.Payload["count"])
+	if strings.TrimSpace(group) == "" || !ok || count < 0 {
+		return pipeline.FencedFailedOperationResult(claim, "invalid scale payload"), nil
+	}
+	regionName, _ := op.Payload["region"].(string)
+	region, err := resolveOperatorRegion(spec, regionName)
+	if err != nil {
+		return pipeline.FencedFailedOperationResult(claim, err.Error()), nil
+	}
+	if err := e.rt.workloads.Scale(ctx, op.App, group, count); err != nil {
+		return pipeline.FencedFailedOperationResult(claim, "scale failed: "+err.Error()), nil
+	}
+	if err := e.rt.workloads.WaitHealthy(ctx, op.App, region, etcdOperatorHealthTimeout); err != nil {
+		return pipeline.FencedFailedOperationResult(claim, "scale health check failed: "+err.Error()), nil
+	}
+	return pipeline.FencedCompletedOperationResult(claim, fmt.Sprintf("scaled %s/%s to %d", op.App, group, count), map[string]interface{}{
+		"app":    op.App,
+		"group":  group,
+		"count":  count,
+		"region": region.Name,
+	}), nil
 }
 
 func (e *etcdOperatorWorkloadExecutor) executeDeploy(ctx context.Context, op *model.Operation, claim store.OperationClaim, isRollback bool) (*pipeline.OperationResult, error) {
@@ -996,7 +1162,7 @@ func (e *etcdOperatorWorkloadExecutor) executeDeploy(ctx context.Context, op *mo
 		}
 		migrationsRan = true
 	}
-	desiredReplicas, _ := e.rt.store.DesiredReplicaCounts(ctx, spec.App, region.Name)
+	desiredReplicas := e.effectiveDesiredReplicas(ctx, spec.App, region.Name)
 	evalID, err := e.rt.workloads.Submit(ctx, connector.SubmitRequest{
 		Spec:                 spec,
 		Image:                image,

@@ -48,7 +48,7 @@ func newNamedFixture(t *testing.T) *namedFixture {
 	for _, name := range []string{"primary", "analytics"} {
 		var server *pgtest.Server
 		if externalRoot == "" {
-			server = pgtest.Start(t)
+			server = pgtest.StartDedicated(t)
 		} else {
 			port := 55433
 			if name == "analytics" {

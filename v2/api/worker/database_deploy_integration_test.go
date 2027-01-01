@@ -235,7 +235,7 @@ func newDatabaseDeployFixture(t *testing.T) *databaseDeployFixture {
 	// marker distinguishes them; ambient settings will point at A.
 	servers := map[string]*pgtest.Server{}
 	for _, name := range []string{"server-a", "server-b"} {
-		server := pgtest.Start(t)
+		server := pgtest.StartDedicated(t)
 		server.CreateDatabase(t, "shop")
 		server.CreatePasswordRole(t, "shop_app", deployCanary, "shop")
 		server.Exec(t, "shop", fmt.Sprintf(`CREATE TABLE marker (value text); INSERT INTO marker VALUES ('%s');
