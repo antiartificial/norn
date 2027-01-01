@@ -67,7 +67,42 @@ func TestVerifiedBundleKeepsCiphertextOpenForDump(t *testing.T) {
 	manifest := validTestManifest(dump)
 	manifest.RequiredSigningKeyIDs = []string{"audit-key-one"}
 	manifest.EncryptionRecipients = []string{digestHex([]byte(identity.Recipient().String()))}
-	path := signedFixture(t, identity, signer, manifest, dump)
+	manifestBytes, envelopeBytes, err := signer.Sign(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "bundle.age")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := age.Encrypt(file, identity.Recipient())
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := zip.NewWriter(encrypted)
+	for _, entry := range []struct {
+		name string
+		data []byte
+	}{{dumpEntryName, dump}, {manifestEntryName, manifestBytes}, {envelopeEntryName, envelopeBytes}} {
+		writer, err := archive.CreateHeader(&zip.FileHeader{Name: entry.name, Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Write(entry.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := encrypted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	bundle, err := VerifyBundle(path, []age.Identity{identity}, []ed25519.PublicKey{public}, []string{"audit-key-one"})
 	if err != nil {
 		t.Fatal(err)
@@ -122,101 +157,4 @@ func validTestManifest(dump []byte) RecoveryManifest {
 
 func jsonMarshal(value any) ([]byte, error) {
 	return json.Marshal(value)
-}
-
-func TestManifestExactRecoveryVariants(t *testing.T) {
-	base := validTestManifest([]byte("dump"))
-	if err := validateManifest(base); err != nil {
-		t.Fatal(err)
-	}
-	extended := base
-	extended.Tables = append([]ManifestTableCount(nil), base.Tables...)
-	for _, name := range []string{"external_deployment_nonces", "external_deployment_admissions", "external_deployment_admission_checkpoints", "fleet_runner_checkpoint_refs"} {
-		extended.Tables = append(extended.Tables, ManifestTableCount{Name: name})
-	}
-	if err := validateManifest(extended); err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range []RecoveryManifest{base, extended} {
-		registry, err := manifestRegistry(m.Tables)
-		if err != nil || len(registry) != len(m.Tables) {
-			t.Fatalf("inventory mismatch: %v", err)
-		}
-		raw := false
-		for _, table := range registry {
-			if table.Name == "fleet_github_dispatches" {
-				for _, c := range table.Columns {
-					if c.Name == "dispatch_nonce" {
-						raw = true
-						if c.Include {
-							t.Fatal("raw nonce exposed")
-						}
-					}
-				}
-			}
-		}
-		if raw != (len(m.Tables) == len(base.Tables)) {
-			t.Fatal("wrong dispatch schema")
-		}
-	}
-	for name, mutate := range map[string]func(*RecoveryManifest){
-		"partial":   func(m *RecoveryManifest) { m.Tables = m.Tables[:len(m.Tables)-1] },
-		"unknown":   func(m *RecoveryManifest) { m.Tables[len(m.Tables)-1].Name = "unknown" },
-		"duplicate": func(m *RecoveryManifest) { m.Tables[len(m.Tables)-1] = m.Tables[0] },
-		"reordered": func(m *RecoveryManifest) {
-			i := len(m.Tables) - 1
-			m.Tables[i], m.Tables[i-1] = m.Tables[i-1], m.Tables[i]
-		},
-		"negative": func(m *RecoveryManifest) { m.Tables[len(m.Tables)-1].Count = -1 },
-	} {
-		t.Run(name, func(t *testing.T) {
-			m := extended
-			m.Tables = append([]ManifestTableCount(nil), extended.Tables...)
-			mutate(&m)
-			if validateManifest(m) == nil {
-				t.Fatal("malformed inventory accepted")
-			}
-		})
-	}
-}
-
-func signedFixture(t *testing.T, identity *age.X25519Identity, signer *ManifestSigner, manifest RecoveryManifest, dump []byte) string {
-	t.Helper()
-	manifestBytes, envelopeBytes, err := signer.Sign(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "bundle.age")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	encrypted, err := age.Encrypt(file, identity.Recipient())
-	if err != nil {
-		t.Fatal(err)
-	}
-	archive := zip.NewWriter(encrypted)
-	for _, entry := range []struct {
-		name string
-		data []byte
-	}{{dumpEntryName, dump}, {manifestEntryName, manifestBytes}, {envelopeEntryName, envelopeBytes}} {
-		writer, err := archive.CreateHeader(&zip.FileHeader{Name: entry.name, Method: zip.Store})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := writer.Write(entry.data); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := archive.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := encrypted.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	return path
 }

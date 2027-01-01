@@ -128,7 +128,6 @@ type v3FleetTargetFence struct {
 	Generation        int64      `json:"generation"`
 	Held              bool       `json:"held"`
 	HolderPlanID      string     `json:"holderPlanId"`
-	HolderKind        string     `json:"holderKind,omitempty"`
 	HolderNonceSHA256 string     `json:"holderNonceSha256"`
 	AuthorityEpoch    int64      `json:"authorityEpoch"`
 	LastReleasePlanID string     `json:"lastReleasePlanId"`
@@ -707,7 +706,7 @@ func (s *V3OperationStore) GetFleetTargetFence(ctx context.Context, targetID str
 	}
 	facts := lifecycle.FenceFacts{
 		TargetID: targetID, Generation: stored.Generation, Held: stored.Held,
-		HolderPlanID: stored.HolderPlanID, HolderKind: stored.HolderKind, HolderNonceSHA256: stored.HolderNonceSHA256,
+		HolderPlanID: stored.HolderPlanID, HolderNonceSHA256: stored.HolderNonceSHA256,
 		AuthorityEpoch: stored.AuthorityEpoch, Revision: stored.Revision,
 	}
 	if stored.LastReleaseReason != "" {
@@ -724,7 +723,7 @@ func (s *V3OperationStore) GetFleetTargetFence(ctx context.Context, targetID str
 // used by the race test below, standing in for WP8b's real acquire write.
 func fleetTargetFenceRecord(f lifecycle.FenceFacts) v3FleetTargetFence {
 	record := v3FleetTargetFence{
-		Generation: f.Generation, Held: f.Held, HolderPlanID: f.HolderPlanID, HolderKind: f.HolderKind,
+		Generation: f.Generation, Held: f.Held, HolderPlanID: f.HolderPlanID,
 		HolderNonceSHA256: f.HolderNonceSHA256, AuthorityEpoch: f.AuthorityEpoch, Revision: f.Revision,
 	}
 	if f.LastRelease != nil {

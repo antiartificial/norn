@@ -18,6 +18,7 @@ var (
 	ErrDatabaseCatalogRevisionConflict    = errors.New("database catalog revision changed")
 	ErrDatabaseCatalogRetiredIdentity     = errors.New("database catalog reuses a durably retired identity")
 	ErrDatabaseCatalogCommitIndeterminate = errors.New("database catalog activation commit is indeterminate")
+	ErrMySQLRestoreMaintenanceFence       = errors.New("MySQL restore maintenance fence is active")
 )
 
 // DatabaseCatalogRevision is one activated, digest-verified catalog.
@@ -151,9 +152,6 @@ func (db *DB) activateDatabaseCatalog(ctx context.Context, expectedCurrent int64
 	}
 	if currentRevision > 0 {
 		if err := database.ValidateTransition(current.Catalog, next); err != nil {
-			return DatabaseCatalogRevision{}, err
-		}
-		if err := rejectMySQLRuntimeLaunchCatalogRetarget(ctx, tx, current.Catalog, next); err != nil {
 			return DatabaseCatalogRevision{}, err
 		}
 		if err := rejectRecoveredMySQLCatalogRetarget(ctx, tx, next); err != nil {

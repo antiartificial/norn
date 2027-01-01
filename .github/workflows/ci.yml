@@ -17,14 +17,7 @@ concurrency:
 jobs:
   release-qualification:
     name: Platform release qualification gate
-    # An exact owner PR revision can opt in. Reruns and pushes stay hosted.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
-          github.repository == 'antiartificial/norn' && github.actor == github.repository_owner &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.base.ref == 'master' &&
-          vars.NORN_LINUX_CI_SHA == github.event.pull_request.head.sha &&
-          format('norn-linux-{0}-release-qualification', github.run_id) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,14 +26,7 @@ jobs:
 
   app-catalog-publisher:
     name: App catalog publisher contract
-    # An exact owner PR revision can opt in. Reruns and pushes stay hosted.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
-          github.repository == 'antiartificial/norn' && github.actor == github.repository_owner &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.base.ref == 'master' &&
-          vars.NORN_LINUX_CI_SHA == github.event.pull_request.head.sha &&
-          format('norn-linux-{0}-app-catalog-publisher', github.run_id) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,14 +37,7 @@ jobs:
     name: API Go tests
     # The control plane includes Apple Container coverage that is meaningful
     # only on macOS; keep this gate on GitHub's current GA macOS image.
-    # An exact owner PR revision can opt in. Reruns and pushes stay hosted.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
-          github.repository == 'antiartificial/norn' && github.actor == github.repository_owner &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.base.ref == 'master' &&
-          vars.NORN_MAC_CI_SHA == github.event.pull_request.head.sha &&
-          format('norn-mac-{0}-api', github.run_id) || 'macos-26' }}
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,14 +53,7 @@ jobs:
   cli:
     name: CLI Go tests
     # Host-runtime security initialization is exercised on its target OS.
-    # An exact owner PR revision can opt in. Reruns and pushes stay hosted.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
-          github.repository == 'antiartificial/norn' && github.actor == github.repository_owner &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.base.ref == 'master' &&
-          vars.NORN_MAC_CI_SHA == github.event.pull_request.head.sha &&
-          format('norn-mac-{0}-cli', github.run_id) || 'macos-26' }}
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,14 +68,7 @@ jobs:
 
   fleet-pilot:
     name: Fleet pilot workload
-    # An exact owner PR revision can opt in. Reruns and pushes stay hosted.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
-          github.repository == 'antiartificial/norn' && github.actor == github.repository_owner &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.base.ref == 'master' &&
-          vars.NORN_LINUX_CI_SHA == github.event.pull_request.head.sha &&
-          format('norn-linux-{0}-fleet-pilot', github.run_id) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,14 +123,7 @@ jobs:
 
   openapi:
     name: OpenAPI contract
-    # An exact owner PR revision can opt in. Reruns and pushes stay hosted.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
-          github.repository == 'antiartificial/norn' && github.actor == github.repository_owner &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.base.ref == 'master' &&
-          vars.NORN_LINUX_CI_SHA == github.event.pull_request.head.sha &&
-          format('norn-linux-{0}-openapi', github.run_id) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -181,23 +139,11 @@ jobs:
 
   web:
     name: Web UI tests and build
-    # An exact owner PR revision can opt in. Reruns and pushes stay hosted.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
-          github.repository == 'antiartificial/norn' && github.actor == github.repository_owner &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.base.ref == 'master' &&
-          vars.NORN_LINUX_CI_SHA == github.event.pull_request.head.sha &&
-          format('norn-linux-{0}-web', github.run_id) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The pnpm installer needs modern Node before setup-node can restore its cache.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24.19.0
-          package-manager-cache: false
       - uses: pnpm/action-setup@ff378ebe6b225b0680b81c1ad4498ae0d1d3a5e3 # v6.0.10
         with:
           version: 10.32.1
@@ -218,14 +164,7 @@ jobs:
 
   actionlint:
     name: Workflow lint
-    # An exact owner PR revision can opt in. Reruns and pushes stay hosted.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
-          github.repository == 'antiartificial/norn' && github.actor == github.repository_owner &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.base.ref == 'master' &&
-          vars.NORN_LINUX_CI_SHA == github.event.pull_request.head.sha &&
-          format('norn-linux-{0}-actionlint', github.run_id) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

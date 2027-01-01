@@ -88,50 +88,8 @@ func main() {
 		log.Fatalf("control backend: %v", err)
 	}
 	cfg := config.Load()
-	reserveID := os.Getenv("NORN_LOCAL_RESERVE_OPERATION")
-	localReserve := len(os.Args) == 2 && os.Args[1] == localReserveArgument
-	if reserveID != "" || (len(os.Args) > 1 && os.Args[1] == localReserveArgument) {
-		if !localReserve || !validHeldID(reserveID) || !cfg.FleetContainedReviewVerifierEnabled || startupCfg.StartupMode != startup.ModeActive || startupCfg.SchemaMode == startup.SchemaModeMigrateOnly {
-			log.Fatal(errLocalReserve)
-		}
-	}
-	localStart := len(os.Args) == 2 && os.Args[1] == containedStartArgument
-	if localStart || os.Getenv("NORN_LOCAL_START_CREDENTIALS") != "" || os.Getenv("NORN_LOCAL_START_SHA256") != "" || (len(os.Args) > 1 && os.Args[1] == containedStartArgument) {
-		if !localStart || !cfg.FleetContainedReviewVerifierEnabled || startupCfg.StartupMode != startup.ModeActive || startupCfg.SchemaMode == startup.SchemaModeMigrateOnly || os.Getenv("NORN_LOCAL_START_CREDENTIALS") == "" || os.Getenv("NORN_LOCAL_START_SHA256") == "" {
-			log.Fatal(errPrivateStart)
-		}
-	}
-	if cfg.FleetContainedReviewVerifierEnabled && ((!localStart && !localReserve && len(os.Args) != 1) || startupCfg.SchemaMode == startup.SchemaModeMigrateOnly || startupCfg.StartupMode == startup.ModePassive) {
-		log.Fatal("isolated review credentials require the foreground runtime")
-	}
-	if err := loadLocalReviewCredentials(cfg, backendCfg, os.Getenv("CREDENTIALS_DIRECTORY")); err != nil {
-		log.Fatal(err)
-	}
 	if err := validateControlSecurityForBackend(cfg, backendCfg); err != nil {
 		log.Fatalf("security configuration: %v", err)
-	}
-	if localReserve {
-		request, readErr := readLocalPlan(os.Stdin, reserveID)
-		if readErr != nil || runEtcdFleetMode(cfg, backendCfg, nil, request) != nil {
-			log.Fatal(errLocalReserve)
-		}
-		return
-	}
-	if localStart {
-		request, readErr := readLocalStart(os.Stdin, os.Getenv("NORN_LOCAL_START_SHA256"))
-		if readErr != nil || runEtcdFleetMode(cfg, backendCfg, &request, nil) != nil {
-			log.Fatal(errPrivateStart)
-		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == containedInstallArgument {
-		if len(os.Args) != 2 {
-			log.Fatal("unexpected local bootstrap arguments")
-		}
-		if err := installLocalReview(cfg, backendCfg, os.Getenv("NORN_LOCAL_REVIEW_BUNDLE")); err != nil {
-			log.Fatalf("local review bootstrap failed, retain and isolate the fixture: %v", err)
-		}
-		return
 	}
 	if handled, err := runEtcdManagedCredentialBootstrap(os.Args[1:], cfg, backendCfg); handled {
 		if err != nil {
@@ -557,7 +515,6 @@ func main() {
 		ReleaseAttestationTrustMode:     cfg.ReleaseAttestationTrustMode,
 		ReleaseRegistryAuthFile:         cfg.ReleaseAttestationRegistryAuthFile,
 		ReleaseRegistryNodePullReady:    cfg.ReleaseRegistryNodePullReady,
-		ExternalFleetBootstrapSignerRef: externalFleetBootstrapSignerForPipeline(cfg),
 		TrustedQualificationSigningKeys: cfg.TrustedQualificationSigningKeys,
 		ReleaseAttestationIssuer:        cfg.ReleaseAttestationIssuer,
 		ReleaseAttestationRepositories:  cfg.ReleaseAttestationRepositories,
@@ -571,7 +528,6 @@ func main() {
 		SnapshotEffects:                 snapshotEffects,
 		MigrationEffects:                migrationEffects,
 		DatabaseTargets:                 databaseTargets,
-		WPColdStartGate:                 cfg.WPColdStartGate,
 	}
 	if privateAttestationVerifier != nil {
 		pipe.VerifyPrivateKeylessAttestations = privateAttestationVerifier.Verify
@@ -628,13 +584,6 @@ func main() {
 	h := handler.New(db, nomadClient, consulClient, ws, cfg, pipe, beaconSvc, sec, sagaStore, s3Client, redpandaClient)
 	h.ConfigureWorkloads(workloads, localEngine, containerRuntime)
 	h.ConfigurePrivateReleaseSigner(nornPrivateSigner)
-	if cfg.EnvironmentID() == "staging" && externalFleetVerifierRequested(cfg) {
-		verifier, verifierErr := handler.ExternalFleetDeploymentVerifierFromConfig(cfg)
-		if verifierErr != nil {
-			log.Fatalf("external Fleet deployment verifier: %v", verifierErr)
-		}
-		h.ConfigureExternalFleetDeploymentVerifier(verifier)
-	}
 	if err := h.OperationStoreError(); err != nil {
 		log.Fatalf("operation acceptance: %v", err)
 	}
@@ -876,26 +825,12 @@ func main() {
 		r.Post("/v1/auth/step-up/challenges/{id}/verify", h.VerifyStepUpChallenge)
 		r.Get("/v1/apps", h.ListApps)
 		r.Post("/v1/apps", h.CreateApp)
-		if !cfg.IsAppCatalogReadOnly() && !cfg.IsFleetAuthorityOnly() {
-			if err := registerLaunchLocal(r, os.Getenv("NORN_LAUNCH_CONFIG"), localExecutorRoot(cfg)); err != nil {
-				log.Fatal(err)
-			}
-		}
 		r.With(handler.ValidateAppID).Get("/v1/apps/{id}", h.GetApp)
 		r.With(handler.ValidateAppID).Get("/v1/apps/{id}/scale-status", h.GetAppScaleStatus)
 		r.With(handler.ValidateAppID).Put("/v1/apps/{id}/deployment", h.UpdateAppDeployment)
 		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/releases/preflight", h.QueueReleasePreflight)
 		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/private-attestations", h.CreatePrivateReleaseAttestation)
 		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/releases/deployments", h.QueueReleaseDeployment)
-		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/external-deployments/begin", h.BeginExternalFleetDeploymentAdmission)
-		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/external-deployments/resume", h.ResumeExternalFleetDeploymentAdmission)
-		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/external-deployments/admit", h.AdmitExternalFleetDeploymentV4)
-		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/external-deployments/cleanup", h.CompleteExternalFleetDeploymentCleanup)
-		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/external-deployments/reconcile", h.ReconcileExternalFleetDeploymentAdmission)
-		r.With(handler.ValidateAppID).Get("/v1/apps/{id}/external-deployments/context/{admissionId}", h.GetExternalFleetDeploymentAdmissionContext)
-		// Deprecated compatibility alias: it delegates to the same v4-only
-		// handler and is intentionally absent from the public OpenAPI contract.
-		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/external-deployments", h.AdmitExternalFleetDeploymentV4)
 		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/releases/rollbacks", h.QueueReleaseRollback)
 		r.With(handler.ValidateAppID).Get("/v1/apps/{id}/qualifications", h.ListReleaseQualifications)
 		r.With(handler.ValidateAppID).Post("/v1/apps/{id}/qualifications", h.CreateReleaseQualification)
@@ -963,7 +898,6 @@ func main() {
 		r.Get("/v1/operations", h.ListOperations)
 		r.Get("/v1/operations/active", h.ActiveOperations)
 		r.Get("/v1/operations/{id}", h.GetOperation)
-		r.Get("/v1/operations/{id}/mysql-restore-inspection", h.GetMySQLRestoreInspection)
 		r.Post("/v1/operations/{id}/cancel", h.CancelOperation)
 		r.Post("/v1/platform/preflights", h.QueuePlatformPreflight)
 		r.Post("/v1/platform/upgrades", h.QueuePlatformUpgrade)
@@ -2372,8 +2306,8 @@ func validateFleetAuthorityOnly(cfg *config.Config, profile, environment string)
 	if strings.TrimSpace(cfg.FleetConfig) == "" || strings.TrimSpace(cfg.FleetGitHubAppID) == "" || cfg.FleetGitHubInstallationID <= 0 || strings.TrimSpace(cfg.FleetGitHubPrivateKeyFile) == "" || strings.TrimSpace(cfg.FleetGitHubRepository) == "" || strings.TrimSpace(cfg.FleetGitHubConfigPath) == "" || cfg.FleetGitHubEnvironment != "staging" || strings.TrimRight(strings.TrimSpace(cfg.FleetGitHubAPIBaseURL), "/") != "https://api.github.com" {
 		return fmt.Errorf("Fleet authority-only mode requires a complete staging Fleet GitHub App and NORN_FLEET_CONFIG")
 	}
-	if strings.TrimSpace(cfg.GitHubActionsOIDCAudience) == "" || strings.TrimSpace(cfg.GitHubActionsOIDCJWKSURL) != "https://token.actions.githubusercontent.com/.well-known/jwks" || strings.TrimSpace(cfg.GitHubActionsFleetAllowedRepository) == "" || len(cfg.GitHubActionsFleetAllowedWorkflowRefs) == 0 || !exactStringSet(cfg.GitHubActionsAllowedRefs, "refs/heads/main") || !(exactStringSet(cfg.GitHubActionsAllowedEvents, "push", "workflow_dispatch") || exactStringSet(cfg.GitHubActionsAllowedEvents, "push", "workflow_dispatch", "workflow_run")) || !(cfg.IsWorkPilotAuthority() || exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "staging") || exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "work-staging")) || !(exactStringSet(cfg.GitHubActionsFleetAllowedIntents, "apply", "recover") || exactStringSet(cfg.GitHubActionsFleetAllowedIntents, "apply", "recover", handler.FleetObserveIntent)) {
-		return fmt.Errorf("Fleet authority-only mode requires exact GitHub Actions Fleet OIDC repository/workflow, protected main ref, push/workflow_dispatch events (optionally workflow_run for pinned recovery), one matching GitHub environment, and apply/recover intents (plus the optional observe intent)")
+	if strings.TrimSpace(cfg.GitHubActionsOIDCAudience) == "" || strings.TrimSpace(cfg.GitHubActionsOIDCJWKSURL) != "https://token.actions.githubusercontent.com/.well-known/jwks" || strings.TrimSpace(cfg.GitHubActionsFleetAllowedRepository) == "" || len(cfg.GitHubActionsFleetAllowedWorkflowRefs) == 0 || !exactStringSet(cfg.GitHubActionsAllowedRefs, "refs/heads/main") || !(exactStringSet(cfg.GitHubActionsAllowedEvents, "push", "workflow_dispatch") || exactStringSet(cfg.GitHubActionsAllowedEvents, "push", "workflow_dispatch", "workflow_run")) || !(exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "staging") || exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "work-staging")) || !(exactStringSet(cfg.GitHubActionsFleetAllowedIntents, "apply", "recover") || exactStringSet(cfg.GitHubActionsFleetAllowedIntents, "apply", "recover", handler.FleetObserveIntent)) {
+		return fmt.Errorf("Fleet authority-only mode requires exact GitHub Actions Fleet OIDC repository/workflow, protected main ref, push/workflow_dispatch events (optionally workflow_run for work-staging recovery), one staging or work-staging GitHub environment, and apply/recover intents (plus the optional observe intent)")
 	}
 	fleetDocument, err := os.ReadFile(cfg.FleetConfig)
 	if err != nil {
@@ -2400,77 +2334,12 @@ func validateFleetAuthorityOnly(cfg *config.Config, profile, environment string)
 				break
 			}
 		}
-		if !(cfg.IsWorkPilotAuthority() || exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "work-staging")) || !pinnedRecover {
-			return fmt.Errorf("Fleet authority-only workflow_run requires an isolated work environment and an immutable recover.yml workflow ref")
+		if !exactStringSet(cfg.GitHubActionsFleetAllowedEnvironments, "work-staging") || !pinnedRecover {
+			return fmt.Errorf("Fleet authority-only workflow_run requires only work-staging and an immutable recover.yml workflow ref")
 		}
 	}
 	if (cfg.ReleaseAdmissionMode != "" && cfg.ReleaseAdmissionMode != "keyed") || (cfg.ReleaseAttestationTrustMode != "" && cfg.ReleaseAttestationTrustMode != "github-public") || len(cfg.GitHubActionsReleaseBindings) != 0 || len(cfg.GitHubActionsAllowedWorkflowRefs) != 0 || len(cfg.GitHubActionsAllowedEnvironments) != 0 || strings.TrimSpace(cfg.QualificationSigningKey) != "" || len(cfg.TrustedQualificationSigningKeys) != 0 || strings.TrimSpace(cfg.ReleasePrivateSigningBackend) != "" || strings.TrimSpace(cfg.ReleasePrivateSigningKeyFile) != "" || strings.TrimSpace(cfg.ReleasePrivateKMSHelper) != "" || strings.TrimSpace(cfg.ReleasePrivateKMSKeyID) != "" {
 		return fmt.Errorf("Fleet authority-only mode must not configure application release or private signing authority")
-	}
-	// The direct-workload bridge is the one intentionally narrow exception to
-	// the authority-only application-route exclusion. A partial verifier must
-	// never leave the process serving a route that cannot independently verify
-	// its Fleet evidence.
-	if externalFleetAdmissionRequested(cfg) {
-		if !externalFleetVerifierConfigured(cfg) {
-			return fmt.Errorf("Fleet authority-only mode requires a complete external Fleet admission bridge and verifier when any external admission setting is present")
-		}
-		if err := validateFleetAuthorityOnlyExternalCatalog(cfg); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-const (
-	fleetAuthorityExternalApp                = "hello-norn-mysql"
-	fleetAuthorityExternalSourceRepository   = "antiartificial/norn"
-	fleetAuthorityExternalArtifactRepository = "ghcr.io/antiartificial/hello-norn-mysql"
-	fleetAuthorityExternalBootstrapWorkflow  = "antiartificial/norn/.github/workflows/hello-norn-mysql-bootstrap-image.yml"
-)
-
-// validateFleetAuthorityOnlyExternalCatalog binds the narrowly allowed direct
-// workload API to a single read-only catalog entry. The external handler reads
-// this same specification to bind CI source, image repository, and regions.
-func validateFleetAuthorityOnlyExternalCatalog(cfg *config.Config) error {
-	if cfg == nil || strings.TrimSpace(cfg.AppsDir) == "" {
-		return fmt.Errorf("Fleet authority-only external admission requires a readable NORN_APPS_DIR catalog")
-	}
-	if cfg.ExternalFleetAdmissionApp != fleetAuthorityExternalApp {
-		return fmt.Errorf("Fleet authority-only external admission requires NORN_EXTERNAL_FLEET_ADMISSION_APP=%s", fleetAuthorityExternalApp)
-	}
-	bootstrapWorkflow, _, _ := strings.Cut(cfg.ExternalFleetAdmissionBootstrapSignerRef, "@")
-	if bootstrapWorkflow != fleetAuthorityExternalBootstrapWorkflow {
-		return fmt.Errorf("Fleet authority-only external admission requires bootstrap signer workflow %s", fleetAuthorityExternalBootstrapWorkflow)
-	}
-	info, err := os.Stat(cfg.AppsDir)
-	if err != nil || !info.IsDir() {
-		return fmt.Errorf("Fleet authority-only external admission requires a readable NORN_APPS_DIR catalog")
-	}
-	specs, err := model.DiscoverAllApps(cfg.AppsDir)
-	if err != nil {
-		return fmt.Errorf("Fleet authority-only external admission cannot read NORN_APPS_DIR: %w", err)
-	}
-	var selected *model.InfraSpec
-	for _, spec := range specs {
-		if spec != nil && spec.App == fleetAuthorityExternalApp {
-			if selected != nil {
-				return fmt.Errorf("Fleet authority-only external admission requires exactly one %s catalog spec", fleetAuthorityExternalApp)
-			}
-			selected = spec
-		}
-	}
-	if selected == nil || selected.Deploy || selected.Repo == nil {
-		return fmt.Errorf("Fleet authority-only external admission requires the fixed deploy:false %s catalog spec with a server-owned repository", fleetAuthorityExternalApp)
-	}
-	if source, ok := model.CanonicalGitHubRepository(selected.Repo.URL); !ok || source != fleetAuthorityExternalSourceRepository {
-		return fmt.Errorf("Fleet authority-only external admission requires %s to use canonical source repository %s", fleetAuthorityExternalApp, fleetAuthorityExternalSourceRepository)
-	}
-	if selected.Build == nil || !model.IsContentAddressedImage(selected.Build.Image) {
-		return fmt.Errorf("Fleet authority-only external admission requires %s to pin an authorized digest image", fleetAuthorityExternalApp)
-	}
-	if repository, ok := model.ReleaseArtifactRepository(selected, cfg.RegistryURL); !ok || repository != fleetAuthorityExternalArtifactRepository {
-		return fmt.Errorf("Fleet authority-only external admission requires %s to authorize digest repository %s", fleetAuthorityExternalApp, fleetAuthorityExternalArtifactRepository)
 	}
 	return nil
 }
@@ -2785,12 +2654,7 @@ func controlScopeForRequest(r *http.Request) string {
 		return ""
 	case path == "/api/v1/auth/rotate" || path == "/api/v1/auth/revoke":
 		return ""
-	case r.Method == http.MethodGet && strings.Contains(path, "/external-deployments/context/"):
-		// The handler validates the exact fleet:external-admission principal;
-		// requiring api:read here would incorrectly reject that constrained CI
-		// identity before its server-owned admission context can be checked.
-		return ""
-	case r.Method == http.MethodPost && (strings.HasSuffix(path, "/releases/preflight") || strings.HasSuffix(path, "/releases/deployments") || strings.HasSuffix(path, "/releases/rollbacks") || strings.HasSuffix(path, "/private-attestations") || strings.HasSuffix(path, "/qualifications") || strings.HasSuffix(path, "/promotions") || strings.HasSuffix(path, "/external-deployments") || strings.HasSuffix(path, "/external-deployments/begin") || strings.HasSuffix(path, "/external-deployments/resume") || strings.HasSuffix(path, "/external-deployments/admit") || strings.HasSuffix(path, "/external-deployments/cleanup") || strings.HasSuffix(path, "/external-deployments/reconcile")):
+	case r.Method == http.MethodPost && (strings.HasSuffix(path, "/releases/preflight") || strings.HasSuffix(path, "/releases/deployments") || strings.HasSuffix(path, "/releases/rollbacks") || strings.HasSuffix(path, "/private-attestations") || strings.HasSuffix(path, "/qualifications") || strings.HasSuffix(path, "/promotions")):
 		// The global middleware authenticates the Norn token but the release
 		// handlers own their exact scope plus app/environment/CI binding.
 		return ""
@@ -2906,7 +2770,6 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 			"enrollments": "/api/v1/enrollments", "devices": "/api/v1/devices", "tokenRotate": "/api/v1/auth/rotate", "tokenRevoke": "/api/v1/auth/revoke",
 			"operations": "/api/v1/operations/{id}", "mutationAudit": "/api/v1/audit/mutations", "fleetValidation": "/api/v1/fleet/validate", "fleetNodePools": "/api/v1/fleet/node-pools", "fleetPlans": "/api/v1/fleet/plans", "fleetReconciliations": "/api/v1/fleet/plans/{planID}/reconciliations", "fleetRunnerAttempts": "/api/v1/fleet/plans/{planID}/attempts", "fleetGitHub": "/api/v1/fleet/github", "fleetGitHubPullRequest": "/api/v1/fleet/plans/{planID}/github/pull-request", "fleetGitHubDispatch": "/api/v1/fleet/plans/{planID}/github/dispatch", "fleetGitHubReconcile": "/api/v1/fleet/plans/{planID}/github/reconcile", "fleetTargets": "/api/v1/fleet/targets", "fleetResources": "/api/v1/fleet/resources",
 		}
-		features, endpoints = withExternalFleetAdmissionCapabilities(cfg, features, endpoints)
 		features, endpoints = withFleetExecutorCapabilities(features, endpoints)
 		if cfg.FleetProtectedTerminalVerifierReadEnabled && cfg.FleetGitHubRepository == protectedTerminalVerifierRepository {
 			features = append(features, "fleet-protected-terminal-verifier-read-v1")
@@ -2946,7 +2809,7 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 		}
 	}
 	endpoints := map[string]string{
-		"events": "/api/v1/events", "operationList": "/api/v1/operations", "activeOperations": "/api/v1/operations/active", "operations": "/api/v1/operations/{id}", "mysqlRestoreInspection": "/api/v1/operations/{id}/mysql-restore-inspection",
+		"events": "/api/v1/events", "operationList": "/api/v1/operations", "activeOperations": "/api/v1/operations/active", "operations": "/api/v1/operations/{id}",
 		"platformPreflights": "/api/v1/platform/preflights", "platformUpgrades": "/api/v1/platform/upgrades",
 		"platformRollbacks": "/api/v1/platform/rollbacks", "platformSmoke": "/api/v1/platform/smoke", "hostAssurances": "/api/v1/host/assurances",
 		"openapi": "/api/v1/openapi.yaml", "eventInfo": "/api/v1/events/info", "apps": "/api/v1/apps", "appCreation": "/api/v1/apps", "appDeployment": "/api/v1/apps/{id}/deployment", "deployments": "/api/v1/deployments", "deployment": "/api/v1/deployments/{id}", "deploymentSteps": "/api/v1/deployments/{id}/steps", "serviceManifest": "/api/v1/services/manifest",
@@ -2967,19 +2830,6 @@ func writeControlCapabilitiesForConfig(cfg *config.Config, w http.ResponseWriter
 		endpoints["releaseQualifications"] = "/api/v1/apps/{id}/qualifications"
 		endpoints["releasePromotions"] = "/api/v1/apps/{id}/promotions"
 		endpoints["releaseRollbacks"] = "/api/v1/apps/{id}/releases/rollbacks"
-	}
-	features, endpoints = withExternalFleetAdmissionCapabilities(cfg, features, endpoints)
-	if os.Getenv("NORN_LAUNCH_CONFIG") != "" && !cfg.IsAppCatalogReadOnly() {
-		features = append(features, "guided-launch-v1")
-		endpoints["launchReviews"] = "/api/v1/launch/reviews"
-		endpoints["launchInbox"] = "/api/v1/launch/inbox"
-		if localExecutorRoot(cfg) != "" {
-			if alias := localLaunchOperator(r); alias != "" {
-				principalInfo["launchOperator"] = alias
-			}
-			features = append(features, "launch-executor-local-v1")
-			endpoints["launchDeployment"] = "/api/v1/launch/reviews/{id}/deployment"
-		}
 	}
 	if cfg.IsAppCatalogReadOnly() {
 		features = withoutCapability(features, "app-creation")
@@ -3021,20 +2871,6 @@ func withoutCapability(features []string, capability string) []string {
 	return filtered
 }
 
-func withExternalFleetAdmissionCapabilities(cfg *config.Config, features []string, endpoints map[string]string) ([]string, map[string]string) {
-	if !externalFleetAdmissionCapabilityConfigured(cfg) {
-		return features, endpoints
-	}
-	features = append(features, "external-fleet-deployment-admission-v4")
-	endpoints["externalFleetAdmissionBegin"] = "/api/v1/apps/{id}/external-deployments/begin"
-	endpoints["externalFleetAdmissionResume"] = "/api/v1/apps/{id}/external-deployments/resume"
-	endpoints["externalFleetAdmissionAdmit"] = "/api/v1/apps/{id}/external-deployments/admit"
-	endpoints["externalFleetAdmissionCleanup"] = "/api/v1/apps/{id}/external-deployments/cleanup"
-	endpoints["externalFleetAdmissionContext"] = "/api/v1/apps/{id}/external-deployments/context/{admissionId}"
-	endpoints["externalFleetAdmissionReconcile"] = "/api/v1/apps/{id}/external-deployments/reconcile"
-	return features, endpoints
-}
-
 // releasePipelineConfigured makes the advertised release surface truthful. It
 // is intentionally conservative: a server must have an explicit release lane,
 // app-to-repository binding, and the lane's signing/trust material before the
@@ -3050,70 +2886,6 @@ func releasePipelineConfigured(cfg *config.Config) bool {
 		return strings.TrimSpace(cfg.QualificationSigningKey) != ""
 	}
 	return len(cfg.TrustedQualificationSigningKeys) > 0
-}
-
-// externalFleetBootstrapSignerForPipeline is deliberately stricter than a
-// lone workflow-ref environment value. The release verifier can recognize the
-// first-image signer only when the entire disabled-by-default external bridge
-// is server-pinned; an incomplete bridge cannot widen normal release trust.
-func externalFleetBootstrapSignerForPipeline(cfg *config.Config) string {
-	if !externalFleetBridgeConfigured(cfg) {
-		return ""
-	}
-	return cfg.ExternalFleetAdmissionBootstrapSignerRef
-}
-
-func externalFleetBridgeConfigured(cfg *config.Config) bool {
-	return cfg != nil && (cfg.EnvironmentID() == "staging" || cfg.EnvironmentID() == "production") && strings.TrimSpace(cfg.ExternalFleetAdmissionApp) != "" && strings.TrimSpace(cfg.ExternalFleetAdmissionNamespace) != "" && strings.TrimSpace(cfg.ExternalFleetAdmissionMigrationJobID) != "" && strings.TrimSpace(cfg.ExternalFleetAdmissionRuntimeJobID) != "" && cfg.ExternalFleetAdmissionMigrationJobID != cfg.ExternalFleetAdmissionRuntimeJobID && lowerSHA256(cfg.ExternalFleetAdmissionMigrationHCLSHA256) && lowerSHA256(cfg.ExternalFleetAdmissionRuntimeHCLSHA256) && cfg.ExternalFleetAdmissionMigrationHCLSHA256 != cfg.ExternalFleetAdmissionRuntimeHCLSHA256 && externalFleetBootstrapSignerRef(cfg.ExternalFleetAdmissionBootstrapSignerRef) && !externalFleetSignerInNormalAllowlist(cfg.ExternalFleetAdmissionBootstrapSignerRef, cfg.ReleaseAttestationWorkflowRefs)
-}
-
-func externalFleetVerifierRequested(cfg *config.Config) bool {
-	return cfg != nil && (strings.TrimSpace(cfg.ExternalFleetVerifierURL) != "" || strings.TrimSpace(cfg.ExternalFleetVerifierTokenFile) != "" || strings.TrimSpace(cfg.ExternalFleetEvidenceRegistrationTokenFile) != "" || strings.TrimSpace(cfg.ExternalFleetGitHubVerifierAppID) != "" || cfg.ExternalFleetGitHubVerifierInstallationID != 0 || strings.TrimSpace(cfg.ExternalFleetGitHubVerifierPrivateKeyFile) != "" || len(cfg.ExternalFleetGitHubVerifierRepositoryIDs) != 0 || strings.TrimSpace(cfg.ExternalFleetGitHubCLIPath) != "" || strings.TrimSpace(cfg.ExternalFleetPublicBaseURL) != "" || len(cfg.ExternalFleetEvidenceAllowedCIDRs) != 0)
-}
-
-func externalFleetBridgeRequested(cfg *config.Config) bool {
-	return cfg != nil && (strings.TrimSpace(cfg.ExternalFleetAdmissionApp) != "" || strings.TrimSpace(cfg.ExternalFleetAdmissionNamespace) != "" || strings.TrimSpace(cfg.ExternalFleetAdmissionMigrationJobID) != "" || strings.TrimSpace(cfg.ExternalFleetAdmissionMigrationHCLSHA256) != "" || strings.TrimSpace(cfg.ExternalFleetAdmissionRuntimeJobID) != "" || strings.TrimSpace(cfg.ExternalFleetAdmissionRuntimeHCLSHA256) != "" || strings.TrimSpace(cfg.ExternalFleetAdmissionBootstrapSignerRef) != "")
-}
-
-func externalFleetAdmissionRequested(cfg *config.Config) bool {
-	return externalFleetBridgeRequested(cfg) || externalFleetVerifierRequested(cfg)
-}
-
-func externalFleetAdmissionCapabilityConfigured(cfg *config.Config) bool {
-	if !externalFleetVerifierConfigured(cfg) {
-		return false
-	}
-	return !cfg.IsFleetAuthorityOnly() || validateFleetAuthorityOnlyExternalCatalog(cfg) == nil
-}
-
-func externalFleetVerifierConfigured(cfg *config.Config) bool {
-	return cfg != nil && cfg.EnvironmentID() == "staging" && externalFleetBridgeConfigured(cfg) && externalFleetVerifierRequested(cfg) && strings.TrimSpace(cfg.ExternalFleetVerifierURL) != "" && strings.TrimSpace(cfg.ExternalFleetVerifierTokenFile) != "" && strings.TrimSpace(cfg.ExternalFleetEvidenceRegistrationTokenFile) != "" && strings.TrimSpace(cfg.ExternalFleetGitHubVerifierAppID) != "" && cfg.ExternalFleetGitHubVerifierInstallationID > 0 && strings.TrimSpace(cfg.ExternalFleetGitHubVerifierPrivateKeyFile) != "" && len(cfg.ExternalFleetGitHubVerifierRepositoryIDs) > 0 && strings.TrimSpace(cfg.ExternalFleetGitHubCLIPath) != "" && strings.TrimSpace(cfg.ExternalFleetPublicBaseURL) != "" && len(cfg.ExternalFleetEvidenceAllowedCIDRs) > 0
-}
-
-func externalFleetSignerInNormalAllowlist(value string, allowed []string) bool {
-	for _, candidate := range allowed {
-		if value == candidate {
-			return true
-		}
-	}
-	return false
-}
-
-func externalFleetBootstrapSignerRef(value string) bool {
-	path, _, found := strings.Cut(strings.TrimSpace(value), "@")
-	return found && strings.HasSuffix(path, ".github/workflows/hello-norn-mysql-bootstrap-image.yml") && immutableGitHubWorkflowRef(value)
-}
-
-func lowerSHA256(value string) bool {
-	if len(value) != 64 {
-		return false
-	}
-	for _, character := range value {
-		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 // fleetAuthorityOnlyRouter is intentionally separate from the general router.
@@ -3239,14 +3011,6 @@ func fleetAuthorityOnlyRouterWithWatcher(cfg *config.Config, h *handler.Handler,
 		r.Post("/fleet/plans/{planID}/converge-refusals", fleetExecutorOps.Refuse)
 		r.Post("/fleet/plans/{planID}/provider-evidence", fleetExecutorOps.ProviderEvidence)
 		r.Post("/fleet/executor/stop-attestations", fleetExecutorOps.StopAttestation)
-		if externalFleetAdmissionCapabilityConfigured(cfg) {
-			r.With(handler.ValidateAppID).Post("/apps/{id}/external-deployments/begin", h.BeginExternalFleetDeploymentAdmission)
-			r.With(handler.ValidateAppID).Post("/apps/{id}/external-deployments/resume", h.ResumeExternalFleetDeploymentAdmission)
-			r.With(handler.ValidateAppID).Post("/apps/{id}/external-deployments/admit", h.AdmitExternalFleetDeploymentV4)
-			r.With(handler.ValidateAppID).Post("/apps/{id}/external-deployments/cleanup", h.CompleteExternalFleetDeploymentCleanup)
-			r.With(handler.ValidateAppID).Post("/apps/{id}/external-deployments/reconcile", h.ReconcileExternalFleetDeploymentAdmission)
-			r.With(handler.ValidateAppID).Get("/apps/{id}/external-deployments/context/{admissionId}", h.GetExternalFleetDeploymentAdmissionContext)
-		}
 	})
 	// The static management shell contains no credentials. API access remains
 	// independently authenticated; enabling the UI never enables runtime workers.
@@ -3292,20 +3056,6 @@ func newFleetAuthorityOnlyHandler(cfg *config.Config, db *store.DB) (*handler.Ha
 		return nil, fmt.Errorf("Fleet authority operation acceptance: %w", err)
 	}
 	pipe.SetOperationStore(h.OperationStore())
-	if !externalFleetAdmissionRequested(cfg) {
-		return h, nil
-	}
-	if !externalFleetVerifierConfigured(cfg) {
-		return nil, fmt.Errorf("external Fleet verifier configuration is incomplete")
-	}
-	if err := validateFleetAuthorityOnlyExternalCatalog(cfg); err != nil {
-		return nil, err
-	}
-	verifier, err := handler.ExternalFleetDeploymentVerifierFromConfig(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("external Fleet deployment verifier: %w", err)
-	}
-	h.ConfigureExternalFleetDeploymentVerifier(verifier)
 	return h, nil
 }
 

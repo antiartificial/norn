@@ -71,11 +71,7 @@ type Handler struct {
 	fleetGitHubConfigError     error
 	githubJWKS                 *githubJWKCache
 	privateReleaseSigner       privateattestation.Signer
-	// externalFleetDeploymentVerifier is intentionally unset by default. It is
-	// the only authority that can turn a direct Fleet runtime receipt into a
-	// Norn deployment record.
-	externalFleetDeploymentVerifier ExternalFleetDeploymentVerifier
-	productionGateMu                sync.Mutex
+	productionGateMu           sync.Mutex
 	productionGateAt                time.Time
 	productionGateBlockers          []string
 	auditPruneMu                    sync.Mutex

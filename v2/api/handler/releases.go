@@ -321,11 +321,8 @@ func (h *Handler) queueRelease(w http.ResponseWriter, r *http.Request, preflight
 	principalMatches := releaseCandidateMatchesPrincipal(request.Candidate, principal)
 	if promotion != nil {
 		principalMatches = releasePromotionMatchesPrincipal(request.Candidate, principal)
-		if h.externalBootstrapCandidateForApp(chi.URLParam(r, "id"), request.Candidate) && releaseRepositoryMatchesPrincipal(request.Candidate, principal) {
-			principalMatches = true
-		}
 	}
-	trustedCandidate := validReleaseCandidateForTrust(request.Candidate, request.SourceSHA, request.Artifact, h.cfg.ReleaseAttestationTrustMode) || (promotion != nil && h.externalBootstrapCandidateForApp(chi.URLParam(r, "id"), request.Candidate))
+	trustedCandidate := validReleaseCandidateForTrust(request.Candidate, request.SourceSHA, request.Artifact, h.cfg.ReleaseAttestationTrustMode)
 	if !validReleaseProvenance(request.SourceSHA, request.Artifact) || (!privilegedCompatibility && (!trustedCandidate || !principalMatches)) || (privilegedCompatibility && !releaseCandidateEmpty(request.Candidate) && !trustedCandidate) {
 		WriteControlProblem(w, r, http.StatusBadRequest, "invalid_release_provenance", "source, OCI digest, candidate attestation, and verified CI identity must agree")
 		return
@@ -631,13 +628,8 @@ func (h *Handler) releaseQualificationVerificationKeys() []string {
 	return keys
 }
 
-func (h *Handler) qualificationIntentPermitsCandidate(appID string, principal AccessPrincipal, candidate model.ReleaseCandidate) (bool, string) {
+func (h *Handler) qualificationIntentPermitsCandidate(_ string, principal AccessPrincipal, candidate model.ReleaseCandidate) (bool, string) {
 	if principal.CI == nil {
-		return true, ""
-	}
-	// The first external Fleet image has a separately pinned bootstrap signer.
-	// Requalification may adopt it only for the exact configured app and repo.
-	if principal.CI.Intent == "requalify" && h.externalBootstrapCandidateForApp(appID, candidate) && releaseRepositoryMatchesPrincipal(candidate, principal) {
 		return true, ""
 	}
 	return qualificationIntentPermitsCandidate(principal, candidate)
@@ -825,18 +817,10 @@ func (h *Handler) releaseCandidateForDeployment(r *http.Request, deploymentID st
 		return model.ReleaseCandidate{}, fmt.Errorf("successful deployment candidate cannot be decoded")
 	}
 	var candidate model.ReleaseCandidate
-	if json.Unmarshal(encoded, &candidate) != nil || !(validReleaseCandidateForTrust(candidate, stringFromOperation(op.Payload, "sourceSha"), stringFromOperation(op.Payload, "artifact"), h.cfg.ReleaseAttestationTrustMode) || h.externalBootstrapCandidateForApp(op.App, candidate)) {
+	if json.Unmarshal(encoded, &candidate) != nil || !validReleaseCandidateForTrust(candidate, stringFromOperation(op.Payload, "sourceSha"), stringFromOperation(op.Payload, "artifact"), h.cfg.ReleaseAttestationTrustMode) {
 		return model.ReleaseCandidate{}, fmt.Errorf("successful deployment candidate is incomplete")
 	}
 	return candidate, nil
-}
-
-func (h *Handler) externalBootstrapCandidateForApp(appID string, candidate model.ReleaseCandidate) bool {
-	configured, err := h.externalFleetAdmissionConfig(appID)
-	if err != nil {
-		return false
-	}
-	return validExternalBootstrapCandidate(candidate, candidate.Attestation.MaterialSHA, "", h.releaseTrustMode(), configured)
 }
 
 func stringFromOperation(values map[string]interface{}, key string) string {

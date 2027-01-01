@@ -166,7 +166,7 @@ func validateManifest(manifest RecoveryManifest) error {
 	if _, err := time.Parse(time.RFC3339Nano, manifest.CreatedAt); err != nil {
 		return fmt.Errorf("recovery manifest timestamp is invalid")
 	}
-	if len(manifest.Catalog) != len(inspectionCatalog) || len(manifest.Sections) != 1 || manifest.Sections[0].Name != "control.dump" || manifest.Sections[0].Format != "postgresql-custom" || manifest.Sections[0].Size <= 0 || !validSHA256(manifest.Sections[0].SHA256) {
+	if len(manifest.Catalog) != len(inspectionCatalog) || len(manifest.Tables) != len(InspectionRegistry()) || len(manifest.Sections) != 1 || manifest.Sections[0].Name != "control.dump" || manifest.Sections[0].Format != "postgresql-custom" || manifest.Sections[0].Size <= 0 || !validSHA256(manifest.Sections[0].SHA256) {
 		return fmt.Errorf("recovery manifest inventory is incomplete")
 	}
 	for index, known := range inspectionCatalog {
@@ -175,8 +175,11 @@ func validateManifest(manifest RecoveryManifest) error {
 			return fmt.Errorf("recovery manifest catalog is unsupported")
 		}
 	}
-	if _, err := manifestRegistry(manifest.Tables); err != nil {
-		return err
+	registry := InspectionRegistry()
+	for index, table := range registry {
+		if manifest.Tables[index].Name != table.Name || manifest.Tables[index].Count < 0 {
+			return fmt.Errorf("recovery manifest table inventory is unsupported")
+		}
 	}
 	if !strictlySortedNonEmpty(manifest.RequiredSigningKeyIDs) || !strictlySortedNonEmpty(manifest.EncryptionRecipients) || len(manifest.EncryptionRecipients) == 0 {
 		return fmt.Errorf("recovery manifest key inventory is invalid")
@@ -280,25 +283,4 @@ func strictlySortedNonEmpty(values []string) bool {
 func digestHex(data []byte) string {
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:])
-}
-
-// manifestRegistry selects by exact signed inventory, never by the restored
-// database. Unknown, reordered, and partial extensions fail closed.
-func manifestRegistry(tables []ManifestTableCount) ([]Table, error) {
-	registry := InspectionRegistry()
-	if len(tables) == len(registry)+len(miniExtensionTables) {
-		registry = withMiniExtension(registry)
-	}
-	if len(tables) != len(registry) {
-		return nil, fmt.Errorf("recovery manifest inventory is incomplete")
-	}
-	if err := validateRegistry(registry); err != nil {
-		return nil, err
-	}
-	for i, table := range registry {
-		if tables[i].Name != table.Name || tables[i].Count < 0 {
-			return nil, fmt.Errorf("recovery manifest table inventory is unsupported")
-		}
-	}
-	return registry, nil
 }

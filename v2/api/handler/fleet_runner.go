@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1210,4 +1211,90 @@ func (h *Handler) startFleetExecutorAttempt(w http.ResponseWriter, r *http.Reque
 	}
 	w.Header().Set("Location", "/api/v1/fleet/plans/"+plan.ID+"/attempts/"+result.Attempt.ID)
 	writeJSONStatus(w, http.StatusCreated, result.Attempt)
+}
+
+func requireFleetReadScope(w http.ResponseWriter, r *http.Request) (AccessPrincipal, bool) {
+	if principal, exists := AccessPrincipalFromRequest(r); exists && (principal.Allows(ScopeAPIRead) || principal.Allows(ScopeFleetOperate)) {
+		return principal, true
+	}
+	return requireControlScope(w, r, ScopeAPIRead)
+}
+
+func requireFleetRunnerPrincipal(w http.ResponseWriter, r *http.Request) (AccessPrincipal, bool) {
+	principal, ok := requireControlScope(w, r, ScopeFleetOperate)
+	if !ok {
+		return AccessPrincipal{}, false
+	}
+	if principal.CI == nil {
+		WriteControlProblem(w, r, http.StatusForbidden, "fleet_runner_oidc_required", "runner attempt lifecycle requires a verified GitHub Actions workload identity")
+		return AccessPrincipal{}, false
+	}
+	return principal, true
+}
+
+func validateRunnerAttemptCreate(request fleet.RunnerAttemptCreateRequest) error {
+	if request.SchemaVersion != fleet.RunnerAttemptSchemaVersion {
+		return fmt.Errorf("schemaVersion must be %q", fleet.RunnerAttemptSchemaVersion)
+	}
+	if !validRunnerAttemptID(request.RunnerAttemptID) || !fleetCommitSHARe.MatchString(request.CommitSHA) || !fleetPlanSHARe.MatchString(request.PlanSHA256) || !fleetPlanSHARe.MatchString(request.DispatchNonce) || !validGitHubRunID(request.SourceDispatchRunID) || !safeFleetWorkflowURL(request.WorkflowURL) || request.HeartbeatTimeoutSeconds < 30 || request.HeartbeatTimeoutSeconds > 900 {
+		return fmt.Errorf("runner attempt fields are invalid")
+	}
+	return nil
+}
+
+func validRunnerAttemptID(value string) bool {
+	value = strings.TrimSpace(value)
+	return value != "" && len(value) <= 200
+}
+
+func safeFleetWorkflowURL(value string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(value))
+	return err == nil && parsed.Scheme == "https" && parsed.Host != "" && parsed.User == nil
+}
+
+func canonicalWorkflowRunURL(repository, runID string) string {
+	return "https://github.com/" + repository + "/actions/runs/" + runID
+}
+
+func canonicalRunnerAttemptID(ci *CIIdentity) string {
+	if ci == nil {
+		return ""
+	}
+	return "github-actions:" + ci.Repository + ":" + ci.RunID + ":" + ci.RunAttempt
+}
+
+func validGitHubRunID(value string) bool {
+	return len(value) <= 20 && strings.TrimSpace(value) != "" && strings.TrimLeft(value, "0123456789") == "" && value[0] != '0'
+}
+
+func hashFleetDispatchNonce(nonce string) string {
+	sum := sha256.Sum256([]byte(nonce))
+	return hex.EncodeToString(sum[:])
+}
+
+func (h *Handler) fleetPlanReadable(r *http.Request, plan *model.Operation) bool {
+	principal, present := AccessPrincipalFromRequest(r)
+	if !present || principal.Legacy || principal.Allows(ScopeAdmin) || principal.Allows(ScopeAPIRead) || principal.Allows(ScopeAPIWrite) {
+		return true
+	}
+	if plan == nil || !principal.Allows(ScopeFleetOperate) || principal.CI == nil {
+		return false
+	}
+	if principal.CI.Intent == "apply" {
+		binding, err := h.db.GetFleetGitHubDispatch(r.Context(), plan.ID)
+		return err == nil && binding.RunID > 0 && principal.CI.RunID == fmt.Sprintf("%d", binding.RunID) && principal.CI.SHA == binding.ApprovedHeadSHA
+	}
+	if principal.CI.Intent != "recover" {
+		return false
+	}
+	attempts, err := h.db.ListV3FleetRunnerAttempts(r.Context(), plan.ID)
+	if err != nil {
+		return false
+	}
+	for _, attempt := range attempts {
+		if attempt.RunnerAttemptID == canonicalRunnerAttemptID(principal.CI) && attempt.WorkflowURL == canonicalWorkflowRunURL(principal.CI.Repository, principal.CI.RunID) {
+			return true
+		}
+	}
+	return false
 }
