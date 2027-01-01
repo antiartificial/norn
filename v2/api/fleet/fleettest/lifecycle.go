@@ -78,10 +78,23 @@ type LifecycleHarness interface {
 // where plan.md §1.6 (D1-D12) documents a preserved difference; those are
 // branched explicitly on h.Profile(), never weakened into a shared check.
 func RunFleetLifecycleConformance(t *testing.T, h LifecycleHarness) {
+	runLifecycle(t, h, func(*testing.T) LifecycleHarness { return h })
+}
+
+// RunLifecycleWithIsolatedExpiry allows real lease waits to overlap.
+// Each expiry case must have its own store namespace and mutable fixtures.
+func RunLifecycleWithIsolatedExpiry(t *testing.T, h LifecycleHarness, fresh func(*testing.T) LifecycleHarness) {
+	runLifecycle(t, h, func(t *testing.T) LifecycleHarness {
+		t.Parallel()
+		return fresh(t)
+	})
+}
+
+func runLifecycle(t *testing.T, h LifecycleHarness, expiry func(*testing.T) LifecycleHarness) {
 	t.Run("StartReplaySameIdentity", func(t *testing.T) { testStartReplaySameIdentity(t, h) })
 	t.Run("StartRejectsDispatchMismatch", func(t *testing.T) { testStartRejectsDispatchMismatch(t, h) })
 	t.Run("HeartbeatOrderingAndRevision", func(t *testing.T) { testHeartbeatOrderingAndRevision(t, h) })
-	t.Run("HeartbeatRejectedAfterExpiry", func(t *testing.T) { testHeartbeatRejectedAfterExpiry(t, h) })
+	t.Run("HeartbeatRejectedAfterExpiry", func(t *testing.T) { testHeartbeatRejectedAfterExpiry(t, expiry(t)) })
 	t.Run("AdvanceRequiresCurrentPhaseEvidence", func(t *testing.T) { testAdvanceRequiresCurrentPhaseEvidence(t, h) })
 	t.Run("PhaseSequencePerProfile", func(t *testing.T) { testPhaseSequencePerProfile(t, h) })
 	t.Run("AdvanceCompleteTerminal", func(t *testing.T) { testAdvanceCompleteTerminal(t, h) })
@@ -89,7 +102,7 @@ func RunFleetLifecycleConformance(t *testing.T, h LifecycleHarness) {
 	t.Run("CheckpointReplayAfterLostResponse", func(t *testing.T) { testCheckpointReplayAfterLostResponse(t, h) })
 	t.Run("RecoveryLineageAndLimit", func(t *testing.T) { testRecoveryLineageAndLimit(t, h) })
 	t.Run("RecoveryStopProofPerProfile", func(t *testing.T) { testRecoveryStopProofPerProfile(t, h) })
-	t.Run("ReadsDoNotWriteExceptLegacyExpiry", func(t *testing.T) { testReadsDoNotWriteExceptLegacyExpiry(t, h) })
+	t.Run("ReadsDoNotWriteExceptLegacyExpiry", func(t *testing.T) { testReadsDoNotWriteExceptLegacyExpiry(t, expiry(t)) })
 }
 
 func seedApplyRun(h LifecycleHarness, action string) (PlanRef, DispatchRef, RunRef) {

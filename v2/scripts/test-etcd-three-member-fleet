@@ -125,7 +125,7 @@ export NORN_TEST_ETCD_TLS_USERNAME=norn-qual
 export NORN_TEST_ETCD_TLS_PASSWORD="$runtime_password"
 export NORN_TEST_ETCD_TLS_PREFIX='/norn-test/tls-fleet-runtime/'
 run_process_test() {
-  (cd "$repo_dir/api" && go test . -run '^TestEtcdFleetRuntimeProductionTLSRBACProcess$' -count=1 -v)
+  time (cd "$repo_dir/api" && go test . -run '^TestEtcdFleetRuntimeProductionTLSRBACProcess$' -count=1 -v)
 }
 strict="$repo_dir/scripts/go-test-strict"
 echo 'Three-member TLS/RBAC normal runtime'
@@ -133,7 +133,8 @@ run_process_test
 
 echo 'Healthy three-member Fleet suites (skips are fatal), then seed authority-restore data'
 "$strict" ./etcdstore '^TestFleet(Target|Resource|Reconciler)ConformanceEtcd$'
-"$strict" ./handler '^TestFleet(Lifecycle|Fence)ConformanceEtcd$'
+# Two lifecycle leases and one fence lease use independent etcd prefixes.
+time "$strict" ./handler '^TestFleetLifecycleConformanceEtcd$|^TestFleetFenceConformanceEtcd$' -parallel=3
 "$strict" ./etcdstore '^TestFleetAuthorityRestoreEtcd/seed$'
 "$strict" ./etcdstore '^TestFleetOfflineRestoreEtcd/seed$'
 

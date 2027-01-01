@@ -38,12 +38,16 @@ import (
 // that run against the live PG legacy path also run against the live etcd
 // path (plan.md WP6, fixing plan-review.md B3).
 func TestFleetLifecycleConformanceEtcd(t *testing.T) {
+	t.Parallel()
 	client, prefix := integrationtest.Etcd(t)
 	requireRoutesRegistered(t, "../etcd_fleet_runtime.go", etcdFleetRunnerRoutes, func(route [3]string) string {
 		return fmt.Sprintf("router.With(runnerAuth).%s(%q, fleetRunner.%s)", route[0], route[1], route[2])
 	})
 	h := newEtcdLifecycleHarness(t, client, prefix)
-	fleettest.RunFleetLifecycleConformance(t, h)
+	fleettest.RunLifecycleWithIsolatedExpiry(t, h, func(t *testing.T) fleettest.LifecycleHarness {
+		client, prefix := integrationtest.Etcd(t)
+		return newEtcdLifecycleHarness(t, client, prefix)
+	})
 }
 
 // etcdFleetRunnerRoutes is {method, path, EtcdFleetRunnerHandler method} for
@@ -620,6 +624,7 @@ func (e *etcdLifecycleHarness) FenceFacts(targetID string) lifecycle.FenceFacts 
 // (plan.md §3's "Depends: WP4, WP6" and WP7's FenceHarness contract: "newHarness
 // must sit on a fresh, isolated backend... for every case").
 func TestFleetFenceConformanceEtcd(t *testing.T) {
+	t.Parallel()
 	requireRoutesRegistered(t, "../etcd_fleet_targets.go", etcdFleetTargetRoutes, func(route [4]string) string {
 		return fmt.Sprintf("router.With(%s).%s(%q, fleetTargets.%s)", route[3], route[0], route[1], route[2])
 	})
