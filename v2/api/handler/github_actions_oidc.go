@@ -158,9 +158,19 @@ func (h *Handler) ExchangeGitHubActionsOIDC(w http.ResponseWriter, r *http.Reque
 	h.exchangeGitHubActionsOIDC(h.db, false, w, r)
 }
 
+// NewFleetGitHubActionsOIDCExchanger returns an HTTP handler with a persistent
+// JWK cache and singleflight guard for the etcd Fleet control plane.
+func NewFleetGitHubActionsOIDCExchanger(cfg *config.Config, identities store.AuthStore) http.HandlerFunc {
+	exchanger := &Handler{cfg: cfg}
+	return func(w http.ResponseWriter, r *http.Request) {
+		exchanger.exchangeGitHubActionsOIDC(identities, true, w, r)
+	}
+}
+
 // ExchangeFleetGitHubActionsOIDC uses the same protected claim policy with
-// the Fleet controller's durable identity store. Fleet CI keeps fleet:operate;
-// staging app releases use the existing app-bound attest/stage/qualify policy.
+// the Fleet controller's durable identity store. Prefer
+// NewFleetGitHubActionsOIDCExchanger when registering a router so the JWK cache
+// persists across requests.
 func ExchangeFleetGitHubActionsOIDC(cfg *config.Config, identities store.AuthStore, w http.ResponseWriter, r *http.Request) {
 	(&Handler{cfg: cfg}).exchangeGitHubActionsOIDC(identities, true, w, r)
 }

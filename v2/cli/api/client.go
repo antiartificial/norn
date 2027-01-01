@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1686,10 +1687,31 @@ func (c *Client) GetApp(id string) (*AppStatus, error) {
 	return &app, nil
 }
 
+type DeployWithSpecRequest struct {
+	Image         string `json:"image,omitempty"`
+	Ref           string `json:"ref,omitempty"`
+	CommitSHA     string `json:"commitSha,omitempty"`
+	Region        string `json:"region,omitempty"`
+	InfraSpecYAML string `json:"infraspecYaml,omitempty"`
+	RunMigrations *bool  `json:"runMigrations,omitempty"`
+}
+
 func (c *Client) Deploy(appID, ref, idempotencyKey string) (*EnqueueResponse, error) {
 	body := fmt.Sprintf(`{"ref":%q}`, ref)
 	var resp EnqueueResponse
 	if err := c.postJSONWithIdempotency("/api/apps/"+appID+"/deploy", body, idempotencyKey, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) DeployWithSpec(appID string, req DeployWithSpecRequest, idempotencyKey string) (*EnqueueResponse, error) {
+	encoded, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	var resp EnqueueResponse
+	if err := c.postJSONWithIdempotency("/api/v1/apps/"+url.PathEscape(appID)+"/deploy", string(encoded), idempotencyKey, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -2177,7 +2199,11 @@ func (c *Client) DeleteSecret(appID, key string) error {
 
 func (c *Client) Scale(appID, group string, count int) error {
 	body := fmt.Sprintf(`{"group":%q,"count":%d}`, group, count)
-	return c.post("/api/apps/"+appID+"/scale", body)
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	key := "scale-" + hex.EncodeToString(b[:])
+	var out map[string]any
+	return c.postJSONWithIdempotency("/api/apps/"+url.PathEscape(appID)+"/scale", body, key, &out)
 }
 
 func (c *Client) Stats() (*StatsResponse, error) {

@@ -1,0 +1,537 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/gorilla/websocket"
+
+	"norn/v2/api/config"
+	"norn/v2/api/connector"
+	"norn/v2/api/database"
+	"norn/v2/api/handler"
+	"norn/v2/api/model"
+	"norn/v2/api/store"
+)
+
+type fakeOpWorkloadStore struct {
+	mu       sync.Mutex
+	ops      []model.Operation
+	byKey    map[string]store.AcceptedOperation
+	catalog  store.DatabaseCatalogRevision
+	replicas map[string]int
+}
+
+func newFakeOpWorkloadStore() *fakeOpWorkloadStore {
+	return &fakeOpWorkloadStore{
+		byKey:    make(map[string]store.AcceptedOperation),
+		replicas: map[string]int{"web": 2},
+		catalog: store.DatabaseCatalogRevision{
+			Revision: 5,
+			Catalog: database.Catalog{
+				APIVersion: database.APIVersion,
+				Services: []database.DatabaseService{{
+					APIVersion: database.APIVersion, ID: "staging-pg", Generation: 1, Purpose: database.PurposeApplication,
+					Engine: database.EnginePostgreSQL, EngineVersion: "16", ProviderRef: "do:staging-pg",
+					Endpoint: database.DatabaseEndpoint{Host: "10.43.0.99", Port: 25060},
+					Topology: database.DatabaseTopology{Mode: database.TopologyLocalShared, AvailabilityClass: database.AvailabilitySingleHost},
+					TLS:      database.DatabaseTLSPolicy{MinimumMode: database.TLSDisabled},
+					Recovery: database.RecoveryPolicy{Capabilities: []database.Capability{database.CapabilityRuntime, database.CapabilityMigration}},
+				}},
+				Bindings: []database.DatabaseBinding{{
+					APIVersion: database.APIVersion, ID: "primary", ServiceID: "staging-pg",
+					Database: "norn", Role: "app", Generation: 1,
+					CredentialRef: "secret:staging/primary",
+					TLS:           database.DatabaseTLS{Mode: database.TLSDisabled},
+				}},
+				Profiles: []database.DeploymentProfile{{
+					APIVersion: database.APIVersion, ID: "staging", Topology: database.DeploymentTopologyLocal,
+					AvailabilityClass: database.AvailabilitySingleHost,
+					DatabaseBindings:  map[string]string{"primary": "primary"},
+				}},
+			},
+		},
+	}
+}
+
+func (f *fakeOpWorkloadStore) Authority(context.Context) (string, error) {
+	return "norn://staging", nil
+}
+func (f *fakeOpWorkloadStore) ActiveDatabaseCatalog(context.Context) (store.DatabaseCatalogRevision, error) {
+	return f.catalog, nil
+}
+func (f *fakeOpWorkloadStore) DesiredReplicaCounts(_ context.Context, _, _ string) (map[string]int, error) {
+	return f.replicas, nil
+}
+func (f *fakeOpWorkloadStore) keyFor(i store.OperationRequestIdentity) string {
+	return i.Kind + "|" + i.Resource + "|" + i.Actor.Subject + "|" + i.Key
+}
+func (f *fakeOpWorkloadStore) ResolveIdentity(_ context.Context, i store.OperationRequestIdentity) (store.AcceptedOperation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if got, ok := f.byKey[f.keyFor(i)]; ok {
+		return got, nil
+	}
+	return store.AcceptedOperation{}, store.ErrAcceptanceNotFound
+}
+func (f *fakeOpWorkloadStore) Accept(_ context.Context, a store.OperationAcceptance) (store.AcceptedOperation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k := f.keyFor(a.Identity)
+	if prior, ok := f.byKey[k]; ok {
+		if prior.Intent.Fingerprint != a.Fingerprint {
+			return store.AcceptedOperation{}, store.ErrAcceptanceConflict
+		}
+		prior.Replayed = true
+		return prior, nil
+	}
+	acc := store.AcceptedOperation{
+		Operation: a.Operation,
+		Intent:    store.SignedAcceptanceIntent{Fingerprint: a.Fingerprint},
+	}
+	f.byKey[k] = acc
+	f.ops = append([]model.Operation{a.Operation}, f.ops...)
+	return acc, nil
+}
+func (f *fakeOpWorkloadStore) ListOperations(_ context.Context, limit int) ([]model.Operation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if limit > len(f.ops) {
+		limit = len(f.ops)
+	}
+	out := make([]model.Operation, limit)
+	copy(out, f.ops[:limit])
+	return out, nil
+}
+func (f *fakeOpWorkloadStore) ListOperationsByKind(_ context.Context, kind string, limit int) ([]model.Operation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []model.Operation
+	for _, op := range f.ops {
+		if op.Kind == kind {
+			out = append(out, op)
+			if len(out) == limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+type fakeOpIdentityStore struct{}
+
+func (fakeOpIdentityStore) RootAccessToken(_ context.Context, tokenID string) (string, error) {
+	return "root:" + tokenID, nil
+}
+
+type fakeOpConnector struct {
+	mu           sync.Mutex
+	submitted    []connector.SubmitRequest
+	restarted    []string
+	healthyCalls []string
+	logText      string
+	events       []string
+}
+
+func (c *fakeOpConnector) Name() string { return connector.NomadConsul }
+func (c *fakeOpConnector) Info(context.Context) connector.Info {
+	return connector.Info{Name: connector.NomadConsul, Available: true}
+}
+func (c *fakeOpConnector) Validate(*model.InfraSpec, bool) error { return nil }
+func (c *fakeOpConnector) Healthy(context.Context) error         { return nil }
+func (c *fakeOpConnector) Submit(_ context.Context, req connector.SubmitRequest) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.submitted = append(c.submitted, req)
+	c.events = append(c.events, "submit:"+req.Image)
+	return "eval-123", nil
+}
+func (c *fakeOpConnector) Poll(_ context.Context, app string, region model.ResolvedRegion) ([]connector.Allocation, error) {
+	healthy := true
+	return []connector.Allocation{{ID: "alloc123", Process: "web", Status: "running", Healthy: &healthy, NodeRegion: region.Name}}, nil
+}
+func (c *fakeOpConnector) WaitHealthy(_ context.Context, app string, _ model.ResolvedRegion, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.healthyCalls = append(c.healthyCalls, app)
+	c.events = append(c.events, "healthy:"+app)
+	return nil
+}
+func (c *fakeOpConnector) Promote(context.Context, string, model.ResolvedRegion) error { return nil }
+func (c *fakeOpConnector) Fail(context.Context, string, model.ResolvedRegion) error    { return nil }
+func (c *fakeOpConnector) Status(context.Context, string) (string, error)              { return "running", nil }
+func (c *fakeOpConnector) Restart(_ context.Context, app string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.restarted = append(c.restarted, app)
+	return nil
+}
+func (c *fakeOpConnector) Scale(context.Context, string, string, int) error { return nil }
+func (c *fakeOpConnector) ServiceHealth(context.Context, string) ([]connector.ServiceHealth, error) {
+	return nil, nil
+}
+func (c *fakeOpConnector) EndpointOrigin(context.Context, *model.InfraSpec) (string, error) {
+	return "", nil
+}
+func (c *fakeOpConnector) JobResourceUsage(context.Context, string) ([]connector.ResourceUsage, error) {
+	return nil, nil
+}
+func (c *fakeOpConnector) ClusterStats(context.Context) (int, int, []connector.UptimeEntry, error) {
+	return 0, 0, nil, nil
+}
+func (c *fakeOpConnector) StreamLogs(context.Context, string, bool) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader(c.logText)), nil
+}
+func (c *fakeOpConnector) ResolveExecTarget(context.Context, string, string, string) (string, string, error) {
+	return "", "", nil
+}
+func (c *fakeOpConnector) ExecWebSocket(context.Context, string, string, []string, *websocket.Conn) error {
+	return nil
+}
+
+type fakeMigrationRunner struct {
+	mu     sync.Mutex
+	calls  []string
+	events *[]string
+}
+
+func (m *fakeMigrationRunner) RunMigration(_ context.Context, spec *model.InfraSpec, image string, _ model.ResolvedRegion, dbRev int64, opID string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry := spec.App + ":" + image
+	m.calls = append(m.calls, entry)
+	if m.events != nil {
+		*m.events = append(*m.events, "migrate:"+image)
+	}
+	return spec.App + "-migrate-" + shortOpPrefix(opID), nil
+}
+
+func mustTestClaim(t *testing.T, opID string) store.OperationClaim {
+	t.Helper()
+	claim, err := store.NewOperationClaim(opID, "worker-1", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return claim
+}
+
+func writeTestAppFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	appDir := filepath.Join(dir, "demo-web")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spec := `schemaVersion: norn.app/v2
+name: demo-web
+deploy: true
+migrations: "./bin/migrate up"
+regions:
+  nyc3:
+    nomadRegion: global
+databases:
+  - name: primary
+    purpose: application
+    capabilities: [runtime, migration]
+    runtime:
+      env: DATABASE_URL
+processes:
+  web:
+    port: 8080
+    scaling:
+      min: 2
+      max: 3
+    health:
+      path: /healthz
+`
+	specPath := filepath.Join(appDir, "infraspec.yaml")
+	if err := os.WriteFile(specPath, []byte(spec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := model.LoadInfraSpec(specPath); err != nil {
+		t.Fatalf("test fixture infraspec.yaml invalid: %v", err)
+	}
+	return dir
+}
+
+func withPrincipal(p handler.AccessPrincipal) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cp := p
+			next.ServeHTTP(w, handler.WithAccessPrincipal(r, &cp))
+		})
+	}
+}
+
+func TestEtcdOperatorWorkloadsEndToEndLifecycle(t *testing.T) {
+	appsDir := writeTestAppFixture(t)
+	st := newFakeOpWorkloadStore()
+	conn := &fakeOpConnector{logText: "line-1\nline-2\n"}
+	mig := &fakeMigrationRunner{events: &conn.events}
+	rt := &etcdOperatorWorkloadRuntime{
+		cfg:        &config.Config{AppsDir: appsDir, DatabaseProfile: "staging"},
+		store:      st,
+		identities: fakeOpIdentityStore{},
+		workloads:  conn,
+		migrations: mig,
+	}
+	opPrincipal := handler.AccessPrincipal{
+		Source:   handler.AccessPrincipalSourceManagedToken,
+		TokenID:  "tok-1",
+		DeviceID: "dev-1",
+		Scopes:   []string{handler.ScopeAPIRead, handler.ScopeAPIWrite},
+	}
+	router := chi.NewRouter()
+	registerEtcdOperatorWorkloadRoutes(router, rt, withPrincipal(opPrincipal), withPrincipal(opPrincipal))
+
+	// 1. ListApps and GetApp return live status and healthy allocations.
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/apps", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/apps status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var apps []model.AppStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &apps); err != nil || len(apps) != 1 || !apps[0].Healthy {
+		t.Fatalf("unexpected apps payload: %+v err=%v", apps, err)
+	}
+
+	// 2. Deploy is idempotent, rejects conflicting key reuse, and runs migration before Nomad submit.
+	deployReq := func(key, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/apps/demo-web/deploy", bytes.NewBufferString(body))
+		req.Header.Set("Idempotency-Key", key)
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		return out
+	}
+	first := deployReq("deploy-v1", `{"image":"ghcr.io/org/demo-web:v1","commitSha":"aaa111"}`)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("deploy v1 status=%d body=%s", first.Code, first.Body.String())
+	}
+	var op1 model.Operation
+	_ = json.Unmarshal(first.Body.Bytes(), &op1)
+
+	replay := deployReq("deploy-v1", `{"image":"ghcr.io/org/demo-web:v1","commitSha":"aaa111"}`)
+	if replay.Code != http.StatusOK {
+		t.Fatalf("idempotent replay status=%d body=%s", replay.Code, replay.Body.String())
+	}
+	conflict := deployReq("deploy-v1", `{"image":"ghcr.io/org/demo-web:v2","commitSha":"bbb222"}`)
+	if conflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict on reused key, got %d body=%s", conflict.Code, conflict.Body.String())
+	}
+
+	exec := &etcdOperatorWorkloadExecutor{rt: rt}
+	res1, err := exec.ExecuteOperation(context.Background(), &op1, mustTestClaim(t, op1.ID))
+	if err != nil || res1.Status != model.OperationSucceeded {
+		t.Fatalf("execute deploy v1 res=%+v err=%v", res1, err)
+	}
+	wantOrder := []string{"migrate:ghcr.io/org/demo-web:v1", "submit:ghcr.io/org/demo-web:v1", "healthy:demo-web"}
+	if strings.Join(conn.events, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("deploy execution order=%v want=%v", conn.events, wantOrder)
+	}
+	// Mark v1 succeeded and deploy v2 succeeded so automatic rollback picks v1.
+	st.ops[0].Status = model.OperationSucceeded
+	second := deployReq("deploy-v2", `{"image":"ghcr.io/org/demo-web:v2","commitSha":"bbb222"}`)
+	if second.Code != http.StatusAccepted {
+		t.Fatalf("deploy v2 status=%d body=%s", second.Code, second.Body.String())
+	}
+	st.ops[0].Status = model.OperationSucceeded
+
+	// 3. Automatic rollback selects v1 and skips migrations.
+	rbReq := httptest.NewRequest(http.MethodPost, "/api/v1/apps/demo-web/rollback", nil)
+	rbReq.Header.Set("Idempotency-Key", "rb-1")
+	rbRec := httptest.NewRecorder()
+	router.ServeHTTP(rbRec, rbReq)
+	if rbRec.Code != http.StatusAccepted {
+		t.Fatalf("rollback status=%d body=%s", rbRec.Code, rbRec.Body.String())
+	}
+	var rbOp model.Operation
+	_ = json.Unmarshal(rbRec.Body.Bytes(), &rbOp)
+	if rbOp.Ref != "ghcr.io/org/demo-web:v1" {
+		t.Fatalf("expected rollback target v1, got %q", rbOp.Ref)
+	}
+	conn.events = nil
+	resRB, err := exec.ExecuteOperation(context.Background(), &rbOp, mustTestClaim(t, rbOp.ID))
+	if err != nil || resRB.Status != model.OperationSucceeded {
+		t.Fatalf("execute rollback res=%+v err=%v", resRB, err)
+	}
+	if strings.Join(conn.events, ",") != "submit:ghcr.io/org/demo-web:v1,healthy:demo-web" {
+		t.Fatalf("rollback should skip migration and submit v1, got events=%v", conn.events)
+	}
+
+	// 4. Restart queues and executes restart via connector.
+	rstReq := httptest.NewRequest(http.MethodPost, "/api/v1/apps/demo-web/restart", nil)
+	rstReq.Header.Set("Idempotency-Key", "rst-1")
+	rstRec := httptest.NewRecorder()
+	router.ServeHTTP(rstRec, rstReq)
+	if rstRec.Code != http.StatusAccepted {
+		t.Fatalf("restart status=%d body=%s", rstRec.Code, rstRec.Body.String())
+	}
+	var rstOp model.Operation
+	_ = json.Unmarshal(rstRec.Body.Bytes(), &rstOp)
+	resRst, err := exec.ExecuteOperation(context.Background(), &rstOp, mustTestClaim(t, rstOp.ID))
+	if err != nil || resRst.Status != model.OperationSucceeded || len(conn.restarted) != 1 || conn.restarted[0] != "demo-web" {
+		t.Fatalf("restart exec res=%+v restarted=%v err=%v", resRst, conn.restarted, err)
+	}
+
+	// 5. Standalone migrations endpoint queues and executes migration batch job.
+	migReq := httptest.NewRequest(http.MethodPost, "/api/v1/apps/demo-web/migrations", bytes.NewBufferString(`{"image":"ghcr.io/org/demo-web:v2"}`))
+	migReq.Header.Set("Idempotency-Key", "mig-1")
+	migRec := httptest.NewRecorder()
+	router.ServeHTTP(migRec, migReq)
+	if migRec.Code != http.StatusAccepted {
+		t.Fatalf("migrations status=%d body=%s", migRec.Code, migRec.Body.String())
+	}
+	var migOp model.Operation
+	_ = json.Unmarshal(migRec.Body.Bytes(), &migOp)
+	resMig, err := exec.ExecuteOperation(context.Background(), &migOp, mustTestClaim(t, migOp.ID))
+	if err != nil || resMig.Status != model.OperationSucceeded {
+		t.Fatalf("migrate exec res=%+v err=%v", resMig, err)
+	}
+
+	// 6. Logs stream succeeds for operator and rejects wrong app-bound credential.
+	logRec := httptest.NewRecorder()
+	router.ServeHTTP(logRec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/demo-web/logs", nil))
+	if logRec.Code != http.StatusOK || logRec.Body.String() != "line-1\nline-2\n" {
+		t.Fatalf("logs status=%d body=%q", logRec.Code, logRec.Body.String())
+	}
+	otherAppRouter := chi.NewRouter()
+	wrongApp := opPrincipal
+	wrongApp.App = "other-app"
+	registerEtcdOperatorWorkloadRoutes(otherAppRouter, rt, withPrincipal(wrongApp), withPrincipal(wrongApp))
+	deniedLog := httptest.NewRecorder()
+	otherAppRouter.ServeHTTP(deniedLog, httptest.NewRequest(http.MethodGet, "/api/v1/apps/demo-web/logs", nil))
+	if deniedLog.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-app log read, got %d", deniedLog.Code)
+	}
+
+	// 7. Capabilities expose operator workloads and drop app-mutations from unsupported.
+	caps := etcdFleetCapabilities(&config.Config{Environment: "staging"}, false, true, true, true, false, true)
+	endpoints := caps["endpoints"].(map[string]string)
+	for _, key := range []string{"apps", "app", "appOperations", "appLogs", "appDeploy", "appRollback", "appRestart", "appMigrations"} {
+		if endpoints[key] == "" {
+			t.Fatalf("missing endpoint %q in capabilities: %+v", key, endpoints)
+		}
+	}
+	for _, item := range caps["unsupported"].([]string) {
+		if item == "app-mutations" || item == "other-app-mutations" {
+			t.Fatalf("operator workloads should clear %q from unsupported: %+v", item, caps["unsupported"])
+		}
+	}
+}
+
+func TestEtcdOperatorDeployFromFilesystemInfraSpecWithoutPreexistingCatalog(t *testing.T) {
+	emptyAppsDir := t.TempDir()
+	st := newFakeOpWorkloadStore()
+	conn := &fakeOpConnector{logText: "booted\n"}
+	mig := &fakeMigrationRunner{events: &conn.events}
+	rt := &etcdOperatorWorkloadRuntime{
+		cfg:        &config.Config{AppsDir: emptyAppsDir, AppCatalogReadOnly: true, DatabaseProfile: "staging"},
+		store:      st,
+		identities: fakeOpIdentityStore{},
+		workloads:  conn,
+		migrations: mig,
+	}
+	opPrincipal := handler.AccessPrincipal{
+		Source:   handler.AccessPrincipalSourceManagedToken,
+		TokenID:  "tok-spec",
+		DeviceID: "dev-spec",
+		Scopes:   []string{handler.ScopeAPIRead, handler.ScopeAPIWrite},
+	}
+	router := chi.NewRouter()
+	registerEtcdOperatorWorkloadRoutes(router, rt, withPrincipal(opPrincipal), withPrincipal(opPrincipal))
+
+	repoInfraSpec := `schemaVersion: norn.app/v2
+name: repo-native-app
+deploy: true
+migrations: "./bin/migrate up"
+regions:
+  nyc3:
+    nomadRegion: global
+databases:
+  - name: primary
+    purpose: application
+    capabilities: [runtime, migration]
+    runtime:
+      env: DATABASE_URL
+processes:
+  web:
+    port: 3000
+    health:
+      path: /readyz
+`
+	// Name mismatch in uploaded infraspec.yaml must fail closed with 400.
+	badBody, _ := json.Marshal(map[string]any{
+		"image":         "ghcr.io/org/repo-native-app:v1",
+		"commitSha":     "deadbeef",
+		"infraspecYaml": strings.Replace(repoInfraSpec, "name: repo-native-app", "name: wrong-name", 1),
+	})
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/apps/repo-native-app/deploy", bytes.NewReader(badBody))
+	badReq.Header.Set("Idempotency-Key", "bad-spec")
+	badRec := httptest.NewRecorder()
+	router.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched infraspec name, got %d body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	// Valid repo filesystem infraspec.yaml deploys cleanly with read-only server AppsDir.
+	goodBody, _ := json.Marshal(map[string]any{
+		"image":         "ghcr.io/org/repo-native-app:v1",
+		"commitSha":     "deadbeef",
+		"infraspecYaml": repoInfraSpec,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/apps/repo-native-app/deploy", bytes.NewReader(goodBody))
+	req.Header.Set("Idempotency-Key", "good-spec-1")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("deploy from filesystem spec status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		model.Operation
+		OperationID string `json:"operationId"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.OperationID == "" || resp.OperationID != resp.ID {
+		t.Fatalf("expected operationId compatibility field, got %+v err=%v", resp, err)
+	}
+	if _, err := os.Stat(filepath.Join(emptyAppsDir, "repo-native-app", "infraspec.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("read-only AppsDir should not be written, got err=%v", err)
+	}
+
+	// App is now discoverable through GET /api/v1/apps/{id} directly from etcd snapshot,
+	// and worker executes migration + Nomad submit cleanly.
+	getRec := httptest.NewRecorder()
+	router.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/repo-native-app", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/apps/repo-native-app status=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+	exec := &etcdOperatorWorkloadExecutor{rt: rt}
+	res, err := exec.ExecuteOperation(context.Background(), &resp.Operation, mustTestClaim(t, resp.ID))
+	if err != nil || res.Status != model.OperationSucceeded {
+		t.Fatalf("execute repo-native deploy res=%+v err=%v", res, err)
+	}
+
+	// When AppCatalogReadOnly is false, deploying mirrors infraspec.yaml to disk.
+	rt.cfg.AppCatalogReadOnly = false
+	mirrorReq := httptest.NewRequest(http.MethodPost, "/api/apps/repo-native-app/deploy", bytes.NewReader(goodBody))
+	mirrorReq.Header.Set("Idempotency-Key", "good-spec-mirror")
+	mirrorRec := httptest.NewRecorder()
+	router.ServeHTTP(mirrorRec, mirrorReq)
+	if mirrorRec.Code != http.StatusAccepted {
+		t.Fatalf("compat /api/apps deploy status=%d body=%s", mirrorRec.Code, mirrorRec.Body.String())
+	}
+	mirrored, err := os.ReadFile(filepath.Join(emptyAppsDir, "repo-native-app", "infraspec.yaml"))
+	if err != nil || string(mirrored) != repoInfraSpec {
+		t.Fatalf("expected mirrored infraspec.yaml on disk, err=%v", err)
+	}
+}

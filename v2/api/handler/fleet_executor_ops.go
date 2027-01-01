@@ -477,17 +477,17 @@ func FleetAttemptCredentialAllowsRoute(p AccessPrincipal, method, path string) b
 }
 
 // revokeSupersededAttemptTokens revokes the attempt credential of every
-// earlier grant for planID, whatever its attempt or types: one phase runs at a
-// time, so a new grant ends the previous one, and a recovery attempt's grant
-// ends the dead source attempt's credential too.
-func (s *FleetExecutorOpsRoutes) revokeSupersededAttemptTokens(ctx context.Context, registry FleetAttemptCredentialRegistry, planID string) error {
+// earlier grant for planID (excluding excludeJTI for the newly committed grant):
+// one phase runs at a time, so a new grant ends the previous one, and a
+// recovery attempt's grant ends the dead source attempt's credential too.
+func (s *FleetExecutorOpsRoutes) revokeSupersededAttemptTokens(ctx context.Context, registry FleetAttemptCredentialRegistry, planID, excludeJTI string) error {
 	rows, err := s.backend.FleetExecutorLedgerRows(ctx, executor.KindCredentialGrant, planID)
 	if err != nil {
 		return err
 	}
 	for _, row := range rows {
 		jti, _ := row.Metadata[grantMetadataTokenID].(string)
-		if jti == "" {
+		if jti == "" || jti == excludeJTI {
 			continue
 		}
 		if _, err := registry.RevokeAccessToken(ctx, jti); err != nil && !errors.Is(err, store.ErrIdentityNotFound) && !errors.Is(err, pgx.ErrNoRows) {
@@ -629,15 +629,6 @@ func (s *FleetExecutorOpsRoutes) Grant(w http.ResponseWriter, r *http.Request) {
 		WriteControlProblem(w, r, http.StatusServiceUnavailable, "token_registry_unavailable", "the attempt-bound credential cannot be issued")
 		return
 	}
-	// The previous grant's credential dies before this grant exists (with or
-	// without norn-attempt); a failure aborts the grant with nothing created.
-	// Without a registry no credential can have been minted on this backend.
-	if registry != nil {
-		if err := s.revokeSupersededAttemptTokens(ctx, registry, planID); err != nil {
-			WriteControlProblem(w, r, http.StatusServiceUnavailable, "token_revoke_failed", "the previous attempt credential could not be revoked")
-			return
-		}
-	}
 	if grantIncludesAttemptCredential(request.Types) {
 		token = newFleetAttemptToken(principal.DeviceID, attempt.ID, now, grant.ExpiresAt)
 		if err := registry.RecordAccessToken(ctx, token); err != nil {
@@ -675,6 +666,19 @@ func (s *FleetExecutorOpsRoutes) Grant(w http.ResponseWriter, r *http.Request) {
 		}
 		writeOperationAcceptanceError(w, r, err)
 		return
+	}
+	// Revoke superseded attempt credentials only after the replacement grant
+	// is durably committed, so a transient mint or store failure never strands
+	// an active attempt.
+	if registry != nil {
+		newJTI := ""
+		if token != nil {
+			newJTI = token.JTI
+		}
+		if err := s.revokeSupersededAttemptTokens(ctx, registry, planID, newJTI); err != nil {
+			WriteControlProblem(w, r, http.StatusServiceUnavailable, "token_revoke_failed", "the previous attempt credential could not be revoked")
+			return
+		}
 	}
 	if repoToken != "" {
 		// Remembered only for a replay of this grant; dropped at expiry.
