@@ -429,3 +429,109 @@ func TestEtcdOperatorWorkloadsEndToEndLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestEtcdOperatorDeployFromFilesystemInfraSpecWithoutPreexistingCatalog(t *testing.T) {
+	emptyAppsDir := t.TempDir()
+	st := newFakeOpWorkloadStore()
+	conn := &fakeOpConnector{logText: "booted\n"}
+	mig := &fakeMigrationRunner{events: &conn.events}
+	rt := &etcdOperatorWorkloadRuntime{
+		cfg:        &config.Config{AppsDir: emptyAppsDir, AppCatalogReadOnly: true, DatabaseProfile: "staging"},
+		store:      st,
+		identities: fakeOpIdentityStore{},
+		workloads:  conn,
+		migrations: mig,
+	}
+	opPrincipal := handler.AccessPrincipal{
+		Source:   handler.AccessPrincipalSourceManagedToken,
+		TokenID:  "tok-spec",
+		DeviceID: "dev-spec",
+		Scopes:   []string{handler.ScopeAPIRead, handler.ScopeAPIWrite},
+	}
+	router := chi.NewRouter()
+	registerEtcdOperatorWorkloadRoutes(router, rt, withPrincipal(opPrincipal), withPrincipal(opPrincipal))
+
+	repoInfraSpec := `schemaVersion: norn.app/v2
+name: repo-native-app
+deploy: true
+migrations: "./bin/migrate up"
+regions:
+  nyc3:
+    nomadRegion: global
+databases:
+  - name: primary
+    purpose: application
+    capabilities: [runtime, migration]
+    runtime:
+      env: DATABASE_URL
+processes:
+  web:
+    port: 3000
+    health:
+      path: /readyz
+`
+	// Name mismatch in uploaded infraspec.yaml must fail closed with 400.
+	badBody, _ := json.Marshal(map[string]any{
+		"image":         "ghcr.io/org/repo-native-app:v1",
+		"commitSha":     "deadbeef",
+		"infraspecYaml": strings.Replace(repoInfraSpec, "name: repo-native-app", "name: wrong-name", 1),
+	})
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/apps/repo-native-app/deploy", bytes.NewReader(badBody))
+	badReq.Header.Set("Idempotency-Key", "bad-spec")
+	badRec := httptest.NewRecorder()
+	router.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched infraspec name, got %d body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	// Valid repo filesystem infraspec.yaml deploys cleanly with read-only server AppsDir.
+	goodBody, _ := json.Marshal(map[string]any{
+		"image":         "ghcr.io/org/repo-native-app:v1",
+		"commitSha":     "deadbeef",
+		"infraspecYaml": repoInfraSpec,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/apps/repo-native-app/deploy", bytes.NewReader(goodBody))
+	req.Header.Set("Idempotency-Key", "good-spec-1")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("deploy from filesystem spec status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		model.Operation
+		OperationID string `json:"operationId"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.OperationID == "" || resp.OperationID != resp.ID {
+		t.Fatalf("expected operationId compatibility field, got %+v err=%v", resp, err)
+	}
+	if _, err := os.Stat(filepath.Join(emptyAppsDir, "repo-native-app", "infraspec.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("read-only AppsDir should not be written, got err=%v", err)
+	}
+
+	// App is now discoverable through GET /api/v1/apps/{id} directly from etcd snapshot,
+	// and worker executes migration + Nomad submit cleanly.
+	getRec := httptest.NewRecorder()
+	router.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/repo-native-app", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/apps/repo-native-app status=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+	exec := &etcdOperatorWorkloadExecutor{rt: rt}
+	res, err := exec.ExecuteOperation(context.Background(), &resp.Operation, mustTestClaim(t, resp.ID))
+	if err != nil || res.Status != model.OperationSucceeded {
+		t.Fatalf("execute repo-native deploy res=%+v err=%v", res, err)
+	}
+
+	// When AppCatalogReadOnly is false, deploying mirrors infraspec.yaml to disk.
+	rt.cfg.AppCatalogReadOnly = false
+	mirrorReq := httptest.NewRequest(http.MethodPost, "/api/apps/repo-native-app/deploy", bytes.NewReader(goodBody))
+	mirrorReq.Header.Set("Idempotency-Key", "good-spec-mirror")
+	mirrorRec := httptest.NewRecorder()
+	router.ServeHTTP(mirrorRec, mirrorReq)
+	if mirrorRec.Code != http.StatusAccepted {
+		t.Fatalf("compat /api/apps deploy status=%d body=%s", mirrorRec.Code, mirrorRec.Body.String())
+	}
+	mirrored, err := os.ReadFile(filepath.Join(emptyAppsDir, "repo-native-app", "infraspec.yaml"))
+	if err != nil || string(mirrored) != repoInfraSpec {
+		t.Fatalf("expected mirrored infraspec.yaml on disk, err=%v", err)
+	}
+}

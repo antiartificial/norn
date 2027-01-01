@@ -2,10 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,7 +37,7 @@ const (
 	etcdOperatorRestartKind  = "app.restart"
 	etcdOperatorMigrateKind  = "app.migrate"
 
-	etcdOperatorBodyLimit      = 64 << 10
+	etcdOperatorBodyLimit      = 256 << 10
 	etcdOperatorHealthTimeout  = 5 * time.Minute
 	etcdOperatorMigrateTimeout = 10 * time.Minute
 )
@@ -195,6 +200,13 @@ func registerEtcdOperatorWorkloadRoutes(router chi.Router, rt *etcdOperatorWorkl
 	router.With(write).Post("/api/v1/apps/{id}/rollback", rt.RollbackApp)
 	router.With(write).Post("/api/v1/apps/{id}/restart", rt.RestartApp)
 	router.With(write).Post("/api/v1/apps/{id}/migrations", rt.MigrateApp)
+
+	// Compatibility routes used by existing v2 CLI and UI callers.
+	router.With(read).Get("/api/apps", rt.ListApps)
+	router.With(read).Get("/api/apps/{id}", rt.GetApp)
+	router.With(read).Get("/api/apps/{id}/logs", rt.StreamAppLogs)
+	router.With(write).Post("/api/apps/{id}/deploy", rt.DeployApp)
+	router.With(write).Post("/api/apps/{id}/rollback", rt.RollbackApp)
 }
 
 func (rt *etcdOperatorWorkloadRuntime) appStatus(ctx context.Context, spec *model.InfraSpec) model.AppStatus {
@@ -222,25 +234,93 @@ func (rt *etcdOperatorWorkloadRuntime) appStatus(ctx context.Context, spec *mode
 	return status
 }
 
-func (rt *etcdOperatorWorkloadRuntime) discoverApp(app string) (*model.InfraSpec, error) {
-	specs, err := model.DiscoverAllApps(rt.cfg.AppsDir)
+// discoverAllApps merges filesystem-discovered apps from cfg.AppsDir with the
+// latest Git-authored infraspec.yaml snapshots recorded in etcd deploy
+// operations. Filesystem checkout takes precedence in local/writable setups,
+// while Fleet controllers without pre-baked catalog tarballs still resolve
+// every deployed application deterministically.
+func (rt *etcdOperatorWorkloadRuntime) discoverAllApps(ctx context.Context) ([]*model.InfraSpec, error) {
+	byName := make(map[string]*model.InfraSpec)
+	if rt.cfg != nil && strings.TrimSpace(rt.cfg.AppsDir) != "" {
+		if specs, err := model.DiscoverAllApps(rt.cfg.AppsDir); err == nil {
+			for _, spec := range specs {
+				if existing, dup := byName[spec.App]; dup && existing != nil {
+					return nil, fmt.Errorf("duplicate app definition for %s", spec.App)
+				}
+				byName[spec.App] = spec
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	if rt.store != nil {
+		deploys, err := rt.store.ListOperationsByKind(ctx, etcdOperatorDeployKind, 100)
+		if err == nil {
+			for _, op := range deploys {
+				if op.App == "" {
+					continue
+				}
+				if _, exists := byName[op.App]; exists {
+					continue
+				}
+				rawYAML, _ := op.Payload["infraspecYaml"].(string)
+				if strings.TrimSpace(rawYAML) == "" {
+					continue
+				}
+				if parsed, parseErr := model.ParseInfraSpecDocument([]byte(rawYAML)); parseErr == nil && parsed.App == op.App {
+					byName[op.App] = parsed
+				}
+			}
+		}
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]*model.InfraSpec, 0, len(names))
+	for _, name := range names {
+		out = append(out, byName[name])
+	}
+	return out, nil
+}
+
+func (rt *etcdOperatorWorkloadRuntime) discoverApp(ctx context.Context, app string) (*model.InfraSpec, error) {
+	specs, err := rt.discoverAllApps(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var matched *model.InfraSpec
 	for _, candidate := range specs {
 		if candidate.App == app {
-			if matched != nil {
-				return nil, fmt.Errorf("duplicate app definition for %s", app)
-			}
-			matched = candidate
+			return candidate, nil
 		}
 	}
-	return matched, nil
+	return nil, nil
+}
+
+// mirrorInfraSpecToDisk writes a read-only mirror of a repo-submitted
+// infraspec.yaml under cfg.AppsDir/<app>/infraspec.yaml when AppsDir is
+// configured and writable (skipping quietly when AppCatalogReadOnly is set).
+func (rt *etcdOperatorWorkloadRuntime) mirrorInfraSpecToDisk(app, rawYAML string) {
+	if rt.cfg == nil || rt.cfg.AppCatalogReadOnly || strings.TrimSpace(rt.cfg.AppsDir) == "" || strings.TrimSpace(rawYAML) == "" {
+		return
+	}
+	appDir := filepath.Join(rt.cfg.AppsDir, app)
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		return
+	}
+	tmp := filepath.Join(appDir, ".infraspec.yaml.tmp")
+	target := filepath.Join(appDir, "infraspec.yaml")
+	if err := os.WriteFile(tmp, []byte(rawYAML), 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 func (rt *etcdOperatorWorkloadRuntime) ListApps(w http.ResponseWriter, r *http.Request) {
-	specs, err := model.DiscoverAllApps(rt.cfg.AppsDir)
+	specs, err := rt.discoverAllApps(r.Context())
 	if err != nil {
 		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "app_discovery_failed", "failed to discover apps")
 		return
@@ -258,7 +338,7 @@ func (rt *etcdOperatorWorkloadRuntime) GetApp(w http.ResponseWriter, r *http.Req
 		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_app_id", "app ID is invalid")
 		return
 	}
-	spec, err := rt.discoverApp(app)
+	spec, err := rt.discoverApp(r.Context(), app)
 	if err != nil {
 		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "app_discovery_failed", err.Error())
 		return
@@ -333,9 +413,11 @@ func (rt *etcdOperatorWorkloadRuntime) StreamAppLogs(w http.ResponseWriter, r *h
 }
 
 type etcdOperatorDeployRequest struct {
-	Image         string `json:"image"`
+	Image         string `json:"image,omitempty"`
+	Ref           string `json:"ref,omitempty"`
 	CommitSHA     string `json:"commitSha,omitempty"`
 	Region        string `json:"region,omitempty"`
+	InfraSpecYAML string `json:"infraspecYaml,omitempty"`
 	RunMigrations *bool  `json:"runMigrations,omitempty"`
 }
 
@@ -346,8 +428,9 @@ type etcdOperatorRollbackRequest struct {
 }
 
 type etcdOperatorMigrateRequest struct {
-	Image  string `json:"image"`
-	Region string `json:"region,omitempty"`
+	Image         string `json:"image"`
+	Region        string `json:"region,omitempty"`
+	InfraSpecYAML string `json:"infraspecYaml,omitempty"`
 }
 
 func (rt *etcdOperatorWorkloadRuntime) requireOperatorMutation(w http.ResponseWriter, r *http.Request) (string, string, handler.AccessPrincipal, store.OperationActor, string, bool) {
@@ -400,6 +483,37 @@ func resolveOperatorRegion(spec *model.InfraSpec, requested string) (model.Resol
 	return model.ResolvedRegion{}, fmt.Errorf("region %q is not declared by app %s", requested, spec.App)
 }
 
+func (rt *etcdOperatorWorkloadRuntime) resolveSpecForMutation(ctx context.Context, app, uploadedYAML string) (*model.InfraSpec, string, string, error) {
+	if strings.TrimSpace(uploadedYAML) != "" {
+		spec, err := model.ParseInfraSpecDocument([]byte(uploadedYAML))
+		if err != nil {
+			return nil, "", "", fmt.Errorf("invalid infraspec.yaml: %w", err)
+		}
+		if spec.App != app {
+			return nil, "", "", fmt.Errorf("infraspec.yaml name %q does not match target app %q", spec.App, app)
+		}
+		sum := sha256.Sum256([]byte(uploadedYAML))
+		return spec, uploadedYAML, "sha256:" + hex.EncodeToString(sum[:]), nil
+	}
+	if rt.cfg != nil && strings.TrimSpace(rt.cfg.AppsDir) != "" {
+		diskPath := filepath.Join(rt.cfg.AppsDir, app, "infraspec.yaml")
+		if raw, err := os.ReadFile(diskPath); err == nil {
+			spec, loadErr := model.LoadInfraSpec(diskPath)
+			if loadErr != nil {
+				return nil, "", "", loadErr
+			}
+			sum := sha256.Sum256(raw)
+			return spec, string(raw), "sha256:" + hex.EncodeToString(sum[:]), nil
+		}
+	}
+	spec, err := rt.discoverApp(ctx, app)
+	if err != nil || spec == nil {
+		return spec, "", "", err
+	}
+	digest, _ := model.InfraSpecDigest(spec)
+	return spec, "", digest, nil
+}
+
 func (rt *etcdOperatorWorkloadRuntime) acceptOperatorOperation(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -433,13 +547,28 @@ func (rt *etcdOperatorWorkloadRuntime) acceptOperatorOperation(
 		writeEtcdFleetAcceptanceError(w, r, err)
 		return
 	}
+	if rawYAML, _ := op.Payload["infraspecYaml"].(string); rawYAML != "" {
+		rt.mirrorInfraSpecToDisk(op.App, rawYAML)
+	}
 	accepted.Operation.AttachReceipt()
 	w.Header().Set("Location", "/api/v1/operations/"+accepted.Operation.ID)
 	status := http.StatusAccepted
 	if accepted.Replayed {
 		status = http.StatusOK
 	}
-	writeEtcdSourceJSON(w, status, accepted.Operation)
+	// Include operationId alongside Operation fields so both v1 Operation
+	// callers and legacy CLI EnqueueResponse callers decode cleanly.
+	rawOp, _ := json.Marshal(accepted.Operation)
+	var response map[string]any
+	_ = json.Unmarshal(rawOp, &response)
+	if response == nil {
+		response = map[string]any{}
+	}
+	response["operationId"] = accepted.Operation.ID
+	if accepted.Replayed {
+		response["replayed"] = true
+	}
+	writeEtcdSourceJSON(w, status, response)
 }
 
 func decodeStrictOperatorJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
@@ -475,23 +604,30 @@ func (rt *etcdOperatorWorkloadRuntime) DeployApp(w http.ResponseWriter, r *http.
 		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_deploy_request", err.Error())
 		return
 	}
-	req.Image = strings.TrimSpace(req.Image)
-	req.CommitSHA = strings.TrimSpace(req.CommitSHA)
-	req.Region = strings.TrimSpace(req.Region)
-	if req.Image == "" {
-		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_deploy_request", "image is required")
+	image := strings.TrimSpace(req.Image)
+	if image == "" {
+		image = strings.TrimSpace(req.Ref)
+	}
+	commitSHA := strings.TrimSpace(req.CommitSHA)
+	reqRegion := strings.TrimSpace(req.Region)
+	if image == "" {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_deploy_request", "image (or ref) is required")
 		return
 	}
-	spec, err := rt.discoverApp(app)
+	spec, rawYAML, specDigest, err := rt.resolveSpecForMutation(r.Context(), app, req.InfraSpecYAML)
 	if err != nil {
-		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "app_discovery_failed", err.Error())
+		if strings.TrimSpace(req.InfraSpecYAML) != "" {
+			handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_infraspec", err.Error())
+		} else {
+			handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "app_discovery_failed", err.Error())
+		}
 		return
 	}
 	if spec == nil || !spec.Deploy {
-		handler.WriteControlProblem(w, r, http.StatusNotFound, "app_not_found", "deployable app was not found")
+		handler.WriteControlProblem(w, r, http.StatusNotFound, "app_not_found", "deployable app was not found (supply infraspecYaml or enable deploy: true)")
 		return
 	}
-	region, err := resolveOperatorRegion(spec, req.Region)
+	region, err := resolveOperatorRegion(spec, reqRegion)
 	if err != nil {
 		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_region", err.Error())
 		return
@@ -517,37 +653,43 @@ func (rt *etcdOperatorWorkloadRuntime) DeployApp(w http.ResponseWriter, r *http.
 	}
 	identity := store.OperationRequestIdentity{Authority: authority, Actor: actor, Kind: etcdOperatorDeployKind, Resource: "app/" + app, Key: key}
 	now := time.Now().UTC()
+	payload := map[string]interface{}{
+		"app":              app,
+		"image":            image,
+		"commitSha":        commitSHA,
+		"region":           region.Name,
+		"nomadRegion":      region.NomadRegion,
+		"runMigrations":    runMigrations,
+		"databaseRevision": dbRevision,
+		"databaseTargets":  dbTargets,
+		"specDigest":       specDigest,
+	}
+	if rawYAML != "" {
+		payload["infraspecYaml"] = rawYAML
+	}
 	op := model.Operation{
 		ID:          uuid.NewSHA1(uuid.NameSpaceURL, []byte(authority+"\x00"+actor.Subject+"\x00"+etcdOperatorDeployKind+"\x00"+app+"\x00"+key)).String(),
 		Kind:        etcdOperatorDeployKind,
 		App:         app,
 		SagaID:      uuid.NewSHA1(uuid.NameSpaceURL, []byte("saga\x00"+authority+"\x00"+actor.Subject+"\x00"+app+"\x00"+key)).String(),
-		Ref:         req.Image,
+		Ref:         image,
 		Status:      model.OperationQueued,
 		Risk:        "operator workload deployment",
 		Source:      "etcd-operator-workloads",
-		Message:     fmt.Sprintf("queued deploy of %s (%s) in %s", app, req.Image, region.Name),
+		Message:     fmt.Sprintf("queued deploy of %s (%s) in %s", app, image, region.Name),
 		StartedAt:   now,
 		UpdatedAt:   now,
 		MaxAttempts: 1,
-		Payload: map[string]interface{}{
-			"app":              app,
-			"image":            req.Image,
-			"commitSha":        req.CommitSHA,
-			"region":           region.Name,
-			"nomadRegion":      region.NomadRegion,
-			"runMigrations":    runMigrations,
-			"databaseRevision": dbRevision,
-			"databaseTargets":  dbTargets,
-		},
+		Payload:     payload,
 	}
 	semantics := map[string]interface{}{
 		"app":              app,
-		"image":            req.Image,
-		"commitSha":        req.CommitSHA,
+		"image":            image,
+		"commitSha":        commitSHA,
 		"region":           region.Name,
 		"runMigrations":    runMigrations,
 		"databaseRevision": dbRevision,
+		"specDigest":       specDigest,
 	}
 	rt.acceptOperatorOperation(w, r, identity, principal, op, semantics)
 }
@@ -562,7 +704,7 @@ func (rt *etcdOperatorWorkloadRuntime) RollbackApp(w http.ResponseWriter, r *htt
 		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_rollback_request", err.Error())
 		return
 	}
-	spec, err := rt.discoverApp(app)
+	spec, err := rt.discoverApp(r.Context(), app)
 	if err != nil {
 		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "app_discovery_failed", err.Error())
 		return
@@ -578,13 +720,14 @@ func (rt *etcdOperatorWorkloadRuntime) RollbackApp(w http.ResponseWriter, r *htt
 	}
 	targetImage := strings.TrimSpace(req.Image)
 	targetOpID := strings.TrimSpace(req.TargetOperationID)
+	var targetSpecYAML string
+	deploys, err := rt.store.ListOperationsByKind(r.Context(), etcdOperatorDeployKind, 100)
+	if err != nil && targetImage == "" {
+		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "rollback_history_unavailable", "failed to read deploy history")
+		return
+	}
 	if targetImage == "" {
-		deploys, err := rt.store.ListOperationsByKind(r.Context(), etcdOperatorDeployKind, 100)
-		if err != nil {
-			handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "rollback_history_unavailable", "failed to read deploy history")
-			return
-		}
-		targetImage, targetOpID, err = selectRollbackTarget(deploys, app, targetOpID)
+		targetImage, targetOpID, targetSpecYAML, err = selectRollbackTarget(deploys, app, targetOpID)
 		if err != nil {
 			handler.WriteControlProblem(w, r, http.StatusConflict, "rollback_target_unavailable", err.Error())
 			return
@@ -592,6 +735,16 @@ func (rt *etcdOperatorWorkloadRuntime) RollbackApp(w http.ResponseWriter, r *htt
 	}
 	identity := store.OperationRequestIdentity{Authority: authority, Actor: actor, Kind: etcdOperatorRollbackKind, Resource: "app/" + app, Key: key}
 	now := time.Now().UTC()
+	payload := map[string]interface{}{
+		"app":               app,
+		"image":             targetImage,
+		"targetOperationId": targetOpID,
+		"region":            region.Name,
+		"nomadRegion":       region.NomadRegion,
+	}
+	if targetSpecYAML != "" {
+		payload["infraspecYaml"] = targetSpecYAML
+	}
 	op := model.Operation{
 		ID:          uuid.NewSHA1(uuid.NameSpaceURL, []byte(authority+"\x00"+actor.Subject+"\x00"+etcdOperatorRollbackKind+"\x00"+app+"\x00"+key)).String(),
 		Kind:        etcdOperatorRollbackKind,
@@ -605,13 +758,7 @@ func (rt *etcdOperatorWorkloadRuntime) RollbackApp(w http.ResponseWriter, r *htt
 		StartedAt:   now,
 		UpdatedAt:   now,
 		MaxAttempts: 1,
-		Payload: map[string]interface{}{
-			"app":               app,
-			"image":             targetImage,
-			"targetOperationId": targetOpID,
-			"region":            region.Name,
-			"nomadRegion":       region.NomadRegion,
-		},
+		Payload:     payload,
 	}
 	semantics := map[string]interface{}{
 		"app":               app,
@@ -622,7 +769,7 @@ func (rt *etcdOperatorWorkloadRuntime) RollbackApp(w http.ResponseWriter, r *htt
 	rt.acceptOperatorOperation(w, r, identity, principal, op, semantics)
 }
 
-func selectRollbackTarget(deploys []model.Operation, app, requestedOpID string) (string, string, error) {
+func selectRollbackTarget(deploys []model.Operation, app, requestedOpID string) (string, string, string, error) {
 	var succeeded []model.Operation
 	for _, op := range deploys {
 		if op.App != app || op.Status != model.OperationSucceeded {
@@ -635,16 +782,17 @@ func selectRollbackTarget(deploys []model.Operation, app, requestedOpID string) 
 		if img == "" {
 			continue
 		}
+		rawYAML, _ := op.Payload["infraspecYaml"].(string)
 		if requestedOpID != "" && op.ID == requestedOpID {
-			return img, op.ID, nil
+			return img, op.ID, rawYAML, nil
 		}
 		succeeded = append(succeeded, op)
 	}
 	if requestedOpID != "" {
-		return "", "", fmt.Errorf("succeeded deploy operation %q was not found for app %s", requestedOpID, app)
+		return "", "", "", fmt.Errorf("succeeded deploy operation %q was not found for app %s", requestedOpID, app)
 	}
 	if len(succeeded) < 2 {
-		return "", "", fmt.Errorf("at least two succeeded deployments are required for automatic rollback")
+		return "", "", "", fmt.Errorf("at least two succeeded deployments are required for automatic rollback")
 	}
 	currentImg, _ := succeeded[0].Payload["image"].(string)
 	if strings.TrimSpace(currentImg) == "" {
@@ -656,10 +804,11 @@ func selectRollbackTarget(deploys []model.Operation, app, requestedOpID string) 
 			img = strings.TrimSpace(candidate.Ref)
 		}
 		if img != "" && img != currentImg {
-			return img, candidate.ID, nil
+			rawYAML, _ := candidate.Payload["infraspecYaml"].(string)
+			return img, candidate.ID, rawYAML, nil
 		}
 	}
-	return "", "", fmt.Errorf("no prior deployment with a different image is available for rollback")
+	return "", "", "", fmt.Errorf("no prior deployment with a different image is available for rollback")
 }
 
 func (rt *etcdOperatorWorkloadRuntime) RestartApp(w http.ResponseWriter, r *http.Request) {
@@ -667,7 +816,7 @@ func (rt *etcdOperatorWorkloadRuntime) RestartApp(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
-	spec, err := rt.discoverApp(app)
+	spec, err := rt.discoverApp(r.Context(), app)
 	if err != nil {
 		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "app_discovery_failed", err.Error())
 		return
@@ -711,9 +860,13 @@ func (rt *etcdOperatorWorkloadRuntime) MigrateApp(w http.ResponseWriter, r *http
 		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_migrate_request", "image is required")
 		return
 	}
-	spec, err := rt.discoverApp(app)
+	spec, rawYAML, specDigest, err := rt.resolveSpecForMutation(r.Context(), app, req.InfraSpecYAML)
 	if err != nil {
-		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "app_discovery_failed", err.Error())
+		if strings.TrimSpace(req.InfraSpecYAML) != "" {
+			handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_infraspec", err.Error())
+		} else {
+			handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "app_discovery_failed", err.Error())
+		}
 		return
 	}
 	if spec == nil {
@@ -741,6 +894,18 @@ func (rt *etcdOperatorWorkloadRuntime) MigrateApp(w http.ResponseWriter, r *http
 	}
 	identity := store.OperationRequestIdentity{Authority: authority, Actor: actor, Kind: etcdOperatorMigrateKind, Resource: "app/" + app, Key: key}
 	now := time.Now().UTC()
+	payload := map[string]interface{}{
+		"app":              app,
+		"image":            req.Image,
+		"region":           region.Name,
+		"nomadRegion":      region.NomadRegion,
+		"databaseRevision": catalog.Revision,
+		"databaseTargets":  dbTargets,
+		"specDigest":       specDigest,
+	}
+	if rawYAML != "" {
+		payload["infraspecYaml"] = rawYAML
+	}
 	op := model.Operation{
 		ID:          uuid.NewSHA1(uuid.NameSpaceURL, []byte(authority+"\x00"+actor.Subject+"\x00"+etcdOperatorMigrateKind+"\x00"+app+"\x00"+key)).String(),
 		Kind:        etcdOperatorMigrateKind,
@@ -754,26 +919,27 @@ func (rt *etcdOperatorWorkloadRuntime) MigrateApp(w http.ResponseWriter, r *http
 		StartedAt:   now,
 		UpdatedAt:   now,
 		MaxAttempts: 1,
-		Payload: map[string]interface{}{
-			"app":              app,
-			"image":            req.Image,
-			"region":           region.Name,
-			"nomadRegion":      region.NomadRegion,
-			"databaseRevision": catalog.Revision,
-			"databaseTargets":  dbTargets,
-		},
+		Payload:     payload,
 	}
 	semantics := map[string]interface{}{
 		"app":              app,
 		"image":            req.Image,
 		"region":           region.Name,
 		"databaseRevision": catalog.Revision,
+		"specDigest":       specDigest,
 	}
 	rt.acceptOperatorOperation(w, r, identity, principal, op, semantics)
 }
 
 type etcdOperatorWorkloadExecutor struct {
 	rt *etcdOperatorWorkloadRuntime
+}
+
+func (e *etcdOperatorWorkloadExecutor) specForExecution(ctx context.Context, op *model.Operation) (*model.InfraSpec, error) {
+	if rawYAML, _ := op.Payload["infraspecYaml"].(string); strings.TrimSpace(rawYAML) != "" {
+		return model.ParseInfraSpecDocument([]byte(rawYAML))
+	}
+	return e.rt.discoverApp(ctx, op.App)
 }
 
 func (e *etcdOperatorWorkloadExecutor) ExecuteOperation(ctx context.Context, op *model.Operation, claim store.OperationClaim) (*pipeline.OperationResult, error) {
@@ -801,7 +967,7 @@ func (e *etcdOperatorWorkloadExecutor) ExecuteOperation(ctx context.Context, op 
 }
 
 func (e *etcdOperatorWorkloadExecutor) executeDeploy(ctx context.Context, op *model.Operation, claim store.OperationClaim, isRollback bool) (*pipeline.OperationResult, error) {
-	spec, err := e.rt.discoverApp(op.App)
+	spec, err := e.specForExecution(ctx, op)
 	if err != nil || spec == nil {
 		return pipeline.FencedFailedOperationResult(claim, "app spec unavailable"), nil
 	}
@@ -857,6 +1023,9 @@ func (e *etcdOperatorWorkloadExecutor) executeDeploy(ctx context.Context, op *mo
 		"databaseRevision": dbRevision,
 		"migrationsRan":    migrationsRan,
 	}
+	if specDigest, _ := op.Payload["specDigest"].(string); specDigest != "" {
+		meta["specDigest"] = specDigest
+	}
 	if migrationJobID != "" {
 		meta["migrationJobId"] = migrationJobID
 	}
@@ -864,7 +1033,7 @@ func (e *etcdOperatorWorkloadExecutor) executeDeploy(ctx context.Context, op *mo
 }
 
 func (e *etcdOperatorWorkloadExecutor) executeMigrate(ctx context.Context, op *model.Operation, claim store.OperationClaim) (*pipeline.OperationResult, error) {
-	spec, err := e.rt.discoverApp(op.App)
+	spec, err := e.specForExecution(ctx, op)
 	if err != nil || spec == nil {
 		return pipeline.FencedFailedOperationResult(claim, "app spec unavailable"), nil
 	}
