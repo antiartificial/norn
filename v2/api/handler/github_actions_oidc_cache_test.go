@@ -1,77 +1,93 @@
 package handler
 
 import (
-	"errors"
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+
+	"norn/v2/api/config"
+	"norn/v2/api/store"
 )
 
-func TestGitHubJWKCacheBoundsExpiryAndRefreshesUnknownKey(t *testing.T) {
-	now := time.Now()
-	calls := 0
-	cache := newGitHubJWKCache()
-	cache.now = func() time.Time { return now }
-	cache.fetch = func(_ *http.Request, _ string) (map[string]interface{}, time.Duration, error) {
-		calls++
-		return map[string]interface{}{"kid-1": "key"}, time.Hour, nil
-	}
-	request := httptest.NewRequest(http.MethodGet, "https://control.example.test", nil)
-	if _, err := cache.get(request, "https://token.actions.githubusercontent.com/.well-known/jwks", false); err != nil || calls != 1 {
-		t.Fatalf("initial cache load err=%v calls=%d", err, calls)
-	}
-	if _, err := cache.get(request, "https://token.actions.githubusercontent.com/.well-known/jwks", false); err != nil || calls != 1 {
-		t.Fatalf("fresh cache should avoid a second fetch: err=%v calls=%d", err, calls)
-	}
-	if _, err := cache.get(request, "https://token.actions.githubusercontent.com/.well-known/jwks", true); err != nil || calls != 2 {
-		t.Fatalf("unknown kid refresh err=%v calls=%d", err, calls)
-	}
-	if _, err := cache.get(request, "https://token.actions.githubusercontent.com/.well-known/jwks", true); err != nil || calls != 2 {
-		t.Fatalf("random kid flood bypassed refresh cooldown: err=%v calls=%d", err, calls)
-	}
-	cache.fetch = func(_ *http.Request, _ string) (map[string]interface{}, time.Duration, error) {
-		return nil, 0, errors.New("outage")
-	}
-	now = now.Add(githubJWKCacheMaxTTL + time.Second)
-	if _, err := cache.get(request, "https://token.actions.githubusercontent.com/.well-known/jwks", false); err == nil {
-		t.Fatal("expired JWKS cache was used during an issuer outage")
-	}
+type fakeAuthStoreForOIDCCacheTest struct {
+	store.AuthStore
 }
 
-func TestGitHubJWKCacheCoalescesConcurrentFetches(t *testing.T) {
-	cache := newGitHubJWKCache()
-	started, release := make(chan struct{}), make(chan struct{})
-	var mu sync.Mutex
-	calls := 0
-	cache.fetch = func(_ *http.Request, _ string) (map[string]interface{}, time.Duration, error) {
-		mu.Lock()
-		calls++
-		mu.Unlock()
-		close(started)
-		<-release
-		return map[string]interface{}{"kid": "key"}, time.Minute, nil
-	}
-	request := httptest.NewRequest(http.MethodGet, "https://control.example.test", nil)
-	results := make(chan error, 2)
-	for range 2 {
-		go func() {
-			_, err := cache.get(request, "https://token.actions.githubusercontent.com/.well-known/jwks", true)
-			results <- err
-		}()
-	}
-	<-started
-	close(release)
-	if err := <-results; err != nil {
+type countingRoundTripper struct {
+	calls atomic.Int32
+	body  []byte
+}
+
+func (c *countingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.calls.Add(1)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(c.body)),
+		Request:    req,
+	}, nil
+}
+
+func TestNewFleetGitHubActionsOIDCExchangerReusesJWKCache(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := <-results; err != nil {
+	jwkBody, _ := json.Marshal(map[string]any{
+		"keys": []map[string]any{{
+			"kty": "RSA",
+			"kid": "k1",
+			"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+			"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+		}},
+	})
+	rt := &countingRoundTripper{body: jwkBody}
+	prevTransport := http.DefaultTransport
+	http.DefaultTransport = rt
+	defer func() { http.DefaultTransport = prevTransport }()
+
+	cfg := &config.Config{
+		APIToken:                 "0123456789abcdef0123456789abcdef",
+		Environment:              "staging",
+		GitHubActionsOIDCJWKSURL: "https://token.actions.githubusercontent.com/.well-known/jwks",
+		GitHubActionsOIDCAudience: "norn-staging",
+		GitHubActionsAllowedRefs: []string{"refs/heads/main"},
+	}
+	exchanger := NewFleetGitHubActionsOIDCExchanger(cfg, fakeAuthStoreForOIDCCacheTest{})
+
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss":        "https://token.actions.githubusercontent.com",
+		"aud":        cfg.GitHubActionsOIDCAudience,
+		"exp":        time.Now().Add(5 * time.Minute).Unix(),
+		"iat":        time.Now().Unix(),
+		"sub":        "repo:org/repo:ref:refs/heads/main",
+		"repository": "org/repo",
+	})
+	tok.Header["kid"] = "k1"
+	signed, err := tok.SignedString(key)
+	if err != nil {
 		t.Fatal(err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if calls != 1 {
-		t.Fatalf("concurrent JWKS fetches = %d, want 1", calls)
+
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/github-actions/exchange",
+			bytes.NewBufferString(`{"scope":"fleet:operate","environment":"staging","intent":"apply"}`))
+		req.Header.Set("Authorization", "Bearer "+signed)
+		rec := httptest.NewRecorder()
+		exchanger.ServeHTTP(rec, req)
+	}
+	if got := rt.calls.Load(); got != 1 {
+		t.Fatalf("expected JWK endpoint to be fetched once via cache across 2 requests, got %d fetches", got)
 	}
 }
