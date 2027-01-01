@@ -1,4 +1,3 @@
-import { LaunchActivity } from '../components/LaunchActivity.tsx'
 import { useMemo, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router-dom'
@@ -52,8 +51,7 @@ export function AppsPage() {
         {(['all', 'healthy', 'unhealthy', 'idle'] as const).map((item) => <button key={item} className={`filter-btn ${filter === item ? 'active' : ''}`} type="button" onClick={() => setFilter(item)}>{item}</button>)}
         <input className="filter-input" value={q} onChange={(event) => setQuery(event.target.value)} placeholder="Filter apps" aria-label="Filter apps" />
       </div>
-			<LaunchActivity />
-            <Button variant="primary" icon="fa-plus" onClick={() => setCreating(true)}>Create app</Button>
+			<Button variant="primary" icon="fa-plus" onClick={() => setCreating(true)}>Create app</Button>
 		</div>
       {ctx.loading ? <div className="panel-skeleton"><Skeleton /><Skeleton /><Skeleton /></div> : filtered.length === 0 ? (
         ctx.apps.length === 0 ? <LegacyEmptyState /> : <EmptyState icon="⌕" title="No apps match" hint="Adjust the health or text filters." />
@@ -89,7 +87,7 @@ export function AppsPage() {
           })}
         </div>
       )}
-		<CreateAppModal key={ctx.sessionEpoch} executorEnabled={ctx.capabilities?.features.includes('launch-executor-local-v1')} open={creating} busy={createApp.isPending} error={createApp.error instanceof Error ? createApp.error.message : null} onClose={() => !createApp.isPending && setCreating(false)} onCreate={(input) => createApp.mutate(input)} />
+		<CreateAppModal open={creating} busy={createApp.isPending} error={createApp.error instanceof Error ? createApp.error.message : null} onClose={() => !createApp.isPending && setCreating(false)} onCreate={(input) => createApp.mutate(input)} />
 		<ConfirmDialog
 			open={enableCandidate !== null}
 			title="Enable deployments?"

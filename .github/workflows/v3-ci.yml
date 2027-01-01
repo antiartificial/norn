@@ -60,7 +60,7 @@ jobs:
       - name: Wait for etcd
         run: |
           for ((attempt=0; attempt<30; attempt++)); do
-            if curl --fail --silent http://127.0.0.1:2379/health | grep '"health":"true"' >/dev/null; then
+            if curl --fail --silent http://127.0.0.1:2379/health | grep -q '"health":"true"'; then
               exit 0
             fi
             sleep 1
@@ -92,14 +92,7 @@ jobs:
 
   m4-disposable-capacity:
     name: M4 durable replicas on three Nomad clients
-    # An exact owner PR revision can opt in. Reruns and pushes stay hosted.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
-          github.repository == 'antiartificial/norn' && github.actor == github.repository_owner &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.base.ref == 'master' &&
-          vars.NORN_LINUX_CI_SHA == github.event.pull_request.head.sha &&
-          format('norn-linux-{0}-m4-disposable-capacity', github.run_id) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
@@ -115,15 +108,7 @@ jobs:
           NOMAD_SHA256: e9c7337893eceb549557ef9ad341b3ae64f5f43e29ff1fb167b70cfd16748d2d
         run: |
           set -euo pipefail
-          case "$RUNNER_ARCH" in
-            X64) arch=amd64 ;;
-            ARM64)
-              arch=arm64
-              NOMAD_SHA256=30984d4d51a484995d9cdb5089a5a209b3332e11ab08caf179a32b9ba2e4227e
-              ;;
-            *) exit 1 ;;
-          esac
-          archive="nomad_${NOMAD_VERSION}_linux_${arch}.zip"
+          archive="nomad_${NOMAD_VERSION}_linux_amd64.zip"
           curl --fail --location --retry 3 --output "$RUNNER_TEMP/$archive" \
             "https://releases.hashicorp.com/nomad/${NOMAD_VERSION}/$archive"
           printf '%s  %s\n' "$NOMAD_SHA256" "$RUNNER_TEMP/$archive" | sha256sum --check --strict
@@ -131,10 +116,8 @@ jobs:
           mkdir -p "$tool_dir"
           unzip -q "$RUNNER_TEMP/$archive" nomad -d "$tool_dir"
           echo "$tool_dir" >> "$GITHUB_PATH"
-          if [[ ! -x /usr/lib/postgresql/16/bin/initdb ]]; then
-            sudo apt-get update
-            sudo apt-get install -y postgresql-16
-          fi
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
       - name: Qualify durable replicas and placement
         run: bash v2/scripts/test-m4-capacity-local.sh

@@ -154,3 +154,11 @@ func casStopJob(request CASStopJobRequest, version, index uint64, stopped bool) 
 		DatabaseBindingSHA256Meta: request.DatabaseBindingSHA256, DatabaseCatalogRevisionMeta: request.DatabaseCatalogRevision,
 	}}
 }
+
+func repeat(s string, n int) string {
+	out := ""
+	for i := 0; i < n; i++ {
+		out += s
+	}
+	return out
+}

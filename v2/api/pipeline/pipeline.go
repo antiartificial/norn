@@ -69,11 +69,7 @@ type Pipeline struct {
 	ReleaseRegistryNodePullReady   bool
 	ReleaseAttestationRepositories []string
 	ReleaseAttestationWorkflowRefs []string
-	// ExternalFleetBootstrapSignerRef is a separately server-pinned signer for
-	// the one-time digest-only first-image bootstrap. It is intentionally not
-	// folded into the normal release signer allowlist.
-	ExternalFleetBootstrapSignerRef string
-	ReleaseRequireSBOM              bool
+	ReleaseRequireSBOM             bool
 	// TrustedQualificationSigningKeys are the current staging public keys used
 	// to re-authenticate a durable promotion receipt immediately before a
 	// production rollback mutates a workload.
@@ -129,11 +125,6 @@ type Pipeline struct {
 	// DatabaseTargets binds database-consuming operations to catalog
 	// targets. When nil (no NORN_DATABASE_PROFILE), v2 routing is unchanged.
 	DatabaseTargets *DatabaseTargets
-	// WPColdStartGate enables the private, one-shot launch
-	// fence for the one qualified WordPress verified-TLS startup shape. It is
-	// intentionally off by default because the fence has no rolling-update
-	// semantics.
-	WPColdStartGate bool
 	// RunBuildCommand is an injectable boundary for Docker build/push.
 	// Production uses exec.CommandContext through runBuildCommand.
 	RunBuildCommand func(context.Context, string, ...string) ([]byte, error)

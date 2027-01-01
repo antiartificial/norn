@@ -98,20 +98,6 @@ func (p *Pipeline) submit(ctx context.Context, st *state, sg *saga.Saga) error {
 			return &DatabaseTargetError{Reason: "no staged database delivery revision for this deploy"}
 		}
 	}
-	// This private mode is intentionally positioned immediately before the
-	// first Nomad job registration. Database-variable staging above is not a
-	// runtime writer; every later registration is covered by this one-allocation
-	// cold-start protocol or refused during reservation.
-	coldStartGate, err := p.reserveWordPressVerifiedTLSColdStart(ctx, st)
-	if err != nil {
-		return err
-	}
-	coldStartResolved := coldStartGate == nil
-	defer func() {
-		if !coldStartResolved {
-			p.containWordPressVerifiedTLSColdStart(ctx, coldStartGate)
-		}
-	}()
 
 	// Check for port conflicts before submitting
 	for _, proc := range st.spec.Processes {
@@ -152,13 +138,6 @@ func (p *Pipeline) submit(ctx context.Context, st *state, sg *saga.Saga) error {
 		if err != nil {
 			_ = p.DB.UpdateDeploymentRegion(ctx, st.deploymentID, region.Name, model.StatusFailed, "", err.Error(), 0)
 			return fmt.Errorf("submit workload in region %s: %w", region.Name, err)
-		}
-		if coldStartGate != nil {
-			if err := p.markWordPressVerifiedTLSColdStartLaunched(ctx, coldStartGate, st.spec.App, evalID); err != nil {
-				_ = p.DB.UpdateDeploymentRegion(ctx, st.deploymentID, region.Name, model.StatusFailed, "", err.Error(), 0)
-				return err
-			}
-			coldStartResolved = true
 		}
 		st.regionEvals[region.Name] = evalID
 		_ = p.DB.UpdateDeploymentRegion(ctx, st.deploymentID, region.Name, model.StatusSubmitting, evalID, "", 0)

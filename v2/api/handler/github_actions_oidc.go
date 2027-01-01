@@ -420,27 +420,15 @@ func githubJWKPublicKey(item githubJWK) (interface{}, error) {
 }
 
 func (h *Handler) authorizeGitHubActionsClaims(c *githubActionsClaims, request githubActionsExchangeRequest) (CIIdentity, error) {
-	pilotAdmission := c.Environment == "work-pilot" && h.cfg.IsWorkPilotAuthority() &&
-		h.cfg.FleetGitHubPilotRunID == "pilot2612261645" && h.cfg.FleetGitHubEnvironment == "staging" && h.cfg.FleetGitHubRepository == "antiartificial/norn-fleet" &&
-		request.Scope == ScopeFleetExternalAdmission && request.App == "hello-norn-mysql" &&
-		h.cfg.ExternalFleetAdmissionApp == request.App && h.cfg.ExternalFleetAdmissionNamespace == "norn-pilot-pilot2612261645" &&
-		request.Intent == "apply" && c.EventName == "workflow_dispatch" && c.RunAttempt == "1" &&
-		c.Repository == "antiartificial/norn-fleet" && c.RepositoryID == "1344250967" && c.RepositoryOwnerID == "3674118" &&
-		c.SHA == c.WorkflowSHA
-	if c.Environment == "work-pilot" && (!h.cfg.IsWorkPilotAuthority() || (request.Scope != ScopeFleetOperate && !pilotAdmission) || request.Environment != "staging" ||
-		(request.Intent != "apply" && request.Intent != "recover") || c.WorkflowRef != c.Repository+"/.github/workflows/"+request.Intent+".yml@refs/heads/main") {
-		return CIIdentity{}, fmt.Errorf("pilot claims require the matching disposable authority and workflow")
-	}
-	workEnvironment := c.Environment == "work-staging" || (c.Environment == "work-pilot" && h.cfg.IsWorkPilotAuthority())
-	fleetAuthorityEnvironmentAlias := h.cfg.IsFleetAuthorityOnly() && (request.Scope == ScopeFleetOperate || pilotAdmission) && request.Environment == "staging" && workEnvironment
+	fleetAuthorityEnvironmentAlias := h.cfg.IsFleetAuthorityOnly() && request.Scope == ScopeFleetOperate && request.Environment == "staging" && c.Environment == "work-staging"
 	if (c.Environment != request.Environment && !fleetAuthorityEnvironmentAlias) || !matchesAny(c.Ref, h.cfg.GitHubActionsAllowedRefs) || !matchesAny(c.EventName, h.cfg.GitHubActionsAllowedEvents) {
 		return CIIdentity{}, fmt.Errorf("GitHub Actions ref, event, or environment is not allowlisted")
 	}
 	// workflow_run is emitted by automatic recover.yml after a failed apply.
 	// Even when the configured event set contains it, this event must never
 	// authorize an apply, a release lane, or a different Fleet workflow.
-	if c.EventName == "workflow_run" && !(h.cfg.IsFleetAuthorityOnly() && request.Scope == ScopeFleetOperate && request.Intent == "recover" && workEnvironment && c.Ref == "refs/heads/main" && c.RefProtected == "true" && c.WorkflowRef == c.Repository+"/.github/workflows/recover.yml@refs/heads/main" && matchesPinnedDirectWorkflow(c.WorkflowRef, c.WorkflowSHA, c.Ref, h.cfg.GitHubActionsFleetAllowedWorkflowRefs)) {
-		return CIIdentity{}, fmt.Errorf("GitHub Actions workflow_run is allowed only for pinned Work Fleet recovery")
+	if c.EventName == "workflow_run" && !(h.cfg.IsFleetAuthorityOnly() && request.Scope == ScopeFleetOperate && request.Intent == "recover" && c.Environment == "work-staging" && c.Ref == "refs/heads/main" && c.RefProtected == "true" && c.WorkflowRef == c.Repository+"/.github/workflows/recover.yml@refs/heads/main" && matchesPinnedDirectWorkflow(c.WorkflowRef, c.WorkflowSHA, c.Ref, h.cfg.GitHubActionsFleetAllowedWorkflowRefs)) {
+		return CIIdentity{}, fmt.Errorf("GitHub Actions workflow_run is allowed only for pinned work-staging Fleet recovery")
 	}
 	if request.Scope == ScopeFleetOperate || request.Scope == ScopeFleetExternalAdmission {
 		if c.Ref != "refs/heads/main" || c.RefProtected != "true" || !matchesRepository(c, []string{h.cfg.GitHubActionsFleetAllowedRepository}) || !matchesAny(c.Environment, h.cfg.GitHubActionsFleetAllowedEnvironments) || !matchesAny(request.Intent, h.cfg.GitHubActionsFleetAllowedIntents) || !matchesPinnedDirectWorkflow(c.WorkflowRef, c.WorkflowSHA, c.Ref, h.cfg.GitHubActionsFleetAllowedWorkflowRefs) {

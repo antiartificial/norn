@@ -50,7 +50,7 @@ export function buildFleetExecutionSteps({ plan, reconciliations, pullRequest, d
     {
       id: 'plan_recorded',
       label: 'Capacity plan recorded',
-      state: operationState(plan),
+      state: plan.status === 'failed' ? 'failed' : 'completed',
       message: plan.message || 'Norn retained the requested capacity intent.',
       operation: plan,
     },
@@ -151,8 +151,7 @@ function timestamp(operation: Operation): number {
 function operationState(operation: Operation): FleetStepState {
   if (operation.status === 'failed' || operation.status === 'canceled') return 'failed'
   if (operation.status === 'queued' || operation.status === 'running') return 'active'
-  if (operation.status === 'succeeded') return 'completed'
-  return 'pending'
+  return 'completed'
 }
 
 function stepMessage(state: FleetStepState): string {

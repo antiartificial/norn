@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ApiError, apiAuthority, apiFetch, apiSessionVersion, clearMemoryAccessToken, hasMemoryAccessToken, setMemoryAccessToken } from '../lib/api.ts'
+import { ApiError, apiAuthority, apiFetch, clearMemoryAccessToken, hasMemoryAccessToken } from '../lib/api.ts'
 import { supportsReleasePipeline } from '../lib/capabilities.ts'
 import { clearDurableIntent, durableIntent } from '../lib/durableIntent.ts'
 import { pollIngressOperation, validateIngressAcceptance } from '../lib/ingressOperation.ts'
@@ -59,7 +59,6 @@ export interface RuntimeContext {
   refreshAuthoritySession: () => void
   clearAuthoritySession: () => void
   revokeAuthoritySession: () => Promise<void>
-  sessionEpoch?: number
   capabilities?: CapabilitiesResponse
 }
 
@@ -106,71 +105,9 @@ function useAccessPatternsQuery(enabled: boolean) {
   })
 }
 
-function localReviewOrigin() {
-  const target = new URL(apiAuthority())
-  return ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname) &&
-    target.hostname === '127.0.0.1' && target.pathname === '/' &&
-    ['http:', 'https:'].includes(target.protocol) && !target.username && !target.password
-}
-
-function LocalReviewAccess({ refresh }: {refresh: () => void}) {
-  const [error, setError] = useState(false)
-  const [checking, setChecking] = useState(false)
-  const pending = useRef<AbortController | null>(null)
-  useEffect(() => {
-    clearMemoryAccessToken()
-    return () => pending.current?.abort()
-  }, [])
-  async function signIn(input: HTMLInputElement) {
-    if (pending.current || !localReviewOrigin()) return
-    const token = input.value.trim()
-    input.value = ''
-    if (!token || token.length > 4096 || !/^[!-~]+$/.test(token)) { setError(true); return }
-    const session = apiSessionVersion()
-    const authority = apiAuthority()
-    const controller = new AbortController()
-    pending.current = controller
-    setChecking(true)
-    setError(false)
-    try {
-      const result = await apiFetch<CapabilitiesResponse>('/api/v1/capabilities', {
-        headers: {Authorization: 'Bearer ' + token}, credentials: 'omit', signal: controller.signal,
-      })
-      const principal = result.auth?.principal
-      if (result.mode !== 'local-review' || result.authority !== 'fleet-only' ||
-          !principal?.authenticated || !principal.scopes.includes('api:read') ||
-          !result.auth?.scopes.includes('api:read') || !principal.expiresAt || !(Date.parse(principal.expiresAt) > Date.now()) ||
-          session !== apiSessionVersion() || authority !== apiAuthority() || controller.signal.aborted) throw new Error()
-      setMemoryAccessToken(token)
-      refresh()
-    } catch {
-      if (!controller.signal.aborted) setError(true)
-    } finally {
-      pending.current = null
-      if (!controller.signal.aborted) setChecking(false)
-    }
-  }
-  return <main className="fleet-page"><section className="panel">
-    <h2>Open local lifecycle review</h2>
-    <p>Use the operator token from this disposable installation. Confirm the address before continuing.</p>
-    <code>{apiAuthority()}</code>
-    <form onSubmit={event => {
-      event.preventDefault()
-      const field = event.currentTarget.querySelector('input')
-      if (field) void signIn(field)
-    }}>
-      <label>Local review token<input type="password" autoComplete="off" required maxLength={4096} disabled={checking} /></label>
-      <button type="submit" disabled={checking}>{checking ? 'Checking…' : 'Open review'}</button>
-    </form>
-    <p>The token stays in memory until you clear the session or reload.</p>
-    {error && <p role="alert">Access could not be verified. Check the local address and use a current operator token.</p>}
-  </section></main>
-}
-
 function useCapabilitiesQuery(sessionEpoch: number) {
   return useQuery({
     queryKey: ['capabilities', sessionEpoch],
-    retry: false,
     queryFn: () => apiFetch<CapabilitiesResponse>('/api/v1/capabilities'),
     staleTime: 60_000,
   })
@@ -275,9 +212,8 @@ function RuntimeInner({ children }: { children: (runtime: RuntimeContext & { con
   const [sessionEpoch, setSessionEpoch] = useState(0)
   const capabilities = useCapabilitiesQuery(sessionEpoch)
   const authority = capabilities.data?.authority === 'fleet-only' ? 'fleet-only' : 'full'
-  const reviewOnly = capabilities.data?.mode === 'local-review'
-  const runtimeAvailable = capabilities.isSuccess && !reviewOnly && authority === 'full'
-  const operationsAvailable = capabilities.isSuccess && !reviewOnly && Boolean(
+  const runtimeAvailable = capabilities.isSuccess && authority === 'full'
+  const operationsAvailable = capabilities.isSuccess && Boolean(
     capabilities.data?.endpoints?.operations
     || capabilities.data?.endpoints?.operationList
     || capabilities.data?.endpoints?.activeOperations
@@ -287,7 +223,7 @@ function RuntimeInner({ children }: { children: (runtime: RuntimeContext & { con
   const apps = appsQuery.data ?? []
   const serviceManifest = useServiceManifestQuery(runtimeAvailable).data
   const accessPatterns = useAccessPatternsQuery(runtimeAvailable).data?.patterns ?? []
-  const version = useQuery({ queryKey: ['version'], queryFn: () => apiFetch<VersionResponse>('/api/version'), enabled: capabilities.isSuccess && !reviewOnly, staleTime: 60_000 })
+  const version = useQuery({ queryKey: ['version'], queryFn: () => apiFetch<VersionResponse>('/api/version'), staleTime: 60_000 })
   const ingress = useQuery({ queryKey: ['cloudflared', 'ingress'], queryFn: () => apiFetch<{ hostnames?: string[] }>('/api/cloudflared/ingress'), staleTime: 30_000, enabled: runtimeAvailable })
   const [scaleState, setScaleState] = useState<{ appId: string; groups: { name: string; current: number }[] } | null>(null)
   const [activity, setActivity] = useState<ActivityEntry[]>([])
@@ -448,32 +384,8 @@ function RuntimeInner({ children }: { children: (runtime: RuntimeContext & { con
     refreshAuthoritySession,
     clearAuthoritySession,
     revokeAuthoritySession,
-    sessionEpoch,
     capabilities: capabilities.data,
   }
-
-  const expiry = capabilities.data?.auth?.principal?.expiresAt
-  useEffect(() => {
-    if (!reviewOnly || !expiry) return
-    const expires = Date.parse(expiry)
-    const timer = window.setTimeout(clearAuthoritySession, Math.max(0, expires - Date.now()))
-    return () => window.clearTimeout(timer)
-  }, [reviewOnly, expiry, clearAuthoritySession])
-  if (localReviewOrigin() && capabilities.error instanceof ApiError && [401, 403].includes(capabilities.error.status)) {
-    return <LocalReviewAccess refresh={refreshAuthoritySession} />
-  }
-
-  if (capabilities.isError) {
-    return <main className="fleet-page"><section className="panel">
-      <h2>Authority unavailable</h2>
-      <p role="alert">The connection or access permissions could not be verified. Controls are unavailable.</p>
-      <button type="button" onClick={() => void capabilities.refetch()}>Retry connection</button>
-      {hasRevocableAuthoritySession && <button type="button" onClick={clearAuthoritySession}>Clear local session</button>}
-    </section></main>
-  }
-  // The general shell starts host health polling on mount. Wait until we
-  // know which authority owns this session before mounting its children.
-  if (capabilities.isPending) return <main role="status">Checking authority…</main>
 
   return (
     <RuntimeContextObject.Provider value={runtime}>

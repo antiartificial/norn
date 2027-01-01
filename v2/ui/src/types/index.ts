@@ -455,7 +455,6 @@ export interface VersionResponse {
 }
 
 export interface CapabilitiesResponse {
-  mode?: string
   protocolVersion: number
   serverVersion: string
   features: string[]
