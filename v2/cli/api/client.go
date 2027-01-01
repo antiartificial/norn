@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -2189,7 +2191,11 @@ func (c *Client) DeleteSecret(appID, key string) error {
 
 func (c *Client) Scale(appID, group string, count int) error {
 	body := fmt.Sprintf(`{"group":%q,"count":%d}`, group, count)
-	return c.post("/api/apps/"+appID+"/scale", body)
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	key := "scale-" + hex.EncodeToString(b[:])
+	var out map[string]any
+	return c.postJSONWithIdempotency("/api/apps/"+url.PathEscape(appID)+"/scale", body, key, &out)
 }
 
 func (c *Client) Stats() (*StatsResponse, error) {
