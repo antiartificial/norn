@@ -10,13 +10,15 @@ Useful surfaces:
 
 | Need | Surface |
 |------|---------|
+| Single-pane health & drift triage | `norn doctor`, `norn status` (shows `[drift: live/spec]` when runtime scale differs from `infraspec.yaml`) |
 | Hosted services, reachability, placement | `GET /api/v1/services/manifest`, `norn services manifest` |
 | Platform rollup | `GET /api/ops/platform`, `norn ops platform` |
-| Active queue/drain state | `GET /api/operations/active`, `norn operations --active` |
+| Active queue/drain state | `GET /api/v1/operations/active`, `norn operations --active` |
 | Deployment history | `GET /api/v1/deployments` |
 | Stage checkpoints | `GET /api/v1/deployments/{id}/steps` |
-| Fleet runner liveness | `GET /api/v1/fleet/plans/{planID}/attempts`, `norn fleet attempts <plan-id>` |
-| App specs and runtime status | `GET /api/apps`, `GET /api/apps/{id}`, local `infraspec.yaml` |
+| Fleet capacity & GitOps bridge | `norn fleet pools`, `norn fleet github pr <plan-id>`, `norn fleet github apply <plan-id>`, `norn fleet attempts <plan-id>` |
+| App specs, runtime status, & scale | `GET /api/v1/apps`, `GET /api/v1/apps/{id}`, `norn scale <app> <group> <count>`, local `infraspec.yaml` |
+| Fast local verification & rehearsal | `make test` (repo root), `make -C v2 local-fleet`, `./scripts/offline-rehearsal` |
 | Durable app recovery | `GET/POST /api/v1/apps/{id}/snapshots`, versioned retention/restore/migration/rollback routes, `norn snapshots <app>` |
 | Validation and rehearsal | `GET /api/validate`, `POST /api/apps/{id}/preflight`, `norn preflight <app> [ref]` |
 | Deploy progress | `POST /api/apps/{id}/deploy`, `GET /api/saga/{sagaId}`, `norn saga <saga-id>` |
@@ -42,9 +44,13 @@ rollback identity from the display label.
 
 ## Durable Operations
 
-App deploys, preflights, rollbacks, manual snapshots, pruning, restores, and
-standalone migrations are queued in control-plane Postgres and claimed by the
-API worker. Operation rows include status, kind, app, ref, saga id, payload,
+App deploys, preflights, rollbacks, restarts, scales, manual snapshots, pruning,
+restores, and standalone named-database migrations are queued in the control-plane
+store (`etcd` in `NORN_MODE=fleet`, PostgreSQL in `NORN_MODE=local`) and claimed
+by the API worker. `norn deploy <app> [ref]` submits `infraspec.yaml` from the
+repository into `etcd` and mirrors it on disk; runtime `norn scale` overrides
+surface `specReplicas`, `liveReplicas`, and `scaleDrift` in `norn status` and
+`norn doctor`. Operation rows include status, kind, app, ref, saga id, payload,
 attempts, max attempts, lock owner, lock expiry, next attempt, and last error.
 
 Use active operations as the drain source before invasive work:

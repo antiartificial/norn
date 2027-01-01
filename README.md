@@ -30,8 +30,8 @@ and [daily workflow](docs/v3/operations/workflow.md).
 
 ## Choose your release strategy
 
-**Self-hosted** provides a lighter single-host experience with local runtime
-integration and PostgreSQL control state. **Fleet** provides multiple nodes,
+**Self-hosted** (`NORN_MODE=local`) provides a lighter single-host experience with local runtime
+integration and PostgreSQL control state. **Fleet** (`NORN_MODE=fleet`) provides multiple nodes,
 etcd-backed control state, external management, and protected infrastructure
 execution. Application databases remain separate from control state.
 
@@ -66,11 +66,12 @@ and SOPS with age. Run from the active implementation directory:
 
 ```sh
 git clone https://github.com/antiartificial/norn.git
-cd norn/v2
-make doctor
-make build
-pnpm --dir ui install --frozen-lockfile
-make ui
+cd norn
+make test                    # fast unit + property test tier (~6s)
+make -C v2 doctor build      # build API, CLI, and host agents
+make -C v2 local-fleet       # local Docker Compose cluster + norn-qualify zero-drop probe
+pnpm --dir v2/ui install --frozen-lockfile
+make -C v2 ui
 ```
 
 Continue with the [V3 getting-started guide](docs/v3/guide/getting-started.md)
