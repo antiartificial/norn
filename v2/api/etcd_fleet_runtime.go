@@ -342,7 +342,7 @@ func runEtcdFleetMode(cfg *config.Config, backend startup.ControlBackendConfig, 
 		router.With(read).Get("/api/v1/apps/{id}/scale-status", etcdScaleStatus(cfg, operations, scale))
 	}
 	if operatorWorkloads != nil {
-		registerEtcdOperatorWorkloadRoutes(router, operatorWorkloads, read, plan)
+		registerEtcdOperatorWorkloadRoutesWithScale(router, operatorWorkloads, read, plan, !scaleHTTPEnabled)
 	}
 	operationRead := read
 	if releaseHTTPEnabled {
@@ -1023,6 +1023,10 @@ func writeEtcdFleetAcceptanceError(w http.ResponseWriter, r *http.Request, err e
 	}
 	if errors.Is(err, store.ErrAcceptanceConflict) {
 		handler.WriteControlProblem(w, r, http.StatusConflict, "idempotency_key_reused", "Idempotency-Key was already used for a different operation request")
+		return
+	}
+	if errors.Is(err, store.ErrAcceptanceAdmission) {
+		handler.WriteControlProblem(w, r, http.StatusConflict, "app_operation_active", "another app operation is active")
 		return
 	}
 	if errors.Is(err, store.ErrAcceptanceIndeterminate) {
