@@ -11,6 +11,10 @@ import (
 const defaultLegacyTokenSigningUntil = "2026-08-15T00:00:00Z"
 
 type Config struct {
+	// Mode explicitly selects the runtime mission split ("local" for single-host
+	// macOS/dev or "fleet" for etcd-backed Linux Fleet). When unset, startup
+	// auto-detects from the control backend for backward compatibility.
+	Mode    RuntimeMode
 	Profile string
 	// FleetAuthorityOnly runs a management control plane that exposes only
 	// Fleet, auth, health, and durable-operation surfaces. It deliberately has
@@ -316,6 +320,7 @@ func Load() *Config {
 		environment = "development"
 	}
 	return &Config{
+		Mode:                                         RuntimeMode(strings.ToLower(strings.TrimSpace(os.Getenv(RuntimeModeEnv)))),
 		Profile:                                      strings.ToLower(envOr("NORN_PROFILE", "development")),
 		FleetAuthorityOnly:                           envBoolOr("NORN_FLEET_AUTHORITY_ONLY", false),
 		FleetEtcdExecutorEnabled:                     envBoolOr("NORN_FLEET_ETCD_EXECUTOR_ENABLED", false),

@@ -2007,6 +2007,9 @@ func validateControlSecurityForBackend(cfg *config.Config, backend startup.Contr
 	if cfg == nil {
 		return fmt.Errorf("configuration is required")
 	}
+	if _, err := cfg.ResolveRuntimeMode(backend.Backend); err != nil {
+		return err
+	}
 	if cfg.FunctionV3PreviewEnabled && (!cfg.PrivateInvocationEnabled || backend.Backend != startup.BackendPostgres) {
 		return fmt.Errorf("NORN_FUNCTION_V3_PREVIEW_ENABLED requires private invocation acceptance on PostgreSQL")
 	}

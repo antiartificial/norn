@@ -607,7 +607,7 @@ func TestDispatchDiscoversMergedReviewAndBoundPlanArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	inputs := dispatched["inputs"].(map[string]any)
-	if result.RunID != 93 || result.ApprovedHeadSHA != headSHA || inputs["fleet_environment"] != "production/nyc3" || inputs["plan_run_id"] != "91" || inputs["plan_sha256"] != planSHA || inputs["norn_plan_id"] != planID || inputs["allow_destructive"] != "true" || inputs["dispatch_nonce"] != nonce || dispatched["return_run_details"] != true {
+	if result.RunID != 93 || result.ApprovedHeadSHA != headSHA || inputs["environment"] != "production" || inputs["fleet_environment"] != "production/nyc3" || inputs["plan_run_id"] != "91" || inputs["plan_sha256"] != planSHA || inputs["norn_plan_id"] != planID || inputs["allow_destructive"] != "true" || inputs["dispatch_nonce"] != nonce || dispatched["return_run_details"] != true {
 		t.Fatalf("result=%#v dispatch=%#v", result, dispatched)
 	}
 }

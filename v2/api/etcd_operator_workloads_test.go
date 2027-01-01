@@ -535,3 +535,96 @@ processes:
 		t.Fatalf("expected mirrored infraspec.yaml on disk, err=%v", err)
 	}
 }
+
+func TestEtcdOperatorScaleDriftVisibility(t *testing.T) {
+	appsDir := writeTestAppFixture(t)
+	st := newFakeOpWorkloadStore()
+	conn := &fakeOpConnector{}
+	rt := &etcdOperatorWorkloadRuntime{
+		cfg:        &config.Config{AppsDir: appsDir, DatabaseProfile: "staging"},
+		store:      st,
+		identities: fakeOpIdentityStore{},
+		workloads:  conn,
+	}
+	opPrincipal := handler.AccessPrincipal{
+		Source:   handler.AccessPrincipalSourceManagedToken,
+		TokenID:  "tok-scale",
+		DeviceID: "dev-scale",
+		Scopes:   []string{handler.ScopeAPIRead, handler.ScopeAPIWrite},
+	}
+	router := chi.NewRouter()
+	registerEtcdOperatorWorkloadRoutes(router, rt, withPrincipal(opPrincipal), withPrincipal(opPrincipal))
+
+	// Initially matches infraspec.yaml (web scaling.min=2 -> specReplicas=2, liveReplicas=2, scaleDrift=false).
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/demo-web", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/apps/demo-web status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var initial model.AppStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &initial); err != nil {
+		t.Fatalf("unmarshal initial status: %v", err)
+	}
+	if initial.SpecReplicas != 2 || initial.LiveReplicas != 2 || initial.ScaleDrift {
+		t.Fatalf("initial status = spec:%d live:%d drift:%v, want spec:2 live:2 drift:false",
+			initial.SpecReplicas, initial.LiveReplicas, initial.ScaleDrift)
+	}
+	if strings.Contains(rec.Body.String(), `"scaleDrift"`) {
+		t.Fatalf("scaleDrift should be omitted when false: %s", rec.Body.String())
+	}
+
+	// Scale web from 2 to 3 via ScaleApp and execute the operation.
+	scaleReq := httptest.NewRequest(http.MethodPost, "/api/v1/apps/demo-web/scale", bytes.NewBufferString(`{"group":"web","count":3}`))
+	scaleReq.Header.Set("Idempotency-Key", "scale-up-3")
+	scaleRec := httptest.NewRecorder()
+	router.ServeHTTP(scaleRec, scaleReq)
+	if scaleRec.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/v1/apps/demo-web/scale status=%d body=%s", scaleRec.Code, scaleRec.Body.String())
+	}
+	var scaleOp model.Operation
+	if err := json.Unmarshal(scaleRec.Body.Bytes(), &scaleOp); err != nil {
+		t.Fatalf("unmarshal scale op: %v", err)
+	}
+	exec := &etcdOperatorWorkloadExecutor{rt: rt}
+	res, err := exec.ExecuteOperation(context.Background(), &scaleOp, mustTestClaim(t, scaleOp.ID))
+	if err != nil || res.Status != model.OperationSucceeded {
+		t.Fatalf("execute scale op res=%+v err=%v", res, err)
+	}
+	st.ops[0].Status = model.OperationSucceeded
+
+	// appStatus must now report ScaleDrift: true with SpecReplicas: 2 and LiveReplicas: 3.
+	driftRec := httptest.NewRecorder()
+	router.ServeHTTP(driftRec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/demo-web", nil))
+	if driftRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/apps/demo-web after scale status=%d body=%s", driftRec.Code, driftRec.Body.String())
+	}
+	var drifted model.AppStatus
+	if err := json.Unmarshal(driftRec.Body.Bytes(), &drifted); err != nil {
+		t.Fatalf("unmarshal drifted status: %v", err)
+	}
+	if !drifted.ScaleDrift || drifted.SpecReplicas != 2 || drifted.LiveReplicas != 3 {
+		t.Fatalf("drifted status = spec:%d live:%d drift:%v, want spec:2 live:3 drift:true",
+			drifted.SpecReplicas, drifted.LiveReplicas, drifted.ScaleDrift)
+	}
+
+	// Scaling back to 2 clears ScaleDrift.
+	backReq := httptest.NewRequest(http.MethodPost, "/api/v1/apps/demo-web/scale", bytes.NewBufferString(`{"group":"web","count":2}`))
+	backReq.Header.Set("Idempotency-Key", "scale-back-2")
+	backRec := httptest.NewRecorder()
+	router.ServeHTTP(backRec, backReq)
+	if backRec.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/v1/apps/demo-web/scale back status=%d body=%s", backRec.Code, backRec.Body.String())
+	}
+	st.ops[0].Status = model.OperationSucceeded
+
+	clearedRec := httptest.NewRecorder()
+	router.ServeHTTP(clearedRec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/demo-web", nil))
+	var cleared model.AppStatus
+	if err := json.Unmarshal(clearedRec.Body.Bytes(), &cleared); err != nil {
+		t.Fatalf("unmarshal cleared status: %v", err)
+	}
+	if cleared.ScaleDrift || cleared.SpecReplicas != 2 || cleared.LiveReplicas != 2 {
+		t.Fatalf("cleared status = spec:%d live:%d drift:%v, want spec:2 live:2 drift:false",
+			cleared.SpecReplicas, cleared.LiveReplicas, cleared.ScaleDrift)
+	}
+}
