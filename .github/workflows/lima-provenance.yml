@@ -1,0 +1,399 @@
+name: Lima canary provenance
+on:
+  workflow_call:
+    outputs:
+      artifact:
+        value: ${{ jobs.build.outputs.artifact }}
+
+permissions: {}
+
+jobs:
+  required-checks:
+    if: >-
+      github.repository == 'antiartificial/norn' &&
+      github.repository_id == '1154193898' &&
+      github.repository_owner_id == '3674118' &&
+      github.event.repository.visibility == 'public' &&
+      github.event_name == 'push' && github.ref_protected &&
+      github.ref == 'refs/heads/master' &&
+      github.event.repository.default_branch == 'master' &&
+      github.workflow_ref == 'antiartificial/norn/.github/workflows/lima-canary.yml@refs/heads/master' &&
+      github.workflow_sha == github.sha &&
+      vars.NORN_LIMA_RELEASE_ENABLED == 'true'
+    timeout-minutes: 50
+    runs-on: ubuntu-24.04
+    permissions:
+      checks: read
+    outputs:
+      source_sha: ${{ steps.gate.outputs.source_sha }}
+    steps:
+      - name: Require exact successful checks for the Lima commit
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUIRED_CHECKS: "Fleet canary\t15368"
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          source_sha="$GITHUB_SHA"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "GitHub did not provide a full lowercase commit SHA" >&2; exit 1; }
+          mapfile -t required_checks < <(sed '/^[[:space:]]*$/d' <<<"$REQUIRED_CHECKS")
+          (( ${#required_checks[@]} > 0 )) || { echo "required_checks is empty" >&2; exit 1; }
+          declare -A seen_checks=()
+          for check in "${required_checks[@]}"; do
+            IFS=$'\t' read -r check_name check_app_id extra <<<"$check"
+            [[ -n "$check_name" && -n "$check_app_id" && -z "${extra:-}" && "$check" == *$'\t'* && "$check_app_id" =~ ^[0-9]+$ ]] || {
+              echo "each required_checks line must be Exact Check Name<TAB>GitHub App numeric ID" >&2
+              exit 1
+            }
+            [[ "$check_name" == "${check_name#"${check_name%%[![:space:]]*}"}" ]] || {
+              echo "required check names may not start with whitespace" >&2
+              exit 1
+            }
+            seen_key="$(printf '%s\037%s' "$check_name" "$check_app_id")"
+            [[ -z "${seen_checks["$seen_key"]+x}" ]] || { echo "duplicate required check identity: $check_name@$check_app_id" >&2; exit 1; }
+            seen_checks["$seen_key"]=1
+          done
+          # gh api --paginate --slurp returns one array containing page objects.
+          # Keep this selector shared with the fixture regression check below.
+          check_filter="[.[].check_runs[] | select(.name == \$name and (.app.id|tostring) == \$appId)]"
+          selector_fixture='[{"check_runs":[{"name":"required","app":{"id":12345},"status":"completed","conclusion":"success"}]},{"check_runs":[{"name":"required","app":{"id":67890},"status":"completed","conclusion":"success"}]}]'
+          selector_matches="$(jq --arg name required --arg appId 12345 "$check_filter" <<<"$selector_fixture")"
+          [[ "$(jq 'length' <<<"$selector_matches")" == 1 ]] || {
+            echo "paginated GitHub check-run selector regression" >&2
+            exit 1
+          }
+          deadline=$((SECONDS + 2700))
+          while :; do
+            checks="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$source_sha/check-runs?per_page=100")"
+            jq -e 'type == "array" and all(.[]; type == "object" and (.check_runs | type == "array"))' \
+              >/dev/null <<<"$checks" || {
+              echo "GitHub returned an unexpected paginated check-runs response" >&2
+              exit 1
+            }
+            waiting=false
+            for check in "${required_checks[@]}"; do
+              IFS=$'\t' read -r check_name check_app_id <<<"$check"
+              matches="$(jq --arg name "$check_name" --arg appId "$check_app_id" "$check_filter" <<<"$checks")"
+              count=0
+              selected_status=''
+              selected_conclusion=''
+              while IFS=$'\t' read -r check_id suite_id; do
+                [[ "$check_id" =~ ^[0-9]+$ && "$suite_id" =~ ^[0-9]+$ ]] || {
+                  echo "required check has an invalid GitHub check suite identity" >&2
+                  exit 1
+                }
+                suite="$(gh api "repos/$GITHUB_REPOSITORY/check-suites/$suite_id")"
+                if jq -e --arg branch "$DEFAULT_BRANCH" --arg sha "$source_sha" --argjson appId "$check_app_id" --argjson suiteId "$suite_id" \
+                  ".id == \$suiteId and .head_branch == \$branch and .head_sha == \$sha and .app.id == \$appId" \
+                  >/dev/null <<<"$suite"; then
+                  count=$((count + 1))
+                  selected_status="$(jq -er ".[] | select(.id == $check_id) | .status" <<<"$matches")"
+                  selected_conclusion="$(jq -r ".[] | select(.id == $check_id) | .conclusion // \"\"" <<<"$matches")"
+                fi
+              done < <(jq -r '.[] | [.id, .check_suite.id] | @tsv' <<<"$matches")
+              if [[ "$count" == 0 ]]; then
+                waiting=true
+                continue
+              fi
+              [[ "$count" == 1 ]] || {
+                echo "required check '$check_name@$check_app_id' is ambiguous or missing for $source_sha (matches: $count)" >&2
+                exit 1
+              }
+              status="$selected_status"
+              conclusion="$selected_conclusion"
+              if [[ "$status" != completed ]]; then
+                waiting=true
+                continue
+              fi
+              [[ "$conclusion" == success ]] || {
+                echo "required check '$check_name@$check_app_id' completed with '$conclusion' for $source_sha" >&2
+                exit 1
+              }
+            done
+            if [[ "$waiting" == false ]]; then
+              printf 'source_sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            (( SECONDS < deadline )) || { echo "timed out waiting for required checks on $source_sha" >&2; exit 1; }
+            sleep 15
+          done
+
+
+  build:
+    needs: required-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: lima-release
+    concurrency:
+      group: lima-canary-build
+      cancel-in-progress: false
+    permissions:
+      artifact-metadata: write
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      IMAGE_REPOSITORY: ghcr.io/antiartificial/norn-lima-canary
+    outputs:
+      artifact: ${{ steps.artifact.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.required-checks.outputs.source_sha }}
+      - name: Bind source to this protected push
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          cd v2/infra/fleet-staging/canary
+          go test ./...
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Authenticate to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and publish the immutable image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: v2/infra/fleet-staging/canary
+          file: v2/infra/fleet-staging/canary/Dockerfile
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ghcr.io/antiartificial/norn-lima-canary:sha-${{ needs.required-checks.outputs.source_sha }}
+          build-args: |
+            APP_VERSION=${{ github.sha }}
+            GO_IMAGE=golang@sha256:2920bb124f1a2e12a1d39f0cab756ae0068441ee1da7655dec7f5e374944095b
+            RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+
+      - name: Bind the published digest
+        id: artifact
+        run: |
+          set -euo pipefail
+          digest='${{ steps.build.outputs.digest }}'
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "build did not produce an OCI sha256 digest" >&2; exit 1; }
+          printf 'artifact=%s@%s\n' "$IMAGE_REPOSITORY" "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
+        with:
+          cosign-release: v2.6.5
+
+      - name: Sign the exact published digest
+        env:
+          SOURCE_SHA: ${{ needs.required-checks.outputs.source_sha }}
+          ARTIFACT: ${{ steps.artifact.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes -a "norn.git.sha=$SOURCE_SHA" "$ARTIFACT"
+
+      - name: Prepare SPDX output directory
+        run: mkdir -p norn-release
+
+      - name: Generate an SPDX SBOM for the exact OCI digest
+        uses: anchore/sbom-action@8e94d75ddd33f69f691467e42275782e4bfefe84 # v0.20.9
+        with:
+          image: ${{ steps.artifact.outputs.artifact }}
+          format: spdx-json
+          output-file: norn-release/sbom.spdx.json
+          upload-artifact: false
+
+      # actions/attest selects SLSA provenance when no SBOM/custom predicate
+      # input is supplied. It writes public-good or GitHub private Sigstore
+      # evidence according to the initiating repository's visibility.
+      - name: Attest GitHub build provenance for the exact OCI digest
+        id: provenance
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-name: ghcr.io/antiartificial/norn-lima-canary
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # Supplying the generated SPDX JSON switches actions/attest into SBOM
+      # mode while retaining the exact same immutable OCI subject.
+      - name: Attest GitHub SBOM for the exact OCI digest
+        id: sbom
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-name: ghcr.io/antiartificial/norn-lima-canary
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: norn-release/sbom.spdx.json
+          push-to-registry: true
+
+      - name: Bind GitHub-backed release evidence
+        env:
+          SOURCE_SHA: ${{ needs.required-checks.outputs.source_sha }}
+          ARTIFACT: ${{ steps.artifact.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p .norn-release
+          jq -nc \
+            --arg sourceSha "$SOURCE_SHA" --arg artifact "$ARTIFACT" \
+            --arg repository "$GITHUB_REPOSITORY" --arg repositoryId "$GITHUB_REPOSITORY_ID" --arg ownerId "$GITHUB_REPOSITORY_OWNER_ID" \
+            --arg runId "$GITHUB_RUN_ID" --arg runAttempt "$GITHUB_RUN_ATTEMPT" \
+            --arg workflowRef "$GITHUB_WORKFLOW_REF" --arg workflowSha "$GITHUB_WORKFLOW_SHA" --arg ref "$GITHUB_REF" \
+            '{provider: "github-actions", repository: $repository, repositoryId: $repositoryId, ownerId: $ownerId, runId: $runId, runAttempt: $runAttempt, workflowRef: $workflowRef, workflowSha: $workflowSha, ref: $ref, attestation: {issuer: "https://token.actions.githubusercontent.com", subjectDigest: ($artifact | split("@")[1]), materialSha: $sourceSha}}' > .norn-release/candidate.json
+
+      - name: Export runner-private release evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: norn-runner-private-norn-fleet-canary-${{ needs.required-checks.outputs.source_sha }}
+          path: .norn-release/candidate.json
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: [required-checks, build]
+    if: vars.NORN_LIMA_EFFECT_ENABLED == 'true' && github.run_attempt == '1'
+    timeout-minutes: 70
+    runs-on: [self-hosted, Linux, X64, norn-lima-ephemeral, "norn-lima-run-${{ github.run_id }}"]
+    # Norn accepts protected staging OIDC claims only. No shared API or secrets.
+    environment: staging
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      APP_ID: norn-fleet-canary
+      IMAGE_REPOSITORY: ghcr.io/antiartificial/norn-lima-canary
+      NORN_API_URL: https://localhost:18443
+      NORN_GITHUB_ACTIONS_OIDC_AUDIENCE: ${{ vars.NORN_LIMA_AUDIENCE }}
+      RUNNER_API_CA_FILE: /etc/norn-lima/ca.pem
+      RUNNER_API_CA_SHA256: ${{ vars.NORN_LIMA_CA_SHA256 }}
+    steps:
+      - name: Verify owner authorization before consuming evidence or requesting OIDC
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == "norn-lima-$GITHUB_RUN_ID" ]]
+          [[ "$ARTIFACT" =~ ^ghcr\.io/antiartificial/norn-lima-canary@sha256:[0-9a-f]{64}$ ]]
+          [[ "$NORN_GITHUB_ACTIONS_OIDC_AUDIENCE" =~ ^lima-[0-9a-f]{12}$ ]]
+          [[ "$RUNNER_API_CA_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          for path in /etc/norn-lima /etc/norn-lima/{ca.pem,allowed_signers,intent.sig}; do
+            [[ ! -L "$path" && "$(stat -c %u "$path")" == 0 && ! -w "$path" ]]
+          done
+          printf '%s\n' norn-lima-v1 "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_REF" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_NAME" "$NORN_GITHUB_ACTIONS_OIDC_AUDIENCE" "$RUNNER_API_CA_SHA256" "$ARTIFACT" |
+            ssh-keygen -Y verify -f /etc/norn-lima/allowed_signers -I lima-owner -n norn-lima-release -s /etc/norn-lima/intent.sig
+
+      - name: Download same-run release evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: norn-runner-private-norn-fleet-canary-${{ needs.required-checks.outputs.source_sha }}
+          path: .norn-release
+
+      - name: Verify runner route and immutable release evidence
+        env:
+          SOURCE_SHA: ${{ needs.required-checks.outputs.source_sha }}
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          [[ "$NORN_API_URL" == https://localhost:18443 ]] || { echo "runner_private NORN_API_URL must be https://localhost:18443" >&2; exit 1; }
+          [[ "$RUNNER_API_CA_FILE" == /etc/norn-lima/ca.pem ]] || { echo "runner_private CA must use the reviewed executor route path" >&2; exit 1; }
+          [[ "$RUNNER_API_CA_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "runner_private CA digest is invalid" >&2; exit 1; }
+          [[ -f "$RUNNER_API_CA_FILE" && ! -L "$RUNNER_API_CA_FILE" ]] || { echo "runner_private CA is unavailable" >&2; exit 1; }
+          [[ "$(sha256sum "$RUNNER_API_CA_FILE" | awk '{print $1}')" == "$RUNNER_API_CA_SHA256" ]] || { echo "runner_private CA digest differs from the reviewed value" >&2; exit 1; }
+          jq -e --arg source "$SOURCE_SHA" --arg artifact "$ARTIFACT" --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" '
+            .repositoryId == "1154193898" and .ownerId == "3674118" and .workflowSha == $source and .workflowRef == env.GITHUB_WORKFLOW_REF and
+            .provider == "github-actions" and .repository == $repo and .runId == $run and .runAttempt == $attempt and
+            .ref == "refs/heads/master" and .attestation.materialSha == $source and
+            .attestation.subjectDigest == ($artifact | split("@")[1])
+          ' .norn-release/candidate.json >/dev/null || { echo "same-run candidate binding is invalid" >&2; exit 1; }
+          health="$(curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error "$NORN_API_URL/api/health")"
+          jq -e '.status == "ok" and .backend == "etcd"' <<<"$health" >/dev/null || { echo "runner_private route did not reach the etcd control API" >&2; exit 1; }
+          capabilities="$(curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error "$NORN_API_URL/api/v1/capabilities")"
+          jq -e '(.features | index("fleet-github-oidc-exchange")) != null and (.features | index("staging-fleet-release-admission-v1")) != null and .endpoints.fleetOIDCExchange == "/api/v1/auth/github-actions/exchange" and .endpoints.appReleaseDeployment == "/api/v1/apps/{id}/releases/deployments" and .endpoints.operation == "/api/v1/operations/{id}"' <<<"$capabilities" >/dev/null || { echo "runner_private control API lacks Fleet staging release capabilities" >&2; exit 1; }
+
+      - name: Confirm server-owned attestation policy
+        id: trust
+        run: |
+          set -euo pipefail
+          oidc_token="$(curl --disable --proto "=https" --fail --silent --show-error -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$NORN_GITHUB_ACTIONS_OIDC_AUDIENCE" | jq -er '.value')"
+          mode="$(curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error -X POST "$NORN_API_URL/api/v1/auth/github-actions/exchange" -H "Authorization: Bearer $oidc_token" -H 'Content-Type: application/json' --data '{"scope":"release:attest","app":"'"$APP_ID"'","environment":"staging","intent":"attest"}' | jq -er '.attestationMode')"
+          [[ "$mode" == github-public ]] || { echo "runner_private build trust mode differs from server policy" >&2; exit 1; }
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Queue and wait for staging deployment
+        id: deploy
+        env:
+          SOURCE_SHA: ${{ needs.required-checks.outputs.source_sha }}
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          umask 077
+          api="${NORN_API_URL%/}"
+          exchange_token() {
+            oidc_token="$(curl --disable --proto "=https" --fail --silent --show-error -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$NORN_GITHUB_ACTIONS_OIDC_AUDIENCE" | jq -er '.value')"
+            response="$(curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error -X POST "$api/api/v1/auth/github-actions/exchange" -H "Authorization: Bearer $oidc_token" -H 'Content-Type: application/json' -H 'Cache-Control: no-store' --data '{"scope":"release:stage","app":"'"$APP_ID"'","environment":"staging","intent":"stage"}')"
+            jq -er '.token' <<<"$response"
+          }
+          NORN_API_TOKEN="$(exchange_token)"
+          echo "::add-mask::$NORN_API_TOKEN"
+          token_issued=$SECONDS
+          jq -nc --arg sourceSha "$SOURCE_SHA" --arg artifact "$ARTIFACT" --slurpfile candidate .norn-release/candidate.json '{sourceSha: $sourceSha, artifact: $artifact, candidate: $candidate[0]}' > .norn-release/deployment-request.json
+          curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error --retry 3 --retry-connrefused \
+            -X POST "$api/api/v1/apps/$APP_ID/releases/deployments" \
+            -H "Authorization: Bearer $NORN_API_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -H "Idempotency-Key: norn-lima-deploy-$APP_ID-$SOURCE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --data-binary @.norn-release/deployment-request.json > .norn-release/deployment.json
+          deployment_id="$(jq -er '.payload.deploymentId // .metadata.deploymentId' .norn-release/deployment.json)"
+          operation_id="$(jq -er '.id' .norn-release/deployment.json)"
+          [[ "$operation_id" =~ ^[0-9a-f-]{36}$ && "$deployment_id" =~ ^[0-9a-f-]{36}$ ]]
+          deadline=$((SECONDS + 3600))
+          while :; do
+            if (( SECONDS - token_issued >= 600 )); then
+              NORN_API_TOKEN="$(exchange_token)"
+              echo "::add-mask::$NORN_API_TOKEN"
+              token_issued=$SECONDS
+            fi
+            operation="$(curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error \
+              -H "Authorization: Bearer $NORN_API_TOKEN" \
+              "$api/api/v1/operations/$operation_id")"
+            status="$(jq -er '.status' <<<"$operation")"
+            case "$status" in
+              succeeded) break ;;
+              failed|canceled)
+                echo "Deployment failed. Inspect the private operation record." >&2
+                exit 1
+                ;;
+              queued|running) ;;
+              *) echo "unexpected deployment status: $status" >&2; exit 1 ;;
+            esac
+            (( SECONDS < deadline )) || { echo "timed out waiting for staging deployment" >&2; exit 1; }
+            sleep 10
+          done
+          printf '%s\n' "$operation" > .norn-release/fleet-operation.json
+          printf 'deployment_id=%s\n' "$deployment_id" >> "$GITHUB_OUTPUT"
+
+      - name: Record Fleet staging acceptance proof
+        env:
+          SOURCE_SHA: ${{ needs.required-checks.outputs.source_sha }}
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+          DEPLOYMENT_ID: ${{ steps.deploy.outputs.deployment_id }}
+        run: |
+          set -euo pipefail
+          jq -e '
+            .kind == "app.deploy" and .app == env.APP_ID and .ref == env.SOURCE_SHA and
+            .status == "succeeded" and .payload.artifact == env.ARTIFACT and
+            .payload.deploymentId == env.DEPLOYMENT_ID
+          ' .norn-release/fleet-operation.json >/dev/null || { echo "Fleet operation proof differs from accepted release" >&2; exit 1; }
+          {
+            echo '### Norn Fleet staging release'
+            echo
+            printf '%s: %s\n' '- App' "$APP_ID"
+            printf '%s: %s\n' '- Source' "$SOURCE_SHA"
+            printf '%s: %s\n' '- Artifact' "$ARTIFACT"
+            printf '%s: %s\n' '- Deployment' "$DEPLOYMENT_ID"
+            echo '- Fleet accepted the attested artifact and reported a succeeded deployment operation.'
+            echo '- This Fleet staging lane does not issue a production promotion qualification.'
+          } >> "$GITHUB_STEP_SUMMARY"
