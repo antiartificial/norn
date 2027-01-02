@@ -628,3 +628,199 @@ func TestEtcdOperatorScaleDriftVisibility(t *testing.T) {
 			cleared.SpecReplicas, cleared.LiveReplicas, cleared.ScaleDrift)
 	}
 }
+
+type fakeOpSecretStore struct {
+	mu   sync.Mutex
+	data map[string]map[string]string
+}
+
+func newFakeOpSecretStore() *fakeOpSecretStore {
+	return &fakeOpSecretStore{data: make(map[string]map[string]string)}
+}
+
+func (f *fakeOpSecretStore) List(app string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m, ok := f.data[app]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys, nil
+}
+
+func (f *fakeOpSecretStore) Set(app string, updates map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.data[app] == nil {
+		f.data[app] = make(map[string]string)
+	}
+	for k, v := range updates {
+		f.data[app][k] = v
+	}
+	return nil
+}
+
+func (f *fakeOpSecretStore) Delete(app string, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m, ok := f.data[app]
+	if !ok {
+		return os.ErrNotExist
+	}
+	delete(m, key)
+	return nil
+}
+
+func TestEtcdOperatorSecretsLifecycleAndStatus(t *testing.T) {
+	appsDir := t.TempDir()
+	appDir := filepath.Join(appsDir, "secret-web")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spec := `schemaVersion: norn.app/v2
+name: secret-web
+deploy: true
+secrets:
+  - API_KEY
+  - JWT_SECRET
+regions:
+  nyc3:
+    nomadRegion: global
+processes:
+  web:
+    port: 8080
+    health:
+      path: /healthz
+`
+	specPath := filepath.Join(appDir, "infraspec.yaml")
+	if err := os.WriteFile(specPath, []byte(spec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := model.LoadInfraSpec(specPath); err != nil {
+		t.Fatalf("fixture infraspec.yaml invalid: %v", err)
+	}
+
+	secretStore := newFakeOpSecretStore()
+	rt := &etcdOperatorWorkloadRuntime{
+		cfg:        &config.Config{AppsDir: appsDir},
+		store:      newFakeOpWorkloadStore(),
+		identities: fakeOpIdentityStore{},
+		workloads:  &fakeOpConnector{},
+		secrets:    secretStore,
+	}
+	opPrincipal := handler.AccessPrincipal{
+		Source:   handler.AccessPrincipalSourceManagedToken,
+		TokenID:  "tok-sec",
+		DeviceID: "dev-sec",
+		Scopes:   []string{handler.ScopeAPIRead, handler.ScopeAPIWrite},
+	}
+	router := chi.NewRouter()
+	registerEtcdOperatorWorkloadRoutes(router, rt, withPrincipal(opPrincipal), withPrincipal(opPrincipal))
+
+	// 1. Initial GET /secrets returns empty list and GET /secrets/status reports missingEncrypted and ok:false.
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/secret-web/secrets", nil))
+	if listRec.Code != http.StatusOK || strings.TrimSpace(listRec.Body.String()) != "[]" {
+		t.Fatalf("initial GET /secrets status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+
+	statusRec := httptest.NewRecorder()
+	router.ServeHTTP(statusRec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/secret-web/secrets/status", nil))
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("initial GET /secrets/status status=%d body=%s", statusRec.Code, statusRec.Body.String())
+	}
+	var initial handler.SecretStatus
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &initial); err != nil {
+		t.Fatalf("unmarshal initial status: %v", err)
+	}
+	if initial.OK || strings.Join(initial.MissingEncrypted, ",") != "API_KEY,JWT_SECRET" {
+		t.Fatalf("unexpected initial status: %+v", initial)
+	}
+
+	// 2. PUT rejects empty map (400) and invalid key syntax (400).
+	emptyRec := httptest.NewRecorder()
+	router.ServeHTTP(emptyRec, httptest.NewRequest(http.MethodPut, "/api/v1/apps/secret-web/secrets", bytes.NewBufferString(`{}`)))
+	if emptyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty map, got %d body=%s", emptyRec.Code, emptyRec.Body.String())
+	}
+	badKeyRec := httptest.NewRecorder()
+	router.ServeHTTP(badKeyRec, httptest.NewRequest(http.MethodPut, "/api/v1/apps/secret-web/secrets", bytes.NewBufferString(`{"1INVALID":"val"}`)))
+	if badKeyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid key, got %d body=%s", badKeyRec.Code, badKeyRec.Body.String())
+	}
+
+	// 3. PUT valid updates succeeds (200) with sorted keys.
+	putRec := httptest.NewRecorder()
+	router.ServeHTTP(putRec, httptest.NewRequest(http.MethodPut, "/api/v1/apps/secret-web/secrets", bytes.NewBufferString(`{"JWT_SECRET":"s2","API_KEY":"s1"}`)))
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT /secrets status=%d body=%s", putRec.Code, putRec.Body.String())
+	}
+	var putResp struct {
+		Status string   `json:"status"`
+		Keys   []string `json:"keys"`
+	}
+	if err := json.Unmarshal(putRec.Body.Bytes(), &putResp); err != nil || putResp.Status != "updated" || strings.Join(putResp.Keys, ",") != "API_KEY,JWT_SECRET" {
+		t.Fatalf("unexpected PUT response: %+v err=%v", putResp, err)
+	}
+
+	// 4. GET /secrets lists saved keys sorted, and GET /secrets/status reports ok:true with empty missingEncrypted.
+	listAfterRec := httptest.NewRecorder()
+	router.ServeHTTP(listAfterRec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/secret-web/secrets", nil))
+	if listAfterRec.Code != http.StatusOK {
+		t.Fatalf("GET /secrets after PUT status=%d body=%s", listAfterRec.Code, listAfterRec.Body.String())
+	}
+	var keys []string
+	if err := json.Unmarshal(listAfterRec.Body.Bytes(), &keys); err != nil || strings.Join(keys, ",") != "API_KEY,JWT_SECRET" {
+		t.Fatalf("unexpected keys after PUT: %v err=%v", keys, err)
+	}
+
+	okStatusRec := httptest.NewRecorder()
+	router.ServeHTTP(okStatusRec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/secret-web/secrets/status", nil))
+	if okStatusRec.Code != http.StatusOK {
+		t.Fatalf("GET /secrets/status after PUT status=%d body=%s", okStatusRec.Code, okStatusRec.Body.String())
+	}
+	var okStatus handler.SecretStatus
+	if err := json.Unmarshal(okStatusRec.Body.Bytes(), &okStatus); err != nil {
+		t.Fatalf("unmarshal ok status: %v", err)
+	}
+	if !okStatus.OK || len(okStatus.MissingEncrypted) != 0 || len(okStatus.EncryptedUndeclared) != 0 {
+		t.Fatalf("expected ok:true with no missing/undeclared, got %+v", okStatus)
+	}
+
+	// 5. DELETE removes key and /secrets/status reflects it back in missingEncrypted.
+	delBadRec := httptest.NewRecorder()
+	router.ServeHTTP(delBadRec, httptest.NewRequest(http.MethodDelete, "/api/v1/apps/secret-web/secrets/bad-key", nil))
+	if delBadRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid delete key, got %d body=%s", delBadRec.Code, delBadRec.Body.String())
+	}
+
+	delRec := httptest.NewRecorder()
+	router.ServeHTTP(delRec, httptest.NewRequest(http.MethodDelete, "/api/v1/apps/secret-web/secrets/API_KEY", nil))
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /secrets/API_KEY status=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+	var delResp struct {
+		Status string `json:"status"`
+		Key    string `json:"key"`
+	}
+	if err := json.Unmarshal(delRec.Body.Bytes(), &delResp); err != nil || delResp.Status != "deleted" || delResp.Key != "API_KEY" {
+		t.Fatalf("unexpected DELETE response: %+v err=%v", delResp, err)
+	}
+
+	afterDelRec := httptest.NewRecorder()
+	router.ServeHTTP(afterDelRec, httptest.NewRequest(http.MethodGet, "/api/v1/apps/secret-web/secrets/status", nil))
+	if afterDelRec.Code != http.StatusOK {
+		t.Fatalf("GET /secrets/status after DELETE status=%d body=%s", afterDelRec.Code, afterDelRec.Body.String())
+	}
+	var afterDel handler.SecretStatus
+	if err := json.Unmarshal(afterDelRec.Body.Bytes(), &afterDel); err != nil {
+		t.Fatalf("unmarshal after-delete status: %v", err)
+	}
+	if afterDel.OK || strings.Join(afterDel.MissingEncrypted, ",") != "API_KEY" || strings.Join(afterDel.Encrypted, ",") != "JWT_SECRET" {
+		t.Fatalf("unexpected status after delete: %+v", afterDel)
+	}
+}
