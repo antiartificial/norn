@@ -6,16 +6,22 @@ on:
       - v2/infra/fleet-staging/canary/**
       - v2/scripts/publish-work-staging-canary-catalog
       - v2/scripts/test_publish_work_staging_canary_catalog.py
+      - v2/scripts/test_lima_release.py
       - .github/workflows/fleet-canary-validate.yml
       - .github/workflows/fleet-canary-release.yml
+      - .github/workflows/lima-canary.yml
+      - .github/workflows/lima-provenance.yml
   push:
     branches: [master]
     paths:
       - v2/infra/fleet-staging/canary/**
       - v2/scripts/publish-work-staging-canary-catalog
       - v2/scripts/test_publish_work_staging_canary_catalog.py
+      - v2/scripts/test_lima_release.py
       - .github/workflows/fleet-canary-validate.yml
       - .github/workflows/fleet-canary-release.yml
+      - .github/workflows/lima-canary.yml
+      - .github/workflows/lima-provenance.yml
 
 permissions:
   contents: read
@@ -40,3 +46,5 @@ jobs:
         run: cd v2/api && go run ./cmd/catalog-publisher-validate ../infra/fleet-staging/canary/infraspec.yaml
       - name: Prove publisher refuses cross-app and placeholder changes
         run: python3 v2/scripts/test_publish_work_staging_canary_catalog.py
+      - name: Reject mismatched Lima check suites
+        run: python3 v2/scripts/test_lima_release.py

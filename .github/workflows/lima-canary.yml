@@ -1,0 +1,22 @@
+name: Lima canary release
+on:
+  push:
+    branches: [master]
+    paths:
+      - v2/infra/fleet-staging/canary/**
+      - .github/workflows/lima-canary.yml
+permissions: {}
+jobs:
+  rehearsal:
+    if: >-
+      github.repository == 'antiartificial/norn' &&
+      github.ref_protected && vars.NORN_LIMA_RELEASE_ENABLED == 'true'
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    uses: antiartificial/norn/.github/workflows/lima-provenance.yml@b5ec577b00b70f42af195da29c6cd903a9606961
