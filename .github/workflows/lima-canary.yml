@@ -19,4 +19,4 @@ jobs:
       id-token: write
       attestations: write
       artifact-metadata: write
-    uses: antiartificial/norn/.github/workflows/lima-provenance.yml@b5ec577b00b70f42af195da29c6cd903a9606961
+    uses: antiartificial/norn/.github/workflows/lima-provenance.yml@f049649f45bc94ba20a71a1f7f1c76320981869c

@@ -9,7 +9,7 @@ import sys
 REPO = "antiartificial/norn"
 CALLER = ".github/workflows/lima-canary.yml"
 SIGNER = REPO + "/.github/workflows/lima-provenance.yml"
-PIN = "b5ec577b00b70f42af195da29c6cd903a9606961"
+PIN = "f049649f45bc94ba20a71a1f7f1c76320981869c"
 
 
 def get(path):
@@ -39,6 +39,8 @@ def check(intent, lookup=get):
     require(env["can_admins_bypass"] is False and env["deployment_branch_policy"]["custom_branch_policies"]
             and any(r["type"] == "required_reviewers" and r["prevent_self_review"] is True
                     and r["reviewers"] for r in rules), "missing independent environment review")
+    reviewers = {entry["reviewer"]["id"] for rule in rules if rule["type"] == "required_reviewers"
+                 and rule["prevent_self_review"] is True for entry in rule["reviewers"] if entry["type"] == "User"}
     branches = lookup("environments/lima-release/deployment-branch-policies")
     require(branches["total_count"] == 1 and [(b["name"], b["type"]) for b in branches["branch_policies"]]
             == [("master", "branch")], "unsafe environment branches")
@@ -53,6 +55,7 @@ def check(intent, lookup=get):
     reviews = [r for r in lookup(path + "/approvals")
                if any(e["name"] == "lima-release" for e in r["environments"])]
     require(len(reviews) == 1 and reviews[0]["state"] == "approved"
+            and reviews[0]["user"]["id"] in reviewers
             and reviews[0]["user"]["id"] != info["actor"]["id"], "missing independent approval")
     jobs = lookup(path + "/jobs?filter=latest&per_page=100")
     require(jobs["total_count"] == len(jobs["jobs"]), "incomplete job list")
@@ -68,6 +71,8 @@ def check(intent, lookup=get):
 
 
 def main(root):
+    require(root.is_dir() and not root.is_symlink() and root.stat().st_mode & 0o022 == 0,
+            "unsafe authorization directory")
     for name in ("intent", "intent.sig", "allowed_signers", "ca.pem"):
         path = root / name
         require(path.is_file() and not path.is_symlink() and path.stat().st_mode & 0o022 == 0,
