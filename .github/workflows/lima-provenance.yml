@@ -265,7 +265,6 @@ jobs:
     env:
       APP_ID: norn-fleet-canary
       IMAGE_REPOSITORY: ghcr.io/antiartificial/norn-lima-canary
-      CURL_CA_BUNDLE: /etc/norn-lima/ca.pem
       NORN_API_URL: https://localhost:18443
       NORN_GITHUB_ACTIONS_OIDC_AUDIENCE: ${{ vars.NORN_LIMA_AUDIENCE }}
       RUNNER_API_CA_FILE: /etc/norn-lima/ca.pem
@@ -309,17 +308,17 @@ jobs:
             .ref == "refs/heads/master" and .attestation.materialSha == $source and
             .attestation.subjectDigest == ($artifact | split("@")[1])
           ' .norn-release/candidate.json >/dev/null || { echo "same-run candidate binding is invalid" >&2; exit 1; }
-          health="$(curl --fail-with-body --silent --show-error --noproxy '*' "$NORN_API_URL/api/health")"
+          health="$(curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error "$NORN_API_URL/api/health")"
           jq -e '.status == "ok" and .backend == "etcd"' <<<"$health" >/dev/null || { echo "runner_private route did not reach the etcd control API" >&2; exit 1; }
-          capabilities="$(curl --fail-with-body --silent --show-error --noproxy '*' "$NORN_API_URL/api/v1/capabilities")"
+          capabilities="$(curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error "$NORN_API_URL/api/v1/capabilities")"
           jq -e '(.features | index("fleet-github-oidc-exchange")) != null and (.features | index("staging-fleet-release-admission-v1")) != null and .endpoints.fleetOIDCExchange == "/api/v1/auth/github-actions/exchange" and .endpoints.appReleaseDeployment == "/api/v1/apps/{id}/releases/deployments" and .endpoints.operation == "/api/v1/operations/{id}"' <<<"$capabilities" >/dev/null || { echo "runner_private control API lacks Fleet staging release capabilities" >&2; exit 1; }
 
       - name: Confirm server-owned attestation policy
         id: trust
         run: |
           set -euo pipefail
-          oidc_token="$(curl --fail-with-body --silent --show-error -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$NORN_GITHUB_ACTIONS_OIDC_AUDIENCE" | jq -er '.value')"
-          mode="$(curl --fail-with-body --silent --show-error -X POST "$NORN_API_URL/api/v1/auth/github-actions/exchange" -H "Authorization: Bearer $oidc_token" -H 'Content-Type: application/json' --data '{"scope":"release:attest","app":"'"$APP_ID"'","environment":"staging","intent":"attest"}' | jq -er '.attestationMode')"
+          oidc_token="$(curl --disable --proto "=https" --fail --silent --show-error -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$NORN_GITHUB_ACTIONS_OIDC_AUDIENCE" | jq -er '.value')"
+          mode="$(curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error -X POST "$NORN_API_URL/api/v1/auth/github-actions/exchange" -H "Authorization: Bearer $oidc_token" -H 'Content-Type: application/json' --data '{"scope":"release:attest","app":"'"$APP_ID"'","environment":"staging","intent":"attest"}' | jq -er '.attestationMode')"
           [[ "$mode" == github-public ]] || { echo "runner_private build trust mode differs from server policy" >&2; exit 1; }
           printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
 
@@ -333,15 +332,15 @@ jobs:
           umask 077
           api="${NORN_API_URL%/}"
           exchange_token() {
-            oidc_token="$(curl --fail-with-body --silent --show-error -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$NORN_GITHUB_ACTIONS_OIDC_AUDIENCE" | jq -er '.value')"
-            response="$(curl --fail-with-body --silent --show-error --retry 3 --retry-connrefused -X POST "$api/api/v1/auth/github-actions/exchange" -H "Authorization: Bearer $oidc_token" -H 'Content-Type: application/json' -H 'Cache-Control: no-store' --data '{"scope":"release:stage","app":"'"$APP_ID"'","environment":"staging","intent":"stage"}')"
+            oidc_token="$(curl --disable --proto "=https" --fail --silent --show-error -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$NORN_GITHUB_ACTIONS_OIDC_AUDIENCE" | jq -er '.value')"
+            response="$(curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error -X POST "$api/api/v1/auth/github-actions/exchange" -H "Authorization: Bearer $oidc_token" -H 'Content-Type: application/json' -H 'Cache-Control: no-store' --data '{"scope":"release:stage","app":"'"$APP_ID"'","environment":"staging","intent":"stage"}')"
             jq -er '.token' <<<"$response"
           }
           NORN_API_TOKEN="$(exchange_token)"
           echo "::add-mask::$NORN_API_TOKEN"
           token_issued=$SECONDS
           jq -nc --arg sourceSha "$SOURCE_SHA" --arg artifact "$ARTIFACT" --slurpfile candidate .norn-release/candidate.json '{sourceSha: $sourceSha, artifact: $artifact, candidate: $candidate[0]}' > .norn-release/deployment-request.json
-          curl --fail-with-body --silent --show-error --retry 3 --retry-connrefused \
+          curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error --retry 3 --retry-connrefused \
             -X POST "$api/api/v1/apps/$APP_ID/releases/deployments" \
             -H "Authorization: Bearer $NORN_API_TOKEN" \
             -H 'Content-Type: application/json' \
@@ -357,14 +356,14 @@ jobs:
               echo "::add-mask::$NORN_API_TOKEN"
               token_issued=$SECONDS
             fi
-            operation="$(curl --fail-with-body --silent --show-error \
+            operation="$(curl --disable --proto "=https" --cacert "$RUNNER_API_CA_FILE" --noproxy '*' --fail --silent --show-error \
               -H "Authorization: Bearer $NORN_API_TOKEN" \
               "$api/api/v1/operations/$operation_id")"
             status="$(jq -er '.status' <<<"$operation")"
             case "$status" in
               succeeded) break ;;
               failed|canceled)
-                jq -r '.lastError // .message // "operation did not succeed"' <<<"$operation" >&2
+                echo "Deployment failed. Inspect the private operation record." >&2
                 exit 1
                 ;;
               queued|running) ;;
