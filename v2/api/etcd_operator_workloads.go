@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +29,7 @@ import (
 	"norn/v2/api/model"
 	"norn/v2/api/nomad"
 	"norn/v2/api/pipeline"
+	"norn/v2/api/secrets"
 	"norn/v2/api/store"
 	"norn/v2/api/worker"
 )
@@ -63,6 +66,14 @@ type etcdOperatorIdentityStore interface {
 type etcdOperatorMigrationRunner interface {
 	RunMigration(ctx context.Context, spec *model.InfraSpec, image string, region model.ResolvedRegion, dbRevision int64, operationID string) (string, error)
 }
+
+type etcdOperatorSecretStore interface {
+	List(app string) ([]string, error)
+	Set(app string, updates map[string]string) error
+	Delete(app string, key string) error
+}
+
+var etcdSecretKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 type nomadMigrationRunner struct {
 	nomad *nomad.Client
@@ -155,6 +166,7 @@ type etcdOperatorWorkloadRuntime struct {
 	identities etcdOperatorIdentityStore
 	workloads  connector.Connector
 	migrations etcdOperatorMigrationRunner
+	secrets    etcdOperatorSecretStore
 	worker     *worker.OperationWorker
 }
 
@@ -174,12 +186,17 @@ func newEtcdOperatorWorkloadRuntime(cfg *config.Config, operations *etcdstore.V3
 		}
 	}
 	conn := connector.NewNomadConsul(nomadClient, consulClient)
+	var secretStore etcdOperatorSecretStore
+	if strings.TrimSpace(cfg.AppsDir) != "" {
+		secretStore = secrets.NewManager(cfg.AppsDir)
+	}
 	rt := &etcdOperatorWorkloadRuntime{
 		cfg:        cfg,
 		store:      operations,
 		identities: identities,
 		workloads:  conn,
 		migrations: &nomadMigrationRunner{nomad: nomadClient},
+		secrets:    secretStore,
 	}
 	rt.worker = worker.NewOperationWorkerForKinds(
 		operations,
@@ -201,6 +218,10 @@ func registerEtcdOperatorWorkloadRoutesWithScale(router chi.Router, rt *etcdOper
 	router.With(read).Get("/api/v1/apps/{id}", rt.GetApp)
 	router.With(read).Get("/api/v1/apps/{id}/operations", rt.ListAppOperations)
 	router.With(read).Get("/api/v1/apps/{id}/logs", rt.StreamAppLogs)
+	router.With(read).Get("/api/v1/apps/{id}/secrets", rt.ListAppSecrets)
+	router.With(read).Get("/api/v1/apps/{id}/secrets/status", rt.AppSecretsStatus)
+	router.With(write).Put("/api/v1/apps/{id}/secrets", rt.UpdateAppSecrets)
+	router.With(write).Delete("/api/v1/apps/{id}/secrets/{key}", rt.DeleteAppSecret)
 	router.With(write).Post("/api/v1/apps/{id}/deploy", rt.DeployApp)
 	router.With(write).Post("/api/v1/apps/{id}/rollback", rt.RollbackApp)
 	router.With(write).Post("/api/v1/apps/{id}/restart", rt.RestartApp)
@@ -213,6 +234,10 @@ func registerEtcdOperatorWorkloadRoutesWithScale(router chi.Router, rt *etcdOper
 	router.With(read).Get("/api/apps", rt.ListApps)
 	router.With(read).Get("/api/apps/{id}", rt.GetApp)
 	router.With(read).Get("/api/apps/{id}/logs", rt.StreamAppLogs)
+	router.With(read).Get("/api/apps/{id}/secrets", rt.ListAppSecrets)
+	router.With(read).Get("/api/apps/{id}/secrets/status", rt.AppSecretsStatus)
+	router.With(write).Put("/api/apps/{id}/secrets", rt.UpdateAppSecrets)
+	router.With(write).Delete("/api/apps/{id}/secrets/{key}", rt.DeleteAppSecret)
 	router.With(write).Post("/api/apps/{id}/deploy", rt.DeployApp)
 	router.With(write).Post("/api/apps/{id}/rollback", rt.RollbackApp)
 	router.With(write).Post("/api/apps/{id}/scale", rt.ScaleApp)
@@ -400,6 +425,198 @@ func (rt *etcdOperatorWorkloadRuntime) ListAppOperations(w http.ResponseWriter, 
 		}
 	}
 	writeEtcdSourceJSON(w, http.StatusOK, filtered)
+}
+
+func (rt *etcdOperatorWorkloadRuntime) ListAppSecrets(w http.ResponseWriter, r *http.Request) {
+	app := chi.URLParam(r, "id")
+	if !etcdFleetName(app) {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_app_id", "app ID is invalid")
+		return
+	}
+	if principal, ok := handler.AccessPrincipalFromRequest(r); ok && principal.App != "" && principal.App != app {
+		handler.WriteControlProblem(w, r, http.StatusForbidden, "app_scope_mismatch", "token is bound to a different app")
+		return
+	}
+	if rt.secrets == nil {
+		writeEtcdSourceJSON(w, http.StatusOK, []string{})
+		return
+	}
+	keys, err := rt.secrets.List(app)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeEtcdSourceJSON(w, http.StatusOK, []string{})
+			return
+		}
+		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "secrets_read_failed", err.Error())
+		return
+	}
+	writeEtcdSourceJSON(w, http.StatusOK, normalizeEtcdSecretKeys(keys))
+}
+
+func (rt *etcdOperatorWorkloadRuntime) AppSecretsStatus(w http.ResponseWriter, r *http.Request) {
+	app := chi.URLParam(r, "id")
+	if !etcdFleetName(app) {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_app_id", "app ID is invalid")
+		return
+	}
+	if principal, ok := handler.AccessPrincipalFromRequest(r); ok && principal.App != "" && principal.App != app {
+		handler.WriteControlProblem(w, r, http.StatusForbidden, "app_scope_mismatch", "token is bound to a different app")
+		return
+	}
+	spec, err := rt.discoverApp(r.Context(), app)
+	if err != nil {
+		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "app_discovery_failed", err.Error())
+		return
+	}
+	if spec == nil {
+		handler.WriteControlProblem(w, r, http.StatusNotFound, "app_not_found", "app was not found")
+		return
+	}
+
+	declared := normalizeEtcdSecretKeys(spec.Secrets)
+	encrypted := []string{}
+	if rt.secrets != nil {
+		if keys, listErr := rt.secrets.List(spec.App); listErr == nil {
+			encrypted = normalizeEtcdSecretKeys(keys)
+		}
+	}
+
+	declaredSet := make(map[string]bool, len(declared))
+	for _, k := range declared {
+		declaredSet[k] = true
+	}
+	encryptedSet := make(map[string]bool, len(encrypted))
+	for _, k := range encrypted {
+		encryptedSet[k] = true
+	}
+
+	status := handler.SecretStatus{
+		App:                 spec.App,
+		Declared:            declared,
+		Encrypted:           encrypted,
+		MissingEncrypted:    []string{},
+		EncryptedUndeclared: []string{},
+		PlainEnvWarnings:    []string{},
+	}
+	for _, key := range declared {
+		if !encryptedSet[key] {
+			status.MissingEncrypted = append(status.MissingEncrypted, key)
+		}
+	}
+	for _, key := range encrypted {
+		if !declaredSet[key] {
+			status.EncryptedUndeclared = append(status.EncryptedUndeclared, key)
+		}
+	}
+
+	networkMode := ""
+	if rt.cfg != nil {
+		networkMode = rt.cfg.NetworkMode
+	}
+	validation := model.ValidateSpecWithOptions(spec, model.ValidationOptions{NetworkMode: networkMode})
+	for _, finding := range validation.Findings {
+		if finding.Severity == "warning" && (strings.Contains(finding.Message, "plain env") || strings.Contains(finding.Message, "plaintext env")) {
+			status.PlainEnvWarnings = append(status.PlainEnvWarnings, finding.Field)
+		}
+	}
+	sort.Strings(status.PlainEnvWarnings)
+	status.OK = len(status.MissingEncrypted) == 0 && len(status.EncryptedUndeclared) == 0 && len(status.PlainEnvWarnings) == 0
+	writeEtcdSourceJSON(w, http.StatusOK, status)
+}
+
+func (rt *etcdOperatorWorkloadRuntime) UpdateAppSecrets(w http.ResponseWriter, r *http.Request) {
+	app := chi.URLParam(r, "id")
+	if !etcdFleetName(app) {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_app_id", "app ID is invalid")
+		return
+	}
+	if principal, ok := handler.AccessPrincipalFromRequest(r); ok && principal.App != "" && principal.App != app {
+		handler.WriteControlProblem(w, r, http.StatusForbidden, "app_scope_mismatch", "token is bound to a different app")
+		return
+	}
+	if rt.secrets == nil {
+		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "secrets_unavailable", "secret store is unavailable")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, etcdOperatorBodyLimit))
+	if err != nil {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_secrets_request", err.Error())
+		return
+	}
+	var updates map[string]string
+	if err := json.Unmarshal(body, &updates); err != nil {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_secrets_request", "request body must be a JSON object of string key/value pairs")
+		return
+	}
+	if len(updates) == 0 {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_secrets_request", "at least one secret key is required")
+		return
+	}
+	keys := make([]string, 0, len(updates))
+	for k := range updates {
+		if !etcdSecretKeyPattern.MatchString(k) {
+			handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_secret_key", fmt.Sprintf("secret key %q must match ^[A-Za-z_][A-Za-z0-9_]*$", k))
+			return
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if err := rt.secrets.Set(app, updates); err != nil {
+		handler.WriteControlProblem(w, r, http.StatusInternalServerError, "secrets_update_failed", err.Error())
+		return
+	}
+	writeEtcdSourceJSON(w, http.StatusOK, map[string]any{
+		"status": "updated",
+		"keys":   keys,
+	})
+}
+
+func (rt *etcdOperatorWorkloadRuntime) DeleteAppSecret(w http.ResponseWriter, r *http.Request) {
+	app := chi.URLParam(r, "id")
+	if !etcdFleetName(app) {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_app_id", "app ID is invalid")
+		return
+	}
+	if principal, ok := handler.AccessPrincipalFromRequest(r); ok && principal.App != "" && principal.App != app {
+		handler.WriteControlProblem(w, r, http.StatusForbidden, "app_scope_mismatch", "token is bound to a different app")
+		return
+	}
+	if rt.secrets == nil {
+		handler.WriteControlProblem(w, r, http.StatusServiceUnavailable, "secrets_unavailable", "secret store is unavailable")
+		return
+	}
+	key := chi.URLParam(r, "key")
+	if !etcdSecretKeyPattern.MatchString(key) {
+		handler.WriteControlProblem(w, r, http.StatusBadRequest, "invalid_secret_key", fmt.Sprintf("secret key %q must match ^[A-Za-z_][A-Za-z0-9_]*$", key))
+		return
+	}
+	if err := rt.secrets.Delete(app, key); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			handler.WriteControlProblem(w, r, http.StatusNotFound, "secret_not_found", "secret store for app was not found")
+			return
+		}
+		handler.WriteControlProblem(w, r, http.StatusInternalServerError, "secrets_delete_failed", err.Error())
+		return
+	}
+	writeEtcdSourceJSON(w, http.StatusOK, map[string]any{
+		"status": "deleted",
+		"key":    key,
+	})
+}
+
+func normalizeEtcdSecretKeys(keys []string) []string {
+	seen := make(map[string]bool, len(keys))
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (rt *etcdOperatorWorkloadRuntime) StreamAppLogs(w http.ResponseWriter, r *http.Request) {
