@@ -5,3 +5,4 @@ self-hosted-runner:
     - norn-work-staging-norn-rollback
     - norn-m5-isolated
     - norn-m5-supervisor
+    - norn-lima-ephemeral
